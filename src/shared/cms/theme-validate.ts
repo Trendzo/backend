@@ -11,8 +11,8 @@
  * `[{ slug, field?, message }]`.
  */
 
-import { env } from '@/config/env.js';
 import { AppError } from '@/shared/errors/app-error.js';
+import { trustedAssetHosts } from '@/shared/storage/trusted-hosts.js';
 import { parseAppVersion } from '@/shared/semver.js';
 import { contrastRatio, WCAG_AA_MIN } from './contrast.js';
 import type { CmsThemeRow } from './theme-render.js';
@@ -27,19 +27,8 @@ import {
 
 export type ThemeValidationFailure = { slug: string; field?: string; message: string };
 
-/**
- * Hosts a theme asset URL may point at — our own media infrastructure only. Derived from
- * env so tests (STORAGE_DRIVER=memory -> memory.test) need no special-casing, and so a
- * pasted https://random-site.xyz/sparkles.json can never ship to every phone.
- */
-export function trustedAssetHosts(): Set<string> {
-  const hosts = new Set<string>();
-  if (env.S3_PUBLIC_BASE_URL) hosts.add(new URL(env.S3_PUBLIC_BASE_URL).host);
-  if (env.STORAGE_DRIVER === 'cloudinary' || env.CLOUDINARY_CLOUD_NAME) hosts.add('res.cloudinary.com');
-  if (env.STORAGE_DRIVER === 'memory') hosts.add('memory.test');
-  return hosts;
-}
-
+// Theme assets may only point at our own media infrastructure (see trusted-hosts.ts), so a
+// pasted https://random-site.xyz/sparkles.json can never ship to every phone.
 function checkAssetUrl(url: string, field: string, slug: string, out: ThemeValidationFailure[]): void {
   let parsed: URL;
   try {
