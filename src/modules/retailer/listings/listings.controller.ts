@@ -369,9 +369,14 @@ function sanitizeLongDescription(
   return clean;
 }
 
+/** A drizzle transaction handle, as passed to the controller's own transactions. */
+export type ListingTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 export async function createListing(input: {
   auth: Auth;
   body: z.infer<typeof CreateListingBody>;
+  /** Runs inside the insert transaction — the chat links its session here so a draft can never exist unlinked. */
+  inTx?: (tx: ListingTx, row: typeof productListings.$inferSelect) => Promise<void>;
 }) {
   const retailer = await loadRetailer(input.auth.sub);
   const store = await loadOwnedStore(retailer.storeId);
@@ -441,6 +446,7 @@ export async function createListing(input: {
     // Every listing owns a default group from birth (single-product and
     // custom-template variants land there).
     await insertDefaultGroup(tx, row.id, store.id);
+    if (input.inTx) await input.inTx(tx, row);
     return row;
   });
   if (body.templateId) await bumpTemplateUsage(body.templateId);
@@ -529,6 +535,8 @@ export async function patchListing(input: {
   auth: Auth;
   id: string;
   body: z.infer<typeof PatchListingBody>;
+  /** Runs inside the update transaction (e.g. the chat marks its session published atomically). */
+  inTx?: (tx: ListingTx, row: typeof productListings.$inferSelect) => Promise<void>;
 }) {
   const retailer = await loadRetailer(input.auth.sub);
   const store = await loadOwnedStore(retailer.storeId);
@@ -688,6 +696,7 @@ export async function patchListing(input: {
         actorId: input.auth.sub,
       });
     }
+    if (input.inTx && row) await input.inTx(tx, row);
     return row;
   });
   if (

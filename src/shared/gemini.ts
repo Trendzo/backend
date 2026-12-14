@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { env } from '@/config/env.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { isTrustedMediaUrl } from '@/shared/storage/trusted-hosts.js';
 
 /**
  * Google Gemini provider for AI catalog image generation. Uses
@@ -158,21 +159,50 @@ export function composePrompt(input: GenerateInput): string {
     .join('\n');
 }
 
+/** Reference photos are phone photos compressed to ~1600px; anything bigger is not one. */
+export const MAX_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
+const REFERENCE_IMAGE_TIMEOUT_MS = 15_000;
+
+/**
+ * Download one of OUR stored images so it can be sent to the AI provider inline.
+ *
+ * Callers pass URLs that originate from clients (retailer photos, try-on inputs), so this is
+ * the SSRF boundary: only https URLs on our own media hosts are fetched, redirects are
+ * refused (a trusted host must not bounce us elsewhere), the response must be an image, and
+ * both the wait and the size are capped.
+ */
 export async function fetchReferenceImage(
   url: string,
   signal?: AbortSignal,
 ): Promise<{ data: string; mimeType: string }> {
-  const res = await fetch(url, signal ? { signal } : undefined);
-  if (!res.ok) {
-    throw new AppError(
-      502,
-      ErrorCode.InternalError,
-      `Failed to fetch reference image (${res.status}): ${url}`,
-    );
+  if (!isTrustedMediaUrl(url)) {
+    throw AppError.validation('Photos must be uploaded through the app before they can be used');
   }
-  const mimeType = res.headers.get('content-type') ?? 'image/jpeg';
-  const buf = Buffer.from(await res.arrayBuffer());
-  return { data: buf.toString('base64'), mimeType };
+  const timeout = AbortSignal.timeout(REFERENCE_IMAGE_TIMEOUT_MS);
+  const res = await fetch(url, {
+    redirect: 'error',
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  if (!res.ok) {
+    throw new AppError(502, ErrorCode.InternalError, `Failed to fetch reference image (${res.status})`);
+  }
+  const mimeType = (res.headers.get('content-type') ?? 'image/jpeg').split(';')[0]!.trim().toLowerCase();
+  if (!mimeType.startsWith('image/')) {
+    throw AppError.validation('That file is not a photo');
+  }
+  const tooBig = () => AppError.validation('That photo is too large to process');
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_REFERENCE_IMAGE_BYTES) throw tooBig();
+  // content-length can be absent or wrong; enforce the cap on the bytes actually read.
+  const chunks: Buffer[] = [];
+  let total = 0;
+  if (!res.body) throw new AppError(502, ErrorCode.InternalError, 'Failed to fetch reference image (empty body)');
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    total += chunk.byteLength;
+    if (total > MAX_REFERENCE_IMAGE_BYTES) throw tooBig();
+    chunks.push(Buffer.from(chunk));
+  }
+  return { data: Buffer.concat(chunks).toString('base64'), mimeType };
 }
 
 export async function generateCatalogImage(input: GenerateInput): Promise<GenerateOutput> {
