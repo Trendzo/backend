@@ -89,6 +89,15 @@ describe('guided product chat: step order', () => {
     expect(computePrompt(input(gridDone)).field).toBe('policy');
   });
 
+  it('one size across several colours settles the grid once confirmed', () => {
+    const prompt = computePrompt(input({
+      listing: complete({ variantMode: 'color_size' }),
+      variants: [{ pricePaise: 89900, compareAtPrice: null, groupIsDefault: false, size: null }],
+      colorNames: ['Blue'], state: state({ confirmed: ['copy', 'colors', 'sizes', 'stock'] }),
+    }));
+    expect(prompt.field).toBe('policy');
+  });
+
   it('an unpriced staged row keeps the grid open even if another variant is priced', () => {
     const listingWithPending = complete({
       variantMode: 'color_size',

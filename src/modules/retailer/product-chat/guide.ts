@@ -105,7 +105,8 @@ export function openRequired(input: GuideInput): GuideField[] {
   if (!done(state, 'structure') && !multi) open.push('structure');
   if (multi && (knownColors(input).length === 0 || !done(state, 'colors'))) open.push('colors');
   // Sizes, price and stock are one step: a photo cannot show any of them.
-  const sizesDone = !multi || (knownSizes(input).length > 0 && done(state, 'sizes'));
+  // "One size" is a valid answer, so confirmation (not a non-empty size list) settles it.
+  const sizesDone = !multi || done(state, 'sizes');
   if (!sizesDone || !hasPrice(input) || !done(state, 'stock')) open.push('variantGrid');
   if (!input.caps.delegated && !done(state, 'policy')) open.push('policy');
   return open;
@@ -127,7 +128,7 @@ function progress(input: GuideInput): { done: number; total: number } {
     !!l?.gender,
     !!l && !!l.name.trim() && !!l.description?.trim() && !!l.descriptionLong?.trim() && done(state, 'copy'),
     !!l && (multi ? knownColors(input).length > 0 && done(state, 'colors') : done(state, 'structure')),
-    !!l && hasPrice(input) && done(state, 'stock') && (!multi || (knownSizes(input).length > 0 && done(state, 'sizes'))),
+    !!l && hasPrice(input) && done(state, 'stock') && (!multi || done(state, 'sizes')),
     input.caps.delegated || done(state, 'policy'),
   ];
   return { done: flags.filter(Boolean).length, total: flags.length };
