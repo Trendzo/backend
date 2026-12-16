@@ -8,7 +8,9 @@ import { db } from '@/db/client.js';
 import { productListings } from '@/db/schema/index.js';
 import type { productChatSessions } from '@/db/schema/product-chat.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
+import { env } from '@/config/env.js';
 import { loadGuideInput, guideStateOf } from './context.js';
+import { buildDetected, buildDraft, buildGrid, type DraftView } from './draft.js';
 import { acknowledgement, copyPreview, editQuestion, question } from './copy.js';
 import { computePrompt, promptFor } from './guide.js';
 import { isActiveJob, sessionMockupJob } from './mockups.js';
@@ -31,8 +33,14 @@ function withMockupBlock<T extends { canPublish: boolean; publishIssues: Array<{
   return { ...readiness, canPublish: false, publishIssues: [...readiness.publishIssues, MOCKUPS_PENDING] };
 }
 
+/** Sizes, price and stock are one combined step, so editing any of them reopens the grid. */
+const GRID_FIELDS = ['price', 'stock', 'sizes'];
 const editFieldToGuide = (field: string): GuideField =>
-  (field === 'name' || field === 'description' ? 'name' : field) as GuideField;
+  (field === 'name' || field === 'description' ? 'name' : GRID_FIELDS.includes(field) ? 'variantGrid' : field) as GuideField;
+
+/** A queued job older than this, or any queued job when no worker runs, will not start soon. */
+const QUEUE_STALL_MS = 2 * 60_000;
+const RUN_STALL_MS = 8 * 60_000;
 
 export type SessionView = {
   id: string;
@@ -41,15 +49,30 @@ export type SessionView = {
   isPublished: boolean;
   readiness: ReturnType<typeof withMockupBlock>;
   lastTurnSucceeded: boolean | null;
-  mockupJob: { id: string; status: string; mode: string; outputUrls: string[]; referenceImageUrls: string[]; errorMessage: string | null } | null;
+  mockupJob: {
+    id: string; status: string; mode: string; outputUrls: string[]; referenceImageUrls: string[];
+    errorMessage: string | null; createdAt: string; stalled: boolean;
+  } | null;
   prompt: ProductChatPrompt | null;
+  draft: DraftView | null;
   language: GuideState['language'];
 };
+
+/** True when the job will not finish on its own soon: nothing is working on it. */
+function isStalled(job: NonNullable<Job>): boolean {
+  const now = Date.now();
+  if (job.status === 'queued') {
+    return env.BACKGROUND_JOBS_ENABLED !== 'true' || now - job.createdAt.getTime() > QUEUE_STALL_MS;
+  }
+  if (job.status === 'processing') return now - (job.startedAt ?? job.createdAt).getTime() > RUN_STALL_MS;
+  return false;
+}
 
 const jobView = (job: Job): SessionView['mockupJob'] =>
   job ? {
     id: job.id, status: job.status, mode: job.mode, outputUrls: job.outputUrls,
     referenceImageUrls: job.referenceImageUrls, errorMessage: job.errorMessage,
+    createdAt: job.createdAt.toISOString(), stalled: isStalled(job),
   } : null;
 
 /** Light view for the session list: no prompt, no readiness. */
@@ -57,7 +80,7 @@ export function listView(session: Session): SessionView {
   return {
     id: session.id, listingId: session.listingId, messages: session.messages,
     isPublished: session.publishedAt !== null, readiness: null, lastTurnSucceeded: null,
-    mockupJob: null, prompt: null, language: guideStateOf(session).language,
+    mockupJob: null, prompt: null, draft: null, language: guideStateOf(session).language,
   };
 }
 
@@ -77,29 +100,37 @@ export async function buildView(
 ): Promise<SessionView & { reply: string | null }> {
   const job = await sessionMockupJob(session);
   const mockupActive = isActiveJob(job);
-  const { input, readiness } = await loadGuideInput(auth, session, { mockupActive });
+  const { input, readiness, rows } = await loadGuideInput(auth, session, { mockupActive });
   const listingStatus = session.listingId
     ? (await db.query.productListings.findFirst({
       where: eq(productListings.id, session.listingId), columns: { status: true },
     }))?.status : null;
   const isPublished = !!session.publishedAt || listingStatus === 'active';
   const guide = input.state;
-  const prompt = isPublished ? null
+  const basePrompt = isPublished ? null
     : guide.focus ? editPrompt(guide.focus, input) : computePrompt(input);
+  // The cards a prompt renders are built from the real rows, so they are never stale.
+  const prompt = basePrompt && {
+    ...basePrompt,
+    ...(basePrompt.kind === 'detected' && { detected: await buildDetected(input, rows) }),
+    ...(basePrompt.kind === 'variantGrid' && { grid: buildGrid(input, rows) }),
+  };
+  const draft = await buildDraft(input, rows, computePrompt(input).progress);
   const blocked = withMockupBlock(readiness, job);
 
   let reply: string | null = null;
   if (extra && prompt) {
     const issues = prompt.field === 'review' && blocked && !blocked.canPublish
       ? blocked.publishIssues.map((i) => i.message) : [];
-    const ask = guide.focus ? editQuestion(guide.focus, guide.language) : question(prompt.field, guide.language, { issues });
+    const ask = guide.focus && !GRID_FIELDS.includes(guide.focus)
+      ? editQuestion(guide.focus, guide.language) : question(prompt.field, guide.language, { issues });
     const preview = !guide.focus && prompt.field === 'copy' && input.listing
       ? `\n${copyPreview(input.listing.name, input.listing.description ?? '')}` : '';
     reply = `${acknowledgement(extra.saved ?? [], guide.language)}${(extra.notes ?? []).join(' ')}${extra.notes?.length ? ' ' : ''}${ask}${preview}`.trim();
   }
   return {
     id: session.id, listingId: session.listingId, messages: session.messages, isPublished,
-    readiness: blocked, lastTurnSucceeded, mockupJob: jobView(job), prompt,
+    readiness: blocked, lastTurnSucceeded, mockupJob: jobView(job), prompt, draft,
     language: guide.language, reply,
   };
 }

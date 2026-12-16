@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { computePrompt, firstOpenRequired, promptFor, type GuideInput, type GuideListing } from './guide.js';
+import { computePrompt, firstOpenRequired, openRequired, promptFor, type GuideInput, type GuideListing } from './guide.js';
 import { EMPTY_HINTS, type GuideState } from './types.js';
 
 const state = (over: Partial<GuideState> = {}): GuideState => ({
-  skipped: [], confirmed: [], focus: null, language: 'en', hints: { ...EMPTY_HINTS }, ...over,
+  skipped: [], confirmed: [], focus: null, language: 'en', hints: { ...EMPTY_HINTS },
+  analysis: null, aiFilled: [], ...over,
 });
 
 const listing = (over: Partial<GuideListing> = {}): GuideListing => ({
@@ -41,32 +42,54 @@ describe('guided product chat: step order', () => {
     expect(computePrompt(confirmed).field).toBe('structure');
   });
 
-  it('single product: price, then stock, then policy', () => {
+  it('after the photos were read, one detected card replaces category, gender, name and copy', () => {
+    const detected = input({ listing: complete(), state: state({ aiFilled: ['name', 'category', 'gender'] }) });
+    expect(computePrompt(detected)).toMatchObject({ field: 'detected', kind: 'detected' });
+    expect(computePrompt(detected).chips.map((c) => c.label)).toEqual(['Looks good']);
+    const confirmed = input({ listing: complete(), state: state({ aiFilled: ['name'], confirmed: ['detected', 'copy', 'structure', 'colors'] }) });
+    expect(computePrompt(confirmed).field).toBe('variantGrid');
+  });
+
+  it('offers "not N colours" only when the photos were split into colours', () => {
+    const colours = state({
+      aiFilled: ['colors'],
+      analysis: { grouping: 'color_variants', colors: [{ name: 'Mustard', hex: null, photoCount: 2 }, { name: 'Navy', hex: null, photoCount: 2 }], photoCount: 4, leftoverCount: 0 },
+    });
+    const prompt = computePrompt(input({ listing: complete({ variantMode: 'color_size' }), state: colours }));
+    expect(prompt.chips.map((c) => c.label)).toEqual(['Looks good', 'Not 2 colours']);
+  });
+
+  it('a draft that skipped photo reading still asks for category first', () => {
+    expect(computePrompt(input({ listing: listing({ galleryUrls: ['u'] }) })).field).toBe('category');
+  });
+
+  it('single product: sizes, price and stock are ONE step, then policy', () => {
     const base = { listing: complete(), state: state({ confirmed: ['copy', 'structure'] }) };
-    expect(computePrompt(input(base)).field).toBe('price');
+    expect(computePrompt(input(base))).toMatchObject({ field: 'variantGrid', kind: 'variantGrid' });
     const priced = { ...base, variants: [{ pricePaise: 50000, compareAtPrice: null, groupIsDefault: true, size: null }] };
-    expect(computePrompt(input(priced)).field).toBe('stock');
+    expect(computePrompt(input(priced)).field).toBe('variantGrid'); // price known, stock not confirmed
     const stocked = { ...priced, state: state({ confirmed: ['copy', 'structure', 'stock'] }) };
     expect(computePrompt(input(stocked)).field).toBe('policy');
   });
 
-  it('several colours and sizes: colours, then sizes, then price', () => {
+  it('several colours: colours, then one grid for sizes, price and stock', () => {
     const multi = complete({ variantMode: 'color_size' });
-    const base = { listing: multi, state: state({ confirmed: ['copy', 'structure'] }) };
+    const base = { listing: multi, state: state({ confirmed: ['copy'] }) };
     expect(computePrompt(input(base)).field).toBe('colors');
     const withColors = {
       listing: complete({ variantMode: 'color_size', draftVariantData: { colors: [{ name: 'Blue', sizes: [{ size: '', price: '', stock: '0' }] }] } }),
-      state: state({ confirmed: ['copy', 'structure', 'colors'] }),
+      state: state({ confirmed: ['copy', 'colors'] }),
     };
-    expect(computePrompt(input(withColors)).field).toBe('sizes');
-    const withSizes = {
-      listing: complete({ variantMode: 'color_size', draftVariantData: { colors: [{ name: 'Blue', sizes: [{ size: 'M', price: '', stock: '0' }] }] } }),
-      state: state({ confirmed: ['copy', 'structure', 'colors', 'sizes'] }),
+    expect(computePrompt(input(withColors)).field).toBe('variantGrid');
+    const gridDone = {
+      listing: complete({ variantMode: 'color_size' }),
+      variants: [{ pricePaise: 50000, compareAtPrice: null, groupIsDefault: false, size: 'M' }], colorNames: ['Blue'],
+      state: state({ confirmed: ['copy', 'colors', 'sizes', 'stock'] }),
     };
-    expect(computePrompt(input(withSizes)).field).toBe('price');
+    expect(computePrompt(input(gridDone)).field).toBe('policy');
   });
 
-  it('an unpriced staged row keeps the price question open even if another variant is priced', () => {
+  it('an unpriced staged row keeps the grid open even if another variant is priced', () => {
     const listingWithPending = complete({
       variantMode: 'color_size',
       draftVariantData: { colors: [{ name: 'Red', sizes: [{ size: 'M', price: '', stock: '0' }] }] },
@@ -74,9 +97,9 @@ describe('guided product chat: step order', () => {
     const prompt = computePrompt(input({
       listing: listingWithPending,
       variants: [{ pricePaise: 50000, compareAtPrice: null, groupIsDefault: false, size: 'S' }],
-      colorNames: ['Blue'], state: state({ confirmed: ['copy', 'structure', 'colors', 'sizes'] }),
+      colorNames: ['Blue'], state: state({ confirmed: ['copy', 'colors', 'sizes', 'stock'] }),
     }));
-    expect(prompt.field).toBe('price');
+    expect(prompt.field).toBe('variantGrid');
   });
 
   it('skips the policy question when the platform controls policy', () => {
@@ -87,26 +110,20 @@ describe('guided product chat: step order', () => {
     expect(firstOpenRequired(delegated)).toBeNull();
   });
 
-  it('asks optional fields once each, honours skip and skip-all, then reviews', () => {
+  it('never asks optional details one by one: required done goes straight to review', () => {
     const ready = {
       listing: complete(), variants: [{ pricePaise: 100, compareAtPrice: null, groupIsDefault: true, size: null }],
+      state: state({ confirmed: ['copy', 'structure', 'stock', 'policy'] }),
     };
-    const confirmed = ['copy', 'structure', 'stock', 'policy'];
-    expect(computePrompt(input({ ...ready, state: state({ confirmed }) })).field).toBe('brand');
-    expect(computePrompt(input({ ...ready, state: state({ confirmed, skipped: ['brand'] }) })).field).toBe('mrp');
-    const skipAll = state({ confirmed, skipped: ['brand', 'mrp', 'occasion', 'ageGroups', 'mockups'] });
-    expect(computePrompt(input({ ...ready, state: skipAll })).field).toBe('review');
-  });
-
-  it('does not offer mockups without permission, and counts progress out of seven required steps', () => {
-    const ready = {
-      listing: complete(), variants: [{ pricePaise: 100, compareAtPrice: null, groupIsDefault: true, size: null }],
-      caps: { canMockups: false, delegated: false, mockupStarted: false },
-    };
-    const skipped = state({ confirmed: ['copy', 'structure', 'stock', 'policy'], skipped: ['brand', 'mrp', 'occasion', 'ageGroups'] });
-    const prompt = computePrompt(input({ ...ready, state: skipped }));
+    const prompt = computePrompt(input(ready));
     expect(prompt.field).toBe('review');
     expect(prompt.progress).toEqual({ done: 7, total: 7 });
+    expect(prompt.chips.map((c) => c.label)).toEqual(['Name', 'Category', 'Price', 'Stock', 'Brand', 'Occasion', 'Age group']);
+  });
+
+  it('lists every open required step, in order, for the missing-items chips', () => {
+    const open = openRequired(input({ listing: complete({ categoryId: null, gender: null }), state: state() }));
+    expect(open).toEqual(['category', 'gender', 'copy', 'structure', 'variantGrid', 'policy']);
   });
 
   it('category chips come from photo hints and offer the full picker', () => {

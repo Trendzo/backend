@@ -15,6 +15,11 @@ const QUESTIONS: Record<Exclude<GuideField, 'review'>, Lines> = {
     hi: 'चलिए प्रोडक्ट जोड़ते हैं। पहले उसकी फोटो जोड़िए।',
     hinglish: 'Chaliye product add karte hain. Pehle uski photos add kijiye.',
   },
+  detected: {
+    en: 'I looked at your photos and filled in what I could. Please check it.',
+    hi: 'मैंने आपकी फोटो देखकर जितना हो सका भर दिया है। कृपया जाँच लीजिए।',
+    hinglish: 'Maine aapki photos dekhkar jitna ho saka bhar diya hai. Kripya check kar lijiye.',
+  },
   category: {
     en: 'Which category does it belong to?',
     hi: 'यह किस कैटेगरी का प्रोडक्ट है?',
@@ -54,6 +59,11 @@ const QUESTIONS: Record<Exclude<GuideField, 'review'>, Lines> = {
     en: 'Which sizes are available?',
     hi: 'कौन-कौन से साइज़ उपलब्ध हैं?',
     hinglish: 'Kaun-kaun se sizes available hain?',
+  },
+  variantGrid: {
+    en: 'The last part I cannot see in a photo: sizes, price and stock.',
+    hi: 'आखिरी हिस्सा जो फोटो में नहीं दिखता: साइज़, कीमत और स्टॉक।',
+    hinglish: 'Aakhri hissa jo photo mein nahi dikhta: sizes, price aur stock.',
   },
   price: {
     en: 'What is the selling price in rupees?',

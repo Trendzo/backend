@@ -16,6 +16,7 @@ import { isTrustedMediaUrl } from '@/shared/storage/trusted-hosts.js';
 import { cancel as cancelMockup, dismiss as dismissMockup } from '../bulk-mockups/bulk-mockups.controller.js';
 import { getListingReadiness, patchListing } from '../listings/listings.controller.js';
 import { PatchListingBody } from '../listings/listings.validators.js';
+import { analyzePhotos, type AnalysisResult } from './analyze.js';
 import { applyTurn } from './apply.js';
 import { guideStateOf, loadGuideInput } from './context.js';
 import { question } from './copy.js';
@@ -83,6 +84,7 @@ const ChatState = Annotation.Root({
   mockupJobId: Annotation<string | null>(),
   currentField: Annotation<GuideField>(),
   understood: Annotation<Understanding | null>(),
+  analysis: Annotation<AnalysisResult | null>(),
   saved: Annotation<string[]>(),
   notes: Annotation<string[]>(),
   succeeded: Annotation<boolean>(),
@@ -97,17 +99,30 @@ async function understandNode(state: ChatStateValue, config: RunnableConfig) {
     const currentField = (state.guide.focus
       ? (state.guide.focus === 'description' ? 'name' : state.guide.focus) as GuideField
       : computePrompt(input).field);
-    if (state.action) return { currentField, understood: null };
-    // Look at the photos that arrived with this message; if none and the product has no
-    // category yet, look at the first saved photo so the assistant can suggest one.
+    if (state.action) return { currentField, understood: null, analysis: null };
     const gallery = input.listing?.galleryUrls ?? [];
-    const toLookAt = state.imageUrls.length ? state.imageUrls
-      : !input.listing?.categoryId && gallery[0] ? [gallery[0]] : [];
+    // New photos: look at them together with the ones already on the draft, so "same item,
+    // different colour" is judged across the whole set. A failed analysis must never fail the
+    // turn: the plain chat flow below still works.
+    let analysis: AnalysisResult | null = null;
+    if (state.imageUrls.length) {
+      try {
+        analysis = await analyzePhotos({ urls: [...gallery, ...state.imageUrls], signal });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn(`[product-chat] photo analysis failed, continuing without it: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (analysis && !state.message.trim()) return { currentField, understood: null, analysis };
+    // With an analysis the photos were already read; the message is understood as text only.
+    const toLookAt = analysis ? []
+      : state.imageUrls.length ? state.imageUrls
+        : !input.listing?.categoryId && gallery[0] ? [gallery[0]] : [];
     const understood = await understand({
       field: currentField, focus: state.guide.focus, history: state.session.messages,
       message: state.message, imageUrls: toLookAt, signal,
     });
-    return { currentField, understood };
+    return { currentField, understood, analysis };
   });
 }
 
@@ -117,7 +132,7 @@ async function applyNode(state: ChatStateValue, config: RunnableConfig) {
     const result = await applyTurn({
       auth: state.auth, sessionId: state.session.id, listingId: state.listingId, mockupJobId: state.mockupJobId,
       guide: state.guide, currentField: state.currentField, message: state.message, imageUrls: state.imageUrls,
-      action: state.action, understood: state.understood, signal: turnOf(config).signal,
+      action: state.action, understood: state.understood, analysis: state.analysis, signal: turnOf(config).signal,
     });
     return {
       listingId: result.listingId, mockupJobId: result.mockupJobId, guide: result.guide,
@@ -255,7 +270,7 @@ const routes: FastifyPluginAsyncZod = async (app) => {
         const result = await graph.invoke({
           auth, session, message: req.body.text, imageUrls: req.body.imageUrls, action: req.body.action ?? null,
           guide: guideStateOf(session), listingId: session.listingId, mockupJobId: session.mockupJobId,
-          currentField: 'photos' as GuideField, understood: null, saved: [], notes: [], succeeded: true,
+          currentField: 'photos' as GuideField, understood: null, analysis: null, saved: [], notes: [], succeeded: true,
         }, { signal: controller.signal, configurable: { turn } });
         outcome = {
           guide: result.guide, listingId: result.listingId, mockupJobId: result.mockupJobId,

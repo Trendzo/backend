@@ -88,62 +88,46 @@ function hasPrice(input: GuideInput): boolean {
 }
 
 const done = (state: GuideState, field: string) => state.confirmed.includes(field);
-const skipped = (state: GuideState, field: string) => state.skipped.includes(field);
+
+/** Every required step still open, in conversation order (the first is what gets asked next). */
+export function openRequired(input: GuideInput): GuideField[] {
+  const { listing: l, state } = input;
+  if (!l || l.galleryUrls.length === 0) return ['photos'];
+  const open: GuideField[] = [];
+  // What the photos revealed is confirmed first, in one card, before anything else is asked.
+  if (state.aiFilled.length > 0 && !done(state, 'detected')) open.push('detected');
+  if (!l.categoryId) open.push('category');
+  if (!l.gender) open.push('gender');
+  if (!l.name.trim()) open.push('name');
+  else if (!l.description?.trim() || !l.descriptionLong?.trim()) open.push('description');
+  else if (!done(state, 'copy')) open.push('copy');
+  const multi = l.variantMode === 'color_size';
+  if (!done(state, 'structure') && !multi) open.push('structure');
+  if (multi && (knownColors(input).length === 0 || !done(state, 'colors'))) open.push('colors');
+  // Sizes, price and stock are one step: a photo cannot show any of them.
+  const sizesDone = !multi || (knownSizes(input).length > 0 && done(state, 'sizes'));
+  if (!sizesDone || !hasPrice(input) || !done(state, 'stock')) open.push('variantGrid');
+  if (!input.caps.delegated && !done(state, 'policy')) open.push('policy');
+  return open;
+}
 
 /** The first required step that is not yet satisfied, or null when the draft is complete. */
 export function firstOpenRequired(input: GuideInput): GuideField | null {
-  const { listing: l, state } = input;
-  if (!l || l.galleryUrls.length === 0) return 'photos';
-  if (!l.categoryId) return 'category';
-  if (!l.gender) return 'gender';
-  if (!l.name.trim()) return 'name';
-  if (!l.description?.trim() || !l.descriptionLong?.trim()) return 'description';
-  if (!done(state, 'copy')) return 'name'; // confirm step is rendered by the name/description pair
-  if (!done(state, 'structure') && l.variantMode !== 'color_size') return 'structure';
-  if (l.variantMode === 'color_size') {
-    if (knownColors(input).length === 0 || !done(state, 'colors')) return 'colors';
-    if (knownSizes(input).length === 0 || !done(state, 'sizes')) return 'sizes';
-  }
-  if (!hasPrice(input)) return 'price';
-  if (!done(state, 'stock')) return 'stock';
-  if (!input.caps.delegated && !done(state, 'policy')) return 'policy';
-  return null;
-}
-
-function nextOptional(input: GuideInput): GuideField | null {
-  const { listing: l, state, caps } = input;
-  if (!l) return null;
-  const open = (field: GuideField, filled: boolean) => !filled && !skipped(state, field);
-  if (open('brand', !!l.brandId)) return 'brand';
-  const hasMrp = input.variants.some((v) => v.compareAtPrice !== null) || Number(staged(l).baseMrp) > 0;
-  if (open('mrp', hasMrp)) return 'mrp';
-  if (open('occasion', l.occasion.length > 0)) return 'occasion';
-  if (open('ageGroups', l.ageGroups.length > 0)) return 'ageGroups';
-  if (caps.canMockups && open('mockups', caps.mockupStarted)) return 'mockups';
-  return null;
-}
-
-/** All optional steps still open, for the "skip all" shortcut. */
-function optionalOpenCount(input: GuideInput): number {
-  const { listing: l, state, caps } = input;
-  if (!l) return 0;
-  const hasMrp = input.variants.some((v) => v.compareAtPrice !== null) || Number(staged(l).baseMrp) > 0;
-  const checks: Array<[GuideField, boolean]> = [
-    ['brand', !!l.brandId], ['mrp', hasMrp], ['occasion', l.occasion.length > 0],
-    ['ageGroups', l.ageGroups.length > 0], ['mockups', !caps.canMockups || caps.mockupStarted],
-  ];
-  return checks.filter(([field, filled]) => !filled && !skipped(state, field)).length;
+  const open = openRequired(input)[0] ?? null;
+  // The confirm step is rendered by the name/description pair.
+  return open === 'copy' ? 'name' : open;
 }
 
 function progress(input: GuideInput): { done: number; total: number } {
   const { listing: l, state } = input;
+  const multi = l?.variantMode === 'color_size';
   const flags = [
     !!l && l.galleryUrls.length > 0,
     !!l?.categoryId,
     !!l?.gender,
     !!l && !!l.name.trim() && !!l.description?.trim() && !!l.descriptionLong?.trim() && done(state, 'copy'),
-    !!l && (done(state, 'structure') || l.variantMode === 'color_size'),
-    !!l && hasPrice(input) && done(state, 'stock'),
+    !!l && (multi ? knownColors(input).length > 0 && done(state, 'colors') : done(state, 'structure')),
+    !!l && hasPrice(input) && done(state, 'stock') && (!multi || (knownSizes(input).length > 0 && done(state, 'sizes'))),
     input.caps.delegated || done(state, 'policy'),
   ];
   return { done: flags.filter(Boolean).length, total: flags.length };
@@ -170,7 +154,7 @@ function build(
     chips: rest.chips ?? [],
     browse: rest.browse ?? null,
     allowSkip: rest.allowSkip ?? false,
-    canSkipAll: optionalOpenCount(input) > 1 && rest.allowSkip === true,
+    canSkipAll: false,
     progress: progress(input),
     hint: rest.hint ?? null,
   };
@@ -182,6 +166,14 @@ export function promptFor(field: GuideField, input: GuideInput): ProductChatProm
   switch (field) {
     case 'photos':
       return build(field, input, { kind: 'photos' });
+    case 'detected': {
+      const n = state.analysis?.grouping === 'color_variants' ? state.analysis.colors.length : 0;
+      const chips = [answer('detected', 'ok', 'Looks good')];
+      if (n > 1) chips.push(answer('detected', 'single', `Not ${n} colours`));
+      return build(field, input, { kind: 'detected', chips });
+    }
+    case 'variantGrid':
+      return build(field, input, { kind: 'variantGrid', hint: 'e.g. 899, 10 each' });
     case 'category': {
       const chips = state.hints.categoryIds
         .filter((id) => lookups.categoryLabels.has(id))
@@ -283,16 +275,20 @@ export function promptFor(field: GuideField, input: GuideInput): ProductChatProm
           chip('edit:price', 'Price', { type: 'edit', field: 'price' }),
           chip('edit:stock', 'Stock', { type: 'edit', field: 'stock' }),
           chip('edit:brand', 'Brand', { type: 'edit', field: 'brand' }),
+          chip('edit:occasion', 'Occasion', { type: 'edit', field: 'occasion' }),
+          chip('edit:ageGroups', 'Age group', { type: 'edit', field: 'ageGroups' }),
         ],
       });
   }
 }
 
-/** The next prompt for this draft, or the review card when nothing is left to ask. */
+/**
+ * The next prompt for this draft, or the review card when nothing is left to ask. Optional
+ * details (brand, MRP, occasion, age group, studio photos) are never asked one by one: the AI
+ * fills what it can see, and the rest are chips on the review card.
+ */
 export function computePrompt(input: GuideInput): ProductChatPrompt {
   const required = firstOpenRequired(input);
   if (required) return promptFor(required, input);
-  const optional = nextOptional(input);
-  if (optional) return promptFor(optional, input);
   return promptFor('review', input);
 }

@@ -32,6 +32,8 @@ export function guideStateOf(session: Pick<Session, 'guideState'>): GuideState {
       colors: raw.hints?.colors ?? EMPTY_HINTS.colors,
       gender: raw.hints?.gender ?? null,
     },
+    analysis: raw.analysis ?? null,
+    aiFilled: raw.aiFilled ?? [],
   };
 }
 
@@ -62,7 +64,7 @@ export async function loadGuideInput(
   auth: Auth,
   session: Session,
   opts: { mockupActive: boolean },
-): Promise<{ input: GuideInput; readiness: ReadinessLike | null }> {
+): Promise<{ input: GuideInput; readiness: ReadinessLike | null; rows: GuideRows }> {
   const state = guideStateOf(session);
   const [store, canMockups] = await Promise.all([
     db.query.retailerStores.findFirst({
@@ -135,8 +137,15 @@ export async function loadGuideInput(
       sizeValues: scale?.values ?? [],
     },
   };
-  return { input, readiness };
+  return { input, readiness, rows: { listing: listingRow ?? null, variants: variantRows, groups } };
 }
+
+/** The raw rows `loadGuideInput` already read, handed on so the view needs no second round trip. */
+export type GuideRows = {
+  listing: typeof productListings.$inferSelect | null;
+  variants: Array<typeof variants.$inferSelect>;
+  groups: Array<typeof variantGroups.$inferSelect>;
+};
 
 type ReadinessLike = NonNullable<GuideInput['readiness']>;
 
