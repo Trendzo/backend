@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { computePrompt, firstOpenRequired, openRequired, promptFor, type GuideInput, type GuideListing } from './guide.js';
+import { missingItems } from './draft.js';
 import { EMPTY_HINTS, type GuideState } from './types.js';
 
 const state = (over: Partial<GuideState> = {}): GuideState => ({
@@ -33,6 +34,19 @@ describe('guided product chat: step order', () => {
     expect(firstOpenRequired(input({ listing: listing({ galleryUrls: ['u'], categoryId: 'c' }) }))).toBe('gender');
     expect(firstOpenRequired(input({ listing: listing({ galleryUrls: ['u'], categoryId: 'c', gender: 'her' }) }))).toBe('name');
     expect(firstOpenRequired(input({ listing: listing({ galleryUrls: ['u'], categoryId: 'c', gender: 'her', name: 'K' }) }))).toBe('description');
+  });
+
+  it('does not block on photos: details given first are followed up, photos are asked last', () => {
+    const noPhotos = (over: Partial<GuideListing> = {}) => complete({ galleryUrls: [], ...over });
+    expect(firstOpenRequired(input({ listing: noPhotos({ categoryId: null }) }))).toBe('category');
+    expect(firstOpenRequired(input({ listing: noPhotos({ name: '' }) }))).toBe('name');
+    // Everything else answered (policy included): only the photos remain.
+    const answered = input({
+      listing: noPhotos(), variants: [{ pricePaise: 9900, compareAtPrice: null, groupIsDefault: true, size: null }],
+      state: state({ confirmed: ['copy', 'structure', 'stock', 'policy'] }),
+    });
+    expect(openRequired(answered)).toEqual(['photos']);
+    expect(missingItems(answered).map((m) => m.id)).toEqual(['photos']);
   });
 
   it('shows the confirm card for drafted copy until the retailer confirms it', () => {

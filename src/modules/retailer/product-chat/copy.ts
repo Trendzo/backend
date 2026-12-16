@@ -11,9 +11,9 @@ type Lines = Record<ReplyLanguage, string>;
 
 const QUESTIONS: Record<Exclude<GuideField, 'review'>, Lines> = {
   photos: {
-    en: 'Let us add your product. Start by adding photos of it.',
-    hi: 'चलिए प्रोडक्ट जोड़ते हैं। पहले उसकी फोटो जोड़िए।',
-    hinglish: 'Chaliye product add karte hain. Pehle uski photos add kijiye.',
+    en: 'Send photos of your product, or just tell me about it. Either order works.',
+    hi: 'अपने प्रोडक्ट की फोटो भेजिए, या बस उसके बारे में बताइए। जिस क्रम में चाहें।',
+    hinglish: 'Apne product ki photos bhejiye, ya bas uske baare mein bataiye. Jis order mein chahein.',
   },
   detected: {
     en: 'I looked at your photos and filled in what I could. Please check it.',

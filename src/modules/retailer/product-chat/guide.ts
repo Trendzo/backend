@@ -92,7 +92,9 @@ const done = (state: GuideState, field: string) => state.confirmed.includes(fiel
 /** Every required step still open, in conversation order (the first is what gets asked next). */
 export function openRequired(input: GuideInput): GuideField[] {
   const { listing: l, state } = input;
-  if (!l || l.galleryUrls.length === 0) return ['photos'];
+  if (!l) return ['photos'];
+  // Details and photos can arrive in any order: a draft with no photos yet keeps asking for
+  // everything else, and the photos are requested last instead of blocking the conversation.
   const open: GuideField[] = [];
   // What the photos revealed is confirmed first, in one card, before anything else is asked.
   if (state.aiFilled.length > 0 && !done(state, 'detected')) open.push('detected');
@@ -109,6 +111,7 @@ export function openRequired(input: GuideInput): GuideField[] {
   const sizesDone = !multi || done(state, 'sizes');
   if (!sizesDone || !hasPrice(input) || !done(state, 'stock')) open.push('variantGrid');
   if (!input.caps.delegated && !done(state, 'policy')) open.push('policy');
+  if (l.galleryUrls.length === 0) open.push('photos');
   return open;
 }
 

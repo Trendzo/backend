@@ -222,8 +222,8 @@ async function factsFromGrid(action: Extract<ChatAction, { type: 'grid' }>, list
  * Returns the names of the fields the AI filled (shown with an "AI" tag in the app).
  */
 async function factsFromAnalysis(
-  a: PhotoAnalysis, plan: PhotoPlan, facts: Facts, listing: Listing | null, guide: GuideState,
-  labels: Map<string, string>, notes: string[], signal: AbortSignal | undefined,
+  a: PhotoAnalysis, facts: Facts, listing: Listing | null, guide: GuideState,
+  labels: Map<string, string>, notes: string[], signal: AbortSignal | undefined, colorsApply: boolean,
 ): Promise<string[]> {
   const filled: string[] = [];
   const blank = (v: string | null | undefined) => !v?.trim();
@@ -248,7 +248,7 @@ async function factsFromAnalysis(
     if (resolved.categoryId) { facts.categoryId = resolved.categoryId; filled.push('category'); }
     if (resolved.brandId) { facts.brandId = resolved.brandId; filled.push('brand'); }
   }
-  if (plan.makeVariants) filled.push('colors');
+  if (colorsApply) filled.push('colors');
   return filled;
 }
 
@@ -571,8 +571,20 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
     if (u.intent === 'confirm' && input.currentField === 'detected') facts.confirm.push('detected', 'copy', 'structure', 'colors');
   }
 
+  // Photos can arrive after the retailer has already given prices or chosen "one colour". Colours the
+  // photos show only become variants on a draft that has none yet; otherwise they are mentioned, not forced.
+  const existingVariants = listingId
+    ? await db.query.variants.findMany({ where: eq(variants.listingId, listingId), columns: { id: true } }) : [];
+  const chosenSingle = guide.confirmed.includes('structure') && listing?.variantMode === 'single';
+  const colorsApply = !!plan?.makeVariants && existingVariants.length === 0 && !chosenSingle
+    && listing?.variantMode !== 'custom';
+  if (plan?.makeVariants && !colorsApply && listing?.variantMode !== 'color_size') {
+    notes.push(`I can see ${plan.groups.length} colours in your photos, but this product is already set up as one. Tell me if you want them as separate colours.`);
+  }
+
   if (plan && input.analysis && !action) {
-    const filled = await factsFromAnalysis(input.analysis.analysis, plan, facts, listing, guide, labels, notes, input.signal);
+    const filled = await factsFromAnalysis(input.analysis.analysis, facts, listing, guide, labels, notes, input.signal,
+      colorsApply && listing?.variantMode !== 'color_size');
     guide.aiFilled = [...new Set([...guide.aiFilled, ...filled])];
     guide.analysis = {
       grouping: plan.makeVariants ? 'color_variants' : plan.kind === 'different_products' ? 'different_products' : 'same_product_angles',
@@ -689,7 +701,7 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
     }
 
     guard();
-    if (plan?.makeVariants && listing.variantMode !== 'color_size' && listing.variantMode !== 'custom') {
+    if (plan && colorsApply && listing.variantMode !== 'color_size' && listing.variantMode !== 'custom') {
       // Colours the photos showed become variants, each carrying its own photos (best first).
       const savedVariants = await db.query.variants.findMany({ where: eq(variants.listingId, listingId) });
       if (!savedVariants.length) {
@@ -702,6 +714,26 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
           })) },
         }) });
         saved.push(`${plan.groups.length} colours (${plan.groups.map((g) => g.name).join(', ')})`);
+      }
+    }
+    if (plan?.makeVariants && listing.variantMode === 'color_size' && existingVariants.length === 0) {
+      // The retailer named the colours first; give each the photos that show it.
+      const previous = (listing.draftVariantData ?? {}) as { colors?: StagedColor[] };
+      let matched = 0;
+      const colors = (previous.colors ?? []).map((c) => {
+        const group = plan.groups.find((g) => g.name.trim().toLowerCase() === c.name.trim().toLowerCase());
+        if (!group) return c;
+        matched += 1;
+        return {
+          ...c, ...(!c.colorHex && group.hex && { colorHex: group.hex }),
+          sizes: c.sizes.map((s) => ({ ...s, imageUrls: s.imageUrls?.length ? s.imageUrls : group.photos.slice(0, 20) })),
+        };
+      });
+      if (matched) {
+        await patchListing({ auth: input.auth, id: listingId, body: PatchListingBody.parse({
+          draftVariantData: { ...(listing.draftVariantData as Record<string, unknown>), colors },
+        }) });
+        saved.push(`photos matched to ${matched} colour${matched === 1 ? '' : 's'}`);
       }
     }
     if (facts.collapseColors && listing.variantMode === 'color_size') {
