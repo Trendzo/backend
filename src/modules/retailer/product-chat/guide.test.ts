@@ -53,7 +53,7 @@ describe('guided product chat: step order', () => {
   it('offers "not N colours" only when the photos were split into colours', () => {
     const colours = state({
       aiFilled: ['colors'],
-      analysis: { grouping: 'color_variants', colors: [{ name: 'Mustard', hex: null, photoCount: 2 }, { name: 'Navy', hex: null, photoCount: 2 }], photoCount: 4, leftoverCount: 0 },
+      analysis: { grouping: 'color_variants', colors: [{ name: 'Mustard', hex: null, photoCount: 2 }, { name: 'Navy', hex: null, photoCount: 2 }], photoCount: 4, leftoverCount: 0, leftoverUrls: [] },
     });
     const prompt = computePrompt(input({ listing: complete({ variantMode: 'color_size' }), state: colours }));
     expect(prompt.chips.map((c) => c.label)).toEqual(['Looks good', 'Not 2 colours']);

@@ -32,7 +32,7 @@ export function guideStateOf(session: Pick<Session, 'guideState'>): GuideState {
       colors: raw.hints?.colors ?? EMPTY_HINTS.colors,
       gender: raw.hints?.gender ?? null,
     },
-    analysis: raw.analysis ?? null,
+    analysis: raw.analysis ? { ...raw.analysis, leftoverUrls: raw.analysis.leftoverUrls ?? [] } : null,
     aiFilled: raw.aiFilled ?? [],
   };
 }

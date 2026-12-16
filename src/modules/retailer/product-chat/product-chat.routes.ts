@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
@@ -235,7 +235,12 @@ const routes: FastifyPluginAsyncZod = async (app) => {
       where: and(eq(productChatSessions.retailerId, auth.sub), eq(productChatSessions.storeId, retailer.storeId!)),
       orderBy: [desc(productChatSessions.updatedAt)], limit: 20,
     });
-    return ok(sessions.map(listView));
+    const ids = sessions.map((s) => s.listingId).filter((id): id is string => !!id);
+    const listings = ids.length ? await db.query.productListings.findMany({
+      where: inArray(productListings.id, ids), columns: { id: true, name: true, galleryUrls: true },
+    }) : [];
+    const byId = new Map(listings.map((l) => [l.id, l]));
+    return ok(sessions.map((s) => listView(s, s.listingId ? byId.get(s.listingId) : null)));
   });
 
   app.get('/product-chat/sessions/:id', {

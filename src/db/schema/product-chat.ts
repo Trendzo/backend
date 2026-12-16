@@ -23,6 +23,7 @@ export type ProductChatGuideState = {
     colors: Array<{ name: string; hex: string | null; photoCount: number }>;
     photoCount: number;
     leftoverCount: number;
+    leftoverUrls?: string[];
   } | null;
   aiFilled?: string[];
 };

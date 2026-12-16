@@ -55,6 +55,8 @@ export type SessionView = {
   } | null;
   prompt: ProductChatPrompt | null;
   draft: DraftView | null;
+  /** Session list only: the product's name and cover, so chats read as products rather than "Added 1 photo". */
+  summary?: { name: string; heroUrl: string | null } | null;
   language: GuideState['language'];
 };
 
@@ -76,8 +78,11 @@ const jobView = (job: Job): SessionView['mockupJob'] =>
   } : null;
 
 /** Light view for the session list: no prompt, no readiness. */
-export function listView(session: Session): SessionView {
+export function listView(
+  session: Session, listing?: { name: string; galleryUrls: string[] } | null,
+): SessionView {
   return {
+    summary: listing ? { name: listing.name, heroUrl: listing.galleryUrls[0] ?? null } : null,
     id: session.id, listingId: session.listingId, messages: session.messages,
     isPublished: session.publishedAt !== null, readiness: null, lastTurnSucceeded: null,
     mockupJob: null, prompt: null, draft: null, language: guideStateOf(session).language,

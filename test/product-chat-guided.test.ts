@@ -282,6 +282,9 @@ describe('guided product chat', () => {
       const listing = await db.query.productListings.findFirst({ where: eq(productListings.id, view.listingId) });
       expect(listing?.galleryUrls).toEqual(['https://memory.test/r0.jpg']);
       expect(lastReply(view)).toMatch(/different product/i);
+      expect(view.prompt.detected.leftoverUrls).toEqual(['https://memory.test/r1.jpg']);
+      const list = data(await app.inject({ method: 'GET', url: base, headers: headers() }));
+      expect(list.find((x: { id: string }) => x.id === id).summary).toMatchObject({ name: 'Shirt' });
     } finally { seen = null; }
   });
 

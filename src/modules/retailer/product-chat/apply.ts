@@ -577,10 +577,10 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
     guide.analysis = {
       grouping: plan.makeVariants ? 'color_variants' : plan.kind === 'different_products' ? 'different_products' : 'same_product_angles',
       colors: plan.groups.map((g) => ({ name: g.name, hex: g.hex, photoCount: g.photos.length })),
-      photoCount: plan.galleryOrder.length, leftoverCount: plan.leftover.length,
+      photoCount: plan.galleryOrder.length, leftoverCount: plan.leftover.length, leftoverUrls: plan.leftover,
     };
     if (plan.leftover.length) {
-      notes.push(`${plan.leftover.length} photo${plan.leftover.length === 1 ? ' looks' : 's look'} like a different product, so I left ${plan.leftover.length === 1 ? 'it' : 'them'} out. Add each product in its own chat.`);
+      notes.push(`${plan.leftover.length} photo${plan.leftover.length === 1 ? ' looks' : 's look'} like a different product, so I left ${plan.leftover.length === 1 ? 'it' : 'them'} out.`);
     }
   }
 

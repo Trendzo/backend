@@ -68,7 +68,9 @@ export type PromptKind =
 /** One row of the "here is what I found" card. */
 export type DetectedRow = { key: string; label: string; value: string; ai: boolean; editField: EditableField | null };
 export type DetectedColor = { name: string; hex: string | null; heroUrl: string | null; photoCount: number };
-export type DetectedSpec = { rows: DetectedRow[]; colors: DetectedColor[]; photoCount: number; leftoverCount: number };
+export type DetectedSpec = {
+  rows: DetectedRow[]; colors: DetectedColor[]; photoCount: number; leftoverCount: number; leftoverUrls: string[];
+};
 export type GridSpec = {
   colors: Array<{ name: string; hex: string | null }>;
   /** Sizes the retailer can tap, for this category. */
@@ -115,6 +117,8 @@ export type StoredAnalysis = {
   photoCount: number;
   /** Photos of other products that were left out of this draft. */
   leftoverCount: number;
+  /** Those photos' URLs, so the app can start a separate chat with them. */
+  leftoverUrls: string[];
 };
 
 /** Photo-derived suggestions: shown as chips, never saved without the retailer's tap. */

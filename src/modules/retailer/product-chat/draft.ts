@@ -165,6 +165,7 @@ export async function buildDetected(input: GuideInput, rows: GuideRows): Promise
   return {
     rows: list, colors: draftColors(rows), photoCount: l.galleryUrls.length,
     leftoverCount: input.state.analysis?.leftoverCount ?? 0,
+    leftoverUrls: input.state.analysis?.leftoverUrls ?? [],
   };
 }
 
