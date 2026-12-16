@@ -1,0 +1,12 @@
+node_modules
+dist
+.git
+.github
+.env
+.env.*
+coverage
+.dev-pg-data
+*.tsbuildinfo
+docs
+test
+_wt
