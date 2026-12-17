@@ -7,25 +7,23 @@ import { signAccessToken } from '@/shared/auth/jwt.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { buildApp } from '@/app.js';
 
-vi.mock('@langchain/google', () => ({
-  ChatGoogle: class {
-    withStructuredOutput() {
-      return { invoke: async (messages: Array<[string, string]>) => {
-        const latest = messages.at(-1)?.[1];
-        if (latest === 'Blue linen dress') return {
-          name: 'Blue linen dress', listingPolicy: 'final_sale',
-          occasion: ['Party'], ageGroups: ['18-24'], hsn: '6204',
-        };
-        if (latest === 'Blue shirt size M') return {
-          name: 'Blue shirt', variantRows: [{ color: 'Blue', size: 'M' }],
-        };
-        if (latest === 'price 999') return { priceRupees: 999 };
-        if (latest === 'generate mockups') return { generateMockups: true };
-        if (latest === 'Red kurta with mockups') return { name: 'Red kurta', generateMockups: true };
-        if (latest === 'Slow product') { await new Promise(r => setTimeout(r, 150)); return { name: 'Slow product' }; }
-        return {};
-      } };
-    }
+vi.mock('@/shared/ai-text.js', () => ({
+  // Stands in for the model: canned understanding keyed on the retailer's latest message.
+  generateStructured: async (req: { parts: Array<{ text?: string }> }) => {
+    const text = req.parts.filter((p) => typeof p.text === 'string').at(-1)?.text ?? '';
+    const latest = text.split('Latest retailer message:\n').at(-1)!.trim();
+    if (latest === 'Blue linen dress') return {
+      name: 'Blue linen dress', listingPolicy: 'final_sale',
+      occasion: ['Party'], ageGroups: ['18-24'], hsn: '6204',
+    };
+    if (latest === 'Blue shirt size M') return {
+      name: 'Blue shirt', variantRows: [{ color: 'Blue', size: 'M' }],
+    };
+    if (latest === 'price 999') return { priceRupees: 999 };
+    if (latest === 'generate mockups') return { generateMockups: true };
+    if (latest === 'Red kurta with mockups') return { name: 'Red kurta', generateMockups: true };
+    if (latest === 'Slow product') { await new Promise((r) => setTimeout(r, 150)); return { name: 'Slow product' }; }
+    return {};
   },
 }));
 vi.mock('@/shared/ai-catalog/product-copy.js', () => ({ generateProductCopy: async () => null }));
@@ -193,7 +191,7 @@ describe('partial product draft API', () => {
     const created = await app.inject({ method: 'POST', url: '/api/v1/retailer/product-chat/sessions', headers: headers() });
     const sessionId = data(created).id;
     const first = await app.inject({ method: 'POST', url: `/api/v1/retailer/product-chat/sessions/${sessionId}/messages`,
-      headers: headers(), payload: { text: 'Blue linen dress', imageUrls: ['https://example.com/front.jpg'] } });
+      headers: headers(), payload: { text: 'Blue linen dress', imageUrls: ['https://memory.test/front.jpg'] } });
     expect(first.statusCode).toBe(200);
     const chatListingId = data(first).listingId;
 
@@ -218,7 +216,7 @@ describe('partial product draft API', () => {
     expect(data(adopted).mockupJob).toBeNull();
     const listing = data(await app.inject({ method: 'GET', url: `/api/v1/retailer/listings/${chatListingId}`,
       headers: headers() }));
-    expect(listing.galleryUrls).toEqual(['https://example.com/front.jpg', 'https://example.com/mockup-front.jpg']);
+    expect(listing.galleryUrls).toEqual(['https://memory.test/front.jpg', 'https://example.com/mockup-front.jpg']);
     const job = await db.query.bulkMockupJobs.findFirst({ where: eq(bulkMockupJobs.id, jobId) });
     expect(job?.status).toBe('dismissed');
 

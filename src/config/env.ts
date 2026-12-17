@@ -134,6 +134,11 @@ const EnvSchema = z
     // Empty in production for clean URLs.
     S3_KEY_PREFIX: z.string().default(''),
 
+    // Extra hosts (comma-separated) that count as "our media" for server-side image
+    // fetches and theme assets — legacy hosts that still back stored rows. The storage
+    // host (S3_PUBLIC_BASE_URL / Cloudinary) is always trusted without listing it here.
+    TRUSTED_MEDIA_EXTRA_HOSTS: z.string().optional(),
+
     // S3-compatible object storage (e.g. MinIO) instead of AWS S3. Leave unset for AWS.
     // MinIO and most self-hosted stores need path-style addressing (<endpoint>/<bucket>/<key>).
     S3_ENDPOINT: z.string().url().optional(),
