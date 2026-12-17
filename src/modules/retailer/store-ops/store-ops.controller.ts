@@ -24,6 +24,7 @@ import type {
   HolidayCreateBody,
   InboxQuery,
   NotificationPrefsBody,
+  AutoAcceptBody,
   OrderAcceptanceBody,
   PickupSlotCreateBody,
   PickupSlotPatchBody,
@@ -284,6 +285,7 @@ export async function getOrderAcceptance(input: { auth: Auth }) {
   return ok({
     accepting,
     orderPauseUntil: accepting ? null : (store.orderPauseUntil?.toISOString() ?? null),
+    autoAcceptOrders: store.autoAcceptOrders,
   });
 }
 
@@ -325,6 +327,35 @@ export async function setOrderAcceptance(input: {
     accepting: body.accepting,
     orderPauseUntil: orderPauseUntil?.toISOString() ?? null,
   });
+}
+
+/**
+ * Turn the store's "auto-accept orders" switch on/off. Only affects orders
+ * dispatched AFTER the change — orders already waiting in `routing` stay manual
+ * (the retailer can accept those by hand). Does not touch the online/offline
+ * pause: an offline store still receives no orders at all.
+ */
+export async function setAutoAcceptOrders(input: {
+  auth: Auth;
+  body: z.infer<typeof AutoAcceptBody>;
+  requestId: string;
+}) {
+  const { auth, body, requestId } = input;
+  const store = await loadStore(auth.sub);
+  await db
+    .update(retailerStores)
+    .set({ autoAcceptOrders: body.enabled })
+    .where(eq(retailerStores.id, store.id));
+  await recordAudit({
+    actor: auth,
+    action: body.enabled ? 'store.auto_accept_on' : 'store.auto_accept_off',
+    resourceKind: 'retailer_store',
+    resourceId: store.id,
+    before: { autoAcceptOrders: store.autoAcceptOrders },
+    after: { autoAcceptOrders: body.enabled },
+    requestId,
+  });
+  return ok({ autoAcceptOrders: body.enabled });
 }
 
 export async function getNotificationPrefs(input: { auth: Auth }) {

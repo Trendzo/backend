@@ -77,6 +77,11 @@ export const retailerStores = pgTable(
     // Orthogonal to `status`/`pause` (admin) — this is the retailer's own switch.
     orderPauseUntil: timestamp('order_pause_until', { withTimezone: true, mode: 'date' }),
 
+    // Retailer "auto-accept orders" switch. true = a paid order routed to this store
+    // is accepted by the platform the moment it is dispatched (no manual accept, no
+    // acceptance-window timeout). Default false = retailer accepts each order by hand.
+    autoAcceptOrders: boolean('auto_accept_orders').notNull().default(false),
+
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .defaultNow(),

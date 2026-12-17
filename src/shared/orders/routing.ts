@@ -15,7 +15,8 @@
 
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { db as Db } from '@/db/client.js';
-import { orders, platformConfig } from '@/db/schema/index.js';
+import { orders, platformConfig, retailerStores } from '@/db/schema/index.js';
+import { transitionOrder } from './transition.js';
 
 const DEFAULT_ACCEPTANCE_WINDOW_SECONDS = 180;
 const DEFAULT_ROUTING_MAX_ATTEMPTS = 3;
@@ -31,10 +32,10 @@ async function readConfigNumber(key: string, fallback: number): Promise<number> 
  * (order, store) inside notifyStoreOfNewOrder, and NEVER allowed to fail routing: the order
  * is already dispatched by the time this runs.
  */
-async function alertStoreOfNewOrder(orderId: string): Promise<void> {
+async function alertStoreOfNewOrder(orderId: string, autoAccepted = false): Promise<void> {
   try {
     const { notifyStoreOfNewOrder } = await import('./notify-new-order.js');
-    await notifyStoreOfNewOrder(orderId);
+    await notifyStoreOfNewOrder(orderId, { autoAccepted });
   } catch (e) {
     console.error('[routing] new-order notification failed for', orderId, (e as Error).message);
   }
@@ -71,7 +72,59 @@ export async function dispatchOrder(orderId: string): Promise<void> {
     .where(and(eq(orders.id, orderId), isNull(orders.acceptanceDeadlineAt)))
     .returning({ id: orders.id });
   if (claimed.length === 0) return; // a concurrent dispatch won the claim
-  await alertStoreOfNewOrder(orderId);
+  const autoAccepted = await tryAutoAccept(orderId, order.storeId, order.status);
+  await alertStoreOfNewOrder(orderId, autoAccepted);
+}
+
+/**
+ * Store opted into "auto-accept orders": accept the freshly dispatched order on the
+ * retailer's behalf (routing -> accepted, actor 'system'). Only for a store that is
+ * `active` (an admin-paused / suspended store never auto-accepts) and only while the
+ * order is actually in `routing`. Never throws — on any failure the order simply stays
+ * in `routing` and the normal manual acceptance window (and timeout sweep) applies.
+ */
+async function tryAutoAccept(
+  orderId: string,
+  storeId: string,
+  status: string,
+): Promise<boolean> {
+  if (status !== 'routing') return false;
+  try {
+    const store = await Db.query.retailerStores.findFirst({
+      where: eq(retailerStores.id, storeId),
+      columns: { autoAcceptOrders: true, status: true },
+    });
+    if (!store?.autoAcceptOrders || store.status !== 'active') return false;
+    await transitionOrder(Db, {
+      orderId,
+      toStatus: 'accepted',
+      actorType: 'system',
+      actorId: 'system',
+      reason: 'auto_accepted',
+    });
+    // Close the routing-history entry the dispatch just opened.
+    const fresh = await Db.query.orders.findFirst({
+      where: eq(orders.id, orderId),
+      columns: { routingHistory: true },
+    });
+    const history = (fresh?.routingHistory ?? []) as Array<{
+      candidateStoreId: string;
+      decidedAt: string;
+      decision: 'accepted' | 'rejected' | 'timeout' | 'pending';
+      reason?: string;
+    }>;
+    const last = history[history.length - 1];
+    if (last && last.decision === 'pending') {
+      last.decision = 'accepted';
+      last.decidedAt = new Date().toISOString();
+      last.reason = 'auto_accepted';
+      await Db.update(orders).set({ routingHistory: history }).where(eq(orders.id, orderId));
+    }
+    return true;
+  } catch (e) {
+    console.error('[routing] auto-accept failed for', orderId, (e as Error).message);
+    return false;
+  }
 }
 
 /**

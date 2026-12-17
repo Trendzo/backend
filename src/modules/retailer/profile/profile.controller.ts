@@ -108,6 +108,8 @@ export async function getMe(input: { auth: Auth }) {
             store.orderPauseUntil && store.orderPauseUntil > new Date()
               ? store.orderPauseUntil.toISOString()
               : null,
+          // Retailer "auto-accept orders" switch (accepted by the platform on dispatch).
+          autoAcceptOrders: store.autoAcceptOrders,
           suspendReason: store.suspendReason,
           pauseReason: store.pauseReason,
           contactPhone: store.contactPhone ?? null,
