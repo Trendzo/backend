@@ -176,6 +176,7 @@ export function buildGrid(input: GuideInput, rows: GuideRows): GridSpec | null {
   const stock: GridSpec['stock'] = {};
   const put = (color: string, size: string, qty: number) => { (stock[color] ??= {})[size] = qty; };
   for (const v of rows.variants) {
+    if (!(v.pricePaise > 0)) continue; // unpriced placeholder, not a size the retailer gave
     const group = rows.groups.find((g) => g.id === v.groupId);
     put(group && !group.isDefault ? group.name : '', v.attributes?.size ?? '', v.stock ?? 0);
   }

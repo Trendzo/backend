@@ -134,3 +134,69 @@ describe('variant selling price', () => {
     expect(message(res)).toContain('selling price');
   });
 });
+
+describe('draft placeholder variant', () => {
+  const variantsOf = async (id: string) => {
+    const got = (await app.inject({
+      method: 'GET', url: `/api/v1/retailer/listings/${id}`, headers: auth(token),
+    })) as InjectRes;
+    return data(got).variants as Array<{ id: string; pricePaise: number; stock: number; sku: string }>;
+  };
+  const readiness = async (id: string) => {
+    const res = (await app.inject({
+      method: 'GET', url: `/api/v1/retailer/listings/${id}/readiness`, headers: auth(token),
+    })) as InjectRes;
+    expect(res.statusCode).toBe(200);
+    return data(res) as { canPublish: boolean; publishIssues: Array<{ code: string }> };
+  };
+
+  it('a new single draft owns one price-0 placeholder variant with a SKU', async () => {
+    const id = await newDraft('Placeholder draft');
+    const vs = await variantsOf(id);
+    expect(vs).toHaveLength(1);
+    expect(vs[0]).toMatchObject({ pricePaise: 0, stock: 0 });
+    expect(vs[0]!.sku).toBeTruthy();
+  });
+
+  it('publishing is blocked with price_required until the variant is priced; pricing updates it in place', async () => {
+    const id = await newDraft('Price me');
+    expect((await readiness(id)).publishIssues.map((i) => i.code)).toContain('price_required');
+    const priced = await put(id, { pricePaise: 49900, stock: 3 });
+    expect(priced.statusCode).toBe(200);
+    const vs = await variantsOf(id);
+    expect(vs).toHaveLength(1);
+    expect(vs[0]).toMatchObject({ pricePaise: 49900, stock: 3 });
+    expect((await readiness(id)).publishIssues.map((i) => i.code)).not.toContain('price_required');
+  });
+
+  it('a colour draft also owns a placeholder; the first real colour variant replaces it', async () => {
+    const res = await post('/api/v1/retailer/listings', {
+      name: 'Colour draft', categoryId, gender: 'unisex', variantMode: 'color_size',
+    });
+    expect(res.statusCode).toBe(200);
+    const id = data(res).id as string;
+    expect(await variantsOf(id)).toHaveLength(1);
+    expect((await readiness(id)).publishIssues.map((i) => i.code)).toContain('price_required');
+
+    const group = await post(`/api/v1/retailer/listings/${id}/groups`, { name: 'Black' });
+    const gid = data(group).id as string;
+    const v = await post(`/api/v1/retailer/listings/${id}/groups/${gid}/variants`, {
+      size: 'M', pricePaise: 99900, stock: 2,
+    });
+    expect(v.statusCode).toBe(200);
+    const vs = await variantsOf(id);
+    expect(vs).toHaveLength(1);
+    expect(vs[0]).toMatchObject({ pricePaise: 99900 });
+    expect((await readiness(id)).publishIssues.map((i) => i.code)).not.toContain('price_required');
+  });
+
+  it('switching single to colour keeps one placeholder', async () => {
+    const id = await newDraft('Mode switch');
+    const toColor = await app.inject({
+      method: 'PATCH', url: `/api/v1/retailer/listings/${id}`, headers: auth(token),
+      payload: { variantMode: 'color_size' },
+    }) as InjectRes;
+    expect(toColor.statusCode).toBe(200);
+    expect(await variantsOf(id)).toHaveLength(1);
+  });
+});

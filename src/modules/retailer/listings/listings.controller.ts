@@ -1,7 +1,7 @@
 /**
  * Retailer listings + variants CRUD, bulk-status, audit, effective-pricing.
  */
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, gt, inArray } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
@@ -398,6 +398,39 @@ function sanitizeLongDescription(
 /** A drizzle transaction handle, as passed to the controller's own transactions. */
 export type ListingTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
+/**
+ * A single or colour draft is never variant-less: it owns a placeholder default variant
+ * (price 0, stock 0, system SKU) that the retailer prices later. It is dropped when the
+ * first real variant is added to a colour draft (insertGroupVariant) or the listing goes custom. The price-0 row is only
+ * ever written here — the public variant endpoints still require a positive price — and
+ * publishing refuses it until priced (price_required in product-readiness).
+ */
+async function insertPlaceholderVariant(
+  tx: ListingTx,
+  listing: { id: string; storeId: string; name: string },
+  groupId: string,
+  brandName: string | null,
+): Promise<void> {
+  const sku = await generateSku(
+    { brand: brandName, name: listing.name, attributesLabel: '' },
+    (candidate) => skuExistsInStore(listing.storeId, candidate),
+  );
+  const identity = defaultVariantIdentity();
+  await tx.insert(variants).values({
+    id: newId(IdPrefix.Variant),
+    listingId: listing.id,
+    storeId: listing.storeId,
+    groupId,
+    attributes: identity.attributes,
+    attributesLabel: identity.attributesLabel,
+    sku,
+    pricePaise: 0,
+    stock: 0,
+    imageUrls: [],
+    reserved: 0,
+  });
+}
+
 export async function createListing(input: {
   auth: Auth;
   body: z.infer<typeof CreateListingBody>;
@@ -473,7 +506,11 @@ export async function createListing(input: {
     if (!row) throw AppError.internal('listing insert returned no row');
     // Every listing owns a default group from birth (single-product and
     // custom-template variants land there).
-    await insertDefaultGroup(tx, row.id, store.id);
+    const defaultGroup = await insertDefaultGroup(tx, row.id, store.id);
+    // Custom (template) drafts build their own variants.
+    if (variantModeResolved !== 'custom') {
+      await insertPlaceholderVariant(tx, row, defaultGroup.id, brand?.name ?? null);
+    }
     if (input.inTx) await input.inTx(tx, row);
     return row;
   });
@@ -682,11 +719,31 @@ export async function patchListing(input: {
   };
 
   const updated = await db.transaction(async (tx) => {
+    // Going custom drops the unpriced placeholder: template axes bring their own variants.
+    if (body.variantMode === 'custom' && existing.variantMode !== 'custom') {
+      await tx.delete(variants).where(and(
+        eq(variants.listingId, existing.id), eq(variants.pricePaise, 0), eq(variants.reserved, 0),
+      ));
+    }
     const [row] = await tx
       .update(productListings)
       .set({ ...compact(sanitizedBody), updatedAt: new Date() })
       .where(eq(productListings.id, existing.id))
       .returning();
+    // Entering single/colour mode with nothing saved: such a draft is never variant-less.
+    if (row && body.variantMode !== undefined && body.variantMode !== 'custom'
+      && body.variantMode !== existing.variantMode) {
+      const has = await tx.query.variants.findFirst({
+        where: eq(variants.listingId, existing.id), columns: { id: true },
+      });
+      if (!has) {
+        const group = await getOrCreateDefaultGroup(tx, existing.id, store.id);
+        const brandRow = row.brandId
+          ? await tx.query.brands.findFirst({ where: eq(brands.id, row.brandId), columns: { name: true } })
+          : null;
+        await insertPlaceholderVariant(tx, row, group.id, brandRow?.name ?? null);
+      }
+    }
     if (body.galleryUrls !== undefined) {
       const allowed = new Set(body.galleryUrls);
       const childVariants = await tx.query.variants.findMany({
@@ -1745,8 +1802,9 @@ async function insertGroupVariant(
   const identity = deriveVariantIdentity(group, body.size);
 
   const newKey = attributesKey(identity.attributes);
+  // The price-0 placeholder is not a real sibling: it is replaced by the first real variant.
   const siblings = await db.query.variants.findMany({
-    where: eq(variants.listingId, listing.id),
+    where: and(eq(variants.listingId, listing.id), gt(variants.pricePaise, 0)),
     columns: { attributes: true },
   });
   if (siblings.some((v) => attributesKey(v.attributes) === newKey)) {
@@ -1772,6 +1830,10 @@ async function insertGroupVariant(
   const newGallery = mergeIntoGallery(listing.galleryUrls, body.imageUrls);
 
   const created = await db.transaction(async (tx) => {
+    // First real variant replaces the draft's unpriced placeholder.
+    await tx.delete(variants).where(and(
+      eq(variants.listingId, listing.id), eq(variants.pricePaise, 0), eq(variants.reserved, 0),
+    ));
     const [row] = await tx
       .insert(variants)
       .values({

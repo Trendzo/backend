@@ -115,7 +115,7 @@ export function checkInvariants(composed: Composed, pool: ImagePool): string[] {
       if (v.sku.length > 64) fail(`${where}: SKU ${v.sku} exceeds 64 chars`);
       if (storeSkus.has(v.sku)) fail(`Duplicate SKU ${v.sku} within store ${l.storeIndex}`);
       storeSkus.add(v.sku);
-      // variants_stock_guard
+      // variants_stock_guard allows price 0 (draft placeholder); seeded LIVE listings must be priced
       if (!(v.pricePaise > 0)) fail(`${where}: variant ${v.attributesLabel} price must be > 0`);
       if (v.stock < 0) fail(`${where}: negative stock`);
       if (v.compareAtPrice !== null && v.compareAtPrice <= v.pricePaise) {

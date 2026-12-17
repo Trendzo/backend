@@ -1,7 +1,7 @@
 /**
  * Retailer-side inventory operations — flat across listings.
  */
-import { and, desc, eq, gte, ilike, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, ilike, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import type { FastifyReply } from 'fastify';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -75,7 +75,8 @@ async function fetchInventoryRows(
     categoryId?: string;
   } = {},
 ) {
-  const conditions = [eq(productListings.storeId, storeId)];
+  // Price 0 = a draft's unpriced placeholder variant: nothing to stock-manage yet.
+  const conditions = [eq(productListings.storeId, storeId), gt(variants.pricePaise, 0)];
   if (filters.status) conditions.push(eq(productListings.status, filters.status));
   if (filters.categoryId) conditions.push(eq(productListings.categoryId, filters.categoryId));
   if (filters.q) {

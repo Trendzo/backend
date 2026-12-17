@@ -284,7 +284,8 @@ async function loadCombos(listing: Listing): Promise<Combo[]> {
     db.query.variantGroups.findMany({ where: eq(variantGroups.listingId, listing.id) }),
     db.query.variants.findMany({ where: eq(variants.listingId, listing.id) }),
   ]);
-  const combos: Combo[] = saved.map((v) => ({
+  // A price-0 variant is the draft's unpriced placeholder, not a colour × size the retailer gave.
+  const combos: Combo[] = saved.filter((v) => v.pricePaise > 0).map((v) => ({
     color: groups.find((g) => g.id === v.groupId && !g.isDefault)?.name ?? '',
     size: v.attributes?.size ?? '',
     pricePaise: v.pricePaise, mrpPaise: v.compareAtPrice, stock: v.stock,
@@ -312,7 +313,9 @@ async function stageGrid(auth: Auth, listing: Listing, colorNames: string[], siz
     throw new AppError(409, ErrorCode.InvalidState,
       'This product uses custom options. Open the product editor to finish its variants.');
   }
-  const savedVariants = await db.query.variants.findMany({ where: eq(variants.listingId, listing.id) });
+  // The unpriced placeholder (price 0) is not a variant the retailer configured.
+  const savedVariants = (await db.query.variants.findMany({ where: eq(variants.listingId, listing.id) }))
+    .filter((v) => v.pricePaise > 0);
   if (listing.variantMode === 'single' && savedVariants.length) {
     throw new AppError(409, ErrorCode.InvalidState,
       'This product already has a single variant. Open the product editor to change its variant structure.');
@@ -361,7 +364,8 @@ async function applyGroupedRows(auth: Auth, listingId: string, rows: Row[]) {
     throw new AppError(409, ErrorCode.InvalidState,
       'This product uses custom options. Open the product editor to finish its variants.');
   }
-  const savedVariants = await db.query.variants.findMany({ where: eq(variants.listingId, listingId) });
+  const savedVariants = (await db.query.variants.findMany({ where: eq(variants.listingId, listingId) }))
+    .filter((v) => v.pricePaise > 0);
   if (listing.variantMode === 'single' && savedVariants.length) {
     throw new AppError(409, ErrorCode.InvalidState,
       'This product already has a single variant. Open the product editor to change its variant structure.');
@@ -574,7 +578,8 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
   // Photos can arrive after the retailer has already given prices or chosen "one colour". Colours the
   // photos show only become variants on a draft that has none yet; otherwise they are mentioned, not forced.
   const existingVariants = listingId
-    ? await db.query.variants.findMany({ where: eq(variants.listingId, listingId), columns: { id: true } }) : [];
+    ? (await db.query.variants.findMany({ where: eq(variants.listingId, listingId), columns: { id: true, pricePaise: true } }))
+      .filter((v) => v.pricePaise > 0) : [];
   const chosenSingle = guide.confirmed.includes('structure') && listing?.variantMode === 'single';
   const colorsApply = !!plan?.makeVariants && existingVariants.length === 0 && !chosenSingle
     && listing?.variantMode !== 'custom';
@@ -703,7 +708,8 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
     guard();
     if (plan && colorsApply && listing.variantMode !== 'color_size' && listing.variantMode !== 'custom') {
       // Colours the photos showed become variants, each carrying its own photos (best first).
-      const savedVariants = await db.query.variants.findMany({ where: eq(variants.listingId, listingId) });
+      const savedVariants = (await db.query.variants.findMany({ where: eq(variants.listingId, listingId) }))
+        .filter((v) => v.pricePaise > 0);
       if (!savedVariants.length) {
         const previous = (listing.draftVariantData ?? {}) as Record<string, unknown>;
         await patchListing({ auth: input.auth, id: listingId, body: PatchListingBody.parse({
@@ -737,7 +743,8 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
       }
     }
     if (facts.collapseColors && listing.variantMode === 'color_size') {
-      const savedVariants = await db.query.variants.findMany({ where: eq(variants.listingId, listingId) });
+      const savedVariants = (await db.query.variants.findMany({ where: eq(variants.listingId, listingId) }))
+        .filter((v) => v.pricePaise > 0);
       if (savedVariants.length) {
         notes.push('This product already has priced colours. Open the product editor to make it a single colour.');
       } else {
