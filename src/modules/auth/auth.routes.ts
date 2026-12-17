@@ -1,6 +1,7 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { ok } from '@/shared/http/envelope.js';
 import * as ctrl from './auth.controller.js';
+import * as guest from '@/modules/retailer/guest/guest.controller.js';
 import { OtpLoginBody } from '@/shared/otp/body.js';
 import { getOtpConfig } from '@/shared/otp/config.js';
 import { OtpConfigQuery } from '@/shared/otp/body.js';
@@ -41,6 +42,13 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
       ctrl.retailerOtpLogin({ body: req.body }),
     );
   }
+
+  // Guest mode (retailer app try-before-signup). Public: the device credential is the proof.
+  app.get('/retailer/guest/config', async () => guest.publicConfig());
+  app.post('/retailer/guest', async (req) => guest.mint({ ip: req.ip }));
+  app.post('/retailer/guest/session', { schema: { body: guest.GuestCredentialBody } }, async (req) =>
+    guest.refresh({ body: req.body }),
+  );
 
   app.post('/retailer/onboarding-session', { schema: { body: OtpLoginBody } }, async (req) =>
     ctrl.retailerOnboardingSession({ body: req.body }),

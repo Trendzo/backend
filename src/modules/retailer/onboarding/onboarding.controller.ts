@@ -4,9 +4,11 @@ import { db } from '@/db/client.js';
 import {
   applicationDocuments,
   applicationMessages,
+  guestSessions,
   retailerAccounts,
   retailerApplications,
 } from '@/db/schema/index.js';
+import { verifyGuestCredential } from '@/shared/guest/workspace.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { newId } from '@/shared/ids.js';
@@ -88,6 +90,31 @@ function identifierTakenMessage(emailTaken: boolean, phoneTaken: boolean): strin
   if (emailTaken) return 'This email is already registered.';
   if (phoneTaken) return 'This phone number is already registered.';
   return 'These details are already registered.';
+}
+
+/**
+ * Tie the applicant's guest workspace to their application so approval can claim it. A bad
+ * or already-used credential is ignored: signup must never fail because of guest data.
+ */
+async function linkGuestToApplication(
+  applicationId: string,
+  guest: { guestId: string; secret: string } | undefined,
+): Promise<void> {
+  if (!guest) return;
+  try {
+    const session = await verifyGuestCredential(guest.guestId, guest.secret);
+    if (!session) return;
+    await db
+      .update(guestSessions)
+      .set({ applicationId })
+      .where(eq(guestSessions.id, session.id));
+    await db
+      .update(retailerApplications)
+      .set({ guestSessionId: session.id })
+      .where(eq(retailerApplications.id, applicationId));
+  } catch {
+    /* never block the application on guest linking */
+  }
 }
 
 export async function submitApplication(input: {
@@ -191,6 +218,7 @@ export async function submitApplication(input: {
       })),
     );
   }
+  await linkGuestToApplication(id, body.guest);
   await notifyAllAdmins({
     kind: 'system',
     title: 'New retailer application',

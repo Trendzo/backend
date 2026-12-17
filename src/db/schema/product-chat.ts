@@ -18,6 +18,14 @@ export type ProductChatGuideState = {
   focus?: string | null;
   language?: 'en' | 'hi' | 'hinglish';
   hints?: { categoryIds?: string[]; brandIds?: string[]; colors?: string[]; gender?: 'her' | 'him' | 'unisex' | null };
+  analysis?: {
+    grouping: 'same_product_angles' | 'color_variants' | 'different_products';
+    colors: Array<{ name: string; hex: string | null; photoCount: number }>;
+    photoCount: number;
+    leftoverCount: number;
+    leftoverUrls?: string[];
+  } | null;
+  aiFilled?: string[];
 };
 
 export const productChatSessions = pgTable('product_chat_sessions', {

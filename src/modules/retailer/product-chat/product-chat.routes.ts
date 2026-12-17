@@ -1,5 +1,7 @@
-import { and, desc, eq, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
+import { consumeGuestQuota, withGuestQuota } from '@/shared/guest/quota.js';
+import { assertGuestProductSlot } from '@/shared/guest/limits.js';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -16,6 +18,7 @@ import { isTrustedMediaUrl } from '@/shared/storage/trusted-hosts.js';
 import { cancel as cancelMockup, dismiss as dismissMockup } from '../bulk-mockups/bulk-mockups.controller.js';
 import { getListingReadiness, patchListing } from '../listings/listings.controller.js';
 import { PatchListingBody } from '../listings/listings.validators.js';
+import { analyzePhotos, type AnalysisResult } from './analyze.js';
 import { applyTurn } from './apply.js';
 import { guideStateOf, loadGuideInput } from './context.js';
 import { question } from './copy.js';
@@ -83,6 +86,7 @@ const ChatState = Annotation.Root({
   mockupJobId: Annotation<string | null>(),
   currentField: Annotation<GuideField>(),
   understood: Annotation<Understanding | null>(),
+  analysis: Annotation<AnalysisResult | null>(),
   saved: Annotation<string[]>(),
   notes: Annotation<string[]>(),
   succeeded: Annotation<boolean>(),
@@ -97,17 +101,30 @@ async function understandNode(state: ChatStateValue, config: RunnableConfig) {
     const currentField = (state.guide.focus
       ? (state.guide.focus === 'description' ? 'name' : state.guide.focus) as GuideField
       : computePrompt(input).field);
-    if (state.action) return { currentField, understood: null };
-    // Look at the photos that arrived with this message; if none and the product has no
-    // category yet, look at the first saved photo so the assistant can suggest one.
+    if (state.action) return { currentField, understood: null, analysis: null };
     const gallery = input.listing?.galleryUrls ?? [];
-    const toLookAt = state.imageUrls.length ? state.imageUrls
-      : !input.listing?.categoryId && gallery[0] ? [gallery[0]] : [];
+    // New photos: look at them together with the ones already on the draft, so "same item,
+    // different colour" is judged across the whole set. A failed analysis must never fail the
+    // turn: the plain chat flow below still works.
+    let analysis: AnalysisResult | null = null;
+    if (state.imageUrls.length) {
+      try {
+        analysis = await analyzePhotos({ urls: [...gallery, ...state.imageUrls], signal });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn(`[product-chat] photo analysis failed, continuing without it: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (analysis && !state.message.trim()) return { currentField, understood: null, analysis };
+    // With an analysis the photos were already read; the message is understood as text only.
+    const toLookAt = analysis ? []
+      : state.imageUrls.length ? state.imageUrls
+        : !input.listing?.categoryId && gallery[0] ? [gallery[0]] : [];
     const understood = await understand({
       field: currentField, focus: state.guide.focus, history: state.session.messages,
       message: state.message, imageUrls: toLookAt, signal,
     });
-    return { currentField, understood };
+    return { currentField, understood, analysis };
   });
 }
 
@@ -117,7 +134,7 @@ async function applyNode(state: ChatStateValue, config: RunnableConfig) {
     const result = await applyTurn({
       auth: state.auth, sessionId: state.session.id, listingId: state.listingId, mockupJobId: state.mockupJobId,
       guide: state.guide, currentField: state.currentField, message: state.message, imageUrls: state.imageUrls,
-      action: state.action, understood: state.understood, signal: turnOf(config).signal,
+      action: state.action, understood: state.understood, analysis: state.analysis, signal: turnOf(config).signal,
     });
     return {
       listingId: result.listingId, mockupJobId: result.mockupJobId, guide: result.guide,
@@ -205,6 +222,8 @@ const routes: FastifyPluginAsyncZod = async (app) => {
   app.post('/product-chat/sessions', { preHandler: requirePermission('listings.create') }, async (req) => {
     const auth = getAuth(req);
     const retailer = await owner(auth);
+    // A guest at the product cap cannot start another product: stop them before they type.
+    if (req.guest) await assertGuestProductSlot(db, retailer.storeId!);
     const [session] = await db.insert(productChatSessions).values({
       id: newId('pcs'), retailerId: auth.sub, storeId: retailer.storeId!,
       // The first question, so the app has something to show above the photo chips.
@@ -220,7 +239,12 @@ const routes: FastifyPluginAsyncZod = async (app) => {
       where: and(eq(productChatSessions.retailerId, auth.sub), eq(productChatSessions.storeId, retailer.storeId!)),
       orderBy: [desc(productChatSessions.updatedAt)], limit: 20,
     });
-    return ok(sessions.map(listView));
+    const ids = sessions.map((s) => s.listingId).filter((id): id is string => !!id);
+    const listings = ids.length ? await db.query.productListings.findMany({
+      where: inArray(productListings.id, ids), columns: { id: true, name: true, galleryUrls: true },
+    }) : [];
+    const byId = new Map(listings.map((l) => [l.id, l]));
+    return ok(sessions.map((s) => listView(s, s.listingId ? byId.get(s.listingId) : null)));
   });
 
   app.get('/product-chat/sessions/:id', {
@@ -239,6 +263,11 @@ const routes: FastifyPluginAsyncZod = async (app) => {
     const auth = getAuth(req);
     const { session, lease } = await claimTurn(auth, req.params.id);
     try {
+      // Guest: a first draft needs a free product slot (surfaced as a 403, not a chat note),
+      // and a model-backed turn spends one of the guest's free chat turns. Chip taps are free.
+      if (req.guest && !session.listingId) await assertGuestProductSlot(db, req.guest.storeId);
+      const costsAi = !req.body.action || !!req.body.text || req.body.imageUrls.length > 0;
+      const refundTurn = costsAi ? await consumeGuestQuota(req.guest, 'chat_turn') : async () => {};
       const linked = session.listingId
         ? await db.query.productListings.findFirst({ where: eq(productListings.id, session.listingId), columns: { status: true } })
         : null;
@@ -255,7 +284,7 @@ const routes: FastifyPluginAsyncZod = async (app) => {
         const result = await graph.invoke({
           auth, session, message: req.body.text, imageUrls: req.body.imageUrls, action: req.body.action ?? null,
           guide: guideStateOf(session), listingId: session.listingId, mockupJobId: session.mockupJobId,
-          currentField: 'photos' as GuideField, understood: null, saved: [], notes: [], succeeded: true,
+          currentField: 'photos' as GuideField, understood: null, analysis: null, saved: [], notes: [], succeeded: true,
         }, { signal: controller.signal, configurable: { turn } });
         outcome = {
           guide: result.guide, listingId: result.listingId, mockupJobId: result.mockupJobId,
@@ -281,6 +310,7 @@ const routes: FastifyPluginAsyncZod = async (app) => {
         // After an abort, wait for in-flight writes to stop before the lease is released.
         if (controller.signal.aborted) await turn.settle(TURN_SETTLE_MS);
       }
+      if (!outcome.succeeded) await refundTurn(); // a failed model turn does not burn a free turn
 
       const stateAfter: Session = {
         ...session, listingId: outcome.listingId, mockupJobId: outcome.mockupJobId, guideState: outcome.guide,
@@ -325,7 +355,7 @@ const routes: FastifyPluginAsyncZod = async (app) => {
     const tooLarge = AppError.validation('That recording is too large. Keep voice messages under a minute.');
     const buffer = await file.toBuffer().catch(() => { throw tooLarge; });
     if (file.file.truncated) throw tooLarge;
-    return ok(await transcribeVoiceNote(buffer, file.mimetype, req.log));
+    return ok(await withGuestQuota(req.guest, 'voice', () => transcribeVoiceNote(buffer, file.mimetype, req.log)));
   });
 
   app.post('/product-chat/sessions/:id/mockups', {
@@ -333,6 +363,8 @@ const routes: FastifyPluginAsyncZod = async (app) => {
     schema: { params: SessionParam, body: MockupBody },
   }, async (req) => {
     const auth = getAuth(req);
+    // Guest: one free AI run, taken up front and refunded if the job could not be queued.
+    const refundMockup = await consumeGuestQuota(req.guest, 'mockup');
     const updated = await db.transaction(async (tx) => {
       await lockSession(tx, req.params.id);
       const session = await ownedSession(auth, req.params.id);
@@ -350,6 +382,9 @@ const routes: FastifyPluginAsyncZod = async (app) => {
         updatedAt: new Date(),
       }).where(eq(productChatSessions.id, session.id)).returning();
       return row!;
+    }).catch(async (error) => {
+      await refundMockup();
+      throw error;
     });
     const { reply: _reply, ...view } = await buildView(auth, updated);
     return ok(view);

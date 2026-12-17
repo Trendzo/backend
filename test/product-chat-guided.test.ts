@@ -52,6 +52,16 @@ vi.mock('@/shared/ai-text.js', () => ({
     }
   },
 }));
+// The photo reader: tests choose what it "saw". null = the photos could not be read.
+let seen: Record<string, unknown> | null = null;
+vi.mock('@/modules/retailer/product-chat/analyze.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@/modules/retailer/product-chat/analyze.js')>();
+  return {
+    ...real,
+    analyzePhotos: async ({ urls }: { urls: string[] }) =>
+      seen ? { analysis: real.PhotoAnalysis.parse(seen), urls: urls.slice(0, 8) } : null,
+  };
+});
 vi.mock('@/shared/ai-catalog/product-copy.js', () => ({ generateProductCopy: async () => null }));
 
 const app = buildApp();
@@ -121,21 +131,18 @@ describe('guided product chat', () => {
     expect(view.prompt.field).toBe('structure');
 
     view = data(await tap(id, 'One colour and size', { type: 'answer', field: 'structure', value: 'single' }));
-    expect(view.prompt.field).toBe('price');
+    expect(view.prompt).toMatchObject({ field: 'variantGrid', kind: 'variantGrid' });
+    expect(view.draft.missing.map((m: { id: string }) => m.id)).toContain('variantGrid');
     view = data(await send(id, { text: 'price 999' }));
-    expect(view.prompt.field).toBe('stock');
+    expect(view.prompt.field).toBe('variantGrid'); // stock is still unknown
     expect(lastReply(view)).toMatch(/price ₹999/);
     view = data(await tap(id, '10', { type: 'answer', field: 'stock', value: 10 }));
     expect(view.prompt.field).toBe('policy');
     view = data(await tap(id, 'Returns allowed', { type: 'answer', field: 'policy', value: 'return' }));
-    expect(view.prompt).toMatchObject({ field: 'brand', allowSkip: true, canSkipAll: true });
-
-    // Optional questions can be skipped one by one or all at once.
-    view = data(await tap(id, 'Skip', { type: 'skip', field: 'brand' }));
-    expect(view.prompt.field).toBe('mrp');
-    view = data(await tap(id, 'Skip all', { type: 'skip_all' }));
-    expect(view.prompt.field).toBe('review');
+    // Optional details are never asked one by one: required done goes straight to review.
+    expect(view.prompt).toMatchObject({ field: 'review', canSkipAll: false });
     expect(view.readiness.canPublish).toBe(true);
+    expect(view.draft.missing.filter((m: { optional: boolean }) => !m.optional)).toEqual([]);
 
     const publish = await app.inject({ method: 'POST', url: `${base}/${id}/publish`, headers: headers() });
     expect(publish.statusCode).toBe(200);
@@ -159,11 +166,11 @@ describe('guided product chat', () => {
     view = data(await tap(id, 'Blue', { type: 'answer', field: 'colors', value: 'Blue' }));
     expect(view.prompt.field).toBe('colors');
     view = data(await tap(id, 'That is all', { type: 'answer', field: 'colors', value: 'done' }));
-    expect(view.prompt.field).toBe('sizes');
-    view = data(await send(id, { text: 'S, M' })); // an explicit list in free text settles the step
-    expect(view.prompt.field).toBe('price');
+    expect(view.prompt.field).toBe('variantGrid');
+    view = data(await send(id, { text: 'S, M' })); // an explicit list in free text settles the sizes
+    expect(view.prompt.field).toBe('variantGrid');
     view = data(await tap(id, '500', { type: 'answer', field: 'price', value: 500 }));
-    expect(view.prompt.field).toBe('stock');
+    expect(view.prompt.field).toBe('variantGrid');
     view = data(await tap(id, '5', { type: 'answer', field: 'stock', value: 5 }));
     expect(view.prompt.field).toBe('policy');
 
@@ -173,12 +180,172 @@ describe('guided product chat', () => {
     expect(listing.draftVariantData).toBeNull();
   });
 
+  it('fills sizes, price and stock for every colour from one grid submit', async () => {
+    const id = await newSession();
+    await send(id, { imageUrls: [photo] });
+    await tap(id, 'Zeta Kurta', { type: 'answer', field: 'category', value: kurtaId });
+    await send(id, { text: 'Aanya cotton kurta' });
+    await send(id, { text: 'Soft cotton kurta' });
+    await tap(id, 'Several', { type: 'answer', field: 'structure', value: 'multi' });
+    await tap(id, 'Blue', { type: 'answer', field: 'colors', value: 'Blue' });
+    await tap(id, 'Red', { type: 'answer', field: 'colors', value: 'Red' });
+    let view = data(await tap(id, 'That is all', { type: 'answer', field: 'colors', value: 'done' }));
+    expect(view.prompt).toMatchObject({ field: 'variantGrid', kind: 'variantGrid' });
+    expect(view.prompt.grid.colors.map((c: { name: string }) => c.name)).toEqual(['Blue', 'Red']);
+    view = data(await tap(id, 'Save', {
+      type: 'grid', sizes: ['S', 'M'], priceRupees: 799, mrpRupees: 999,
+      stock: { Blue: { S: 3, M: 4 }, Red: { S: 5, M: 6 } },
+    }));
+    expect(view.prompt.field).toBe('policy');
+    const listing = data(await app.inject({ method: 'GET', url: `/api/v1/retailer/listings/${view.listingId}`, headers: headers() }));
+    expect(listing.variants).toHaveLength(4);
+    expect(new Set(listing.variants.map((v: { pricePaise: number }) => v.pricePaise))).toEqual(new Set([79900]));
+    expect(listing.variants.map((v: { stock: number }) => v.stock).sort()).toEqual([3, 4, 5, 6]);
+    expect(view.draft.colors.map((c: { name: string }) => c.name).sort()).toEqual(['Blue', 'Red']);
+  });
+
+  it('reads colour variants from the photos, fills the draft, and asks only what a photo cannot show', async () => {
+    const urls = ['https://memory.test/p0.jpg', 'https://memory.test/p1.jpg', 'https://memory.test/p2.jpg', 'https://memory.test/p3.jpg'];
+    seen = {
+      grouping: 'color_variants', confidence: 0.93,
+      images: [
+        { index: 0, group: 0, colorName: 'Mustard', colorHex: '#D9A93A', view: 'flat', heroScore: 4 },
+        { index: 1, group: 0, colorName: 'Mustard', view: 'front', heroScore: 9 },
+        { index: 2, group: 1, colorName: 'Navy', colorHex: '#24324F', view: 'front', heroScore: 8 },
+        { index: 3, group: 1, colorName: 'Navy', view: 'back', heroScore: 5 },
+      ],
+      name: 'Aanya Cotton Kurta', description: 'Soft cotton kurta', descriptionLong: 'A soft cotton kurta for everyday wear.',
+      categoryText: 'Zeta Kurta', gender: 'her', occasion: ['casual'],
+    };
+    try {
+      const id = await newSession();
+      let view = data(await send(id, { imageUrls: urls }));
+      expect(view.prompt).toMatchObject({ field: 'detected', kind: 'detected' });
+      expect(view.prompt.chips.map((c: { label: string }) => c.label)).toEqual(['Looks good', 'Not 2 colours']);
+      expect(view.prompt.detected.colors.map((c: { name: string; heroUrl: string }) => [c.name, c.heroUrl])).toEqual([
+        ['Mustard', urls[1]], ['Navy', urls[2]],
+      ]);
+      const names = view.prompt.detected.rows.map((r: { key: string; ai: boolean }) => [r.key, r.ai]);
+      expect(names).toEqual(expect.arrayContaining([['name', true], ['category', true], ['gender', true]]));
+      expect(view.draft.heroUrl).toBe(urls[1]); // the best front photo leads the gallery
+      expect(view.draft.aiFilled).toEqual(expect.arrayContaining(['name', 'category', 'colors']));
+
+      const listing = await db.query.productListings.findFirst({ where: eq(productListings.id, view.listingId) });
+      expect(listing).toMatchObject({ name: 'Aanya Cotton Kurta', categoryId: kurtaId, gender: 'her', variantMode: 'color_size' });
+
+      // One tap accepts everything; what is left is exactly what a photo cannot show.
+      seen = null;
+      view = data(await tap(id, 'Looks good', { type: 'answer', field: 'detected', value: 'ok' }));
+      expect(view.prompt).toMatchObject({ field: 'variantGrid', kind: 'variantGrid' });
+      expect(view.prompt.grid.colors.map((c: { name: string }) => c.name)).toEqual(['Mustard', 'Navy']);
+      view = data(await tap(id, 'Save', {
+        type: 'grid', sizes: ['S', 'M', 'L'], priceRupees: 899, stock: 10,
+      }));
+      expect(view.prompt.field).toBe('policy');
+      const saved = data(await app.inject({ method: 'GET', url: `/api/v1/retailer/listings/${view.listingId}`, headers: headers() }));
+      expect(saved.variants).toHaveLength(6); // 2 colours x 3 sizes
+      const mustard = saved.variants.filter((v: { imageUrls: string[] }) => v.imageUrls[0] === urls[1]);
+      expect(mustard).toHaveLength(3); // each colour keeps its own hero photo
+    } finally { seen = null; }
+  });
+
+  it('collapses detected colours when the retailer says it is one colour', async () => {
+    seen = {
+      grouping: 'color_variants', confidence: 0.9,
+      images: [
+        { index: 0, group: 0, colorName: 'Blue', heroScore: 8 }, { index: 1, group: 1, colorName: 'Navy', heroScore: 7 },
+      ],
+      name: 'Plain Kurta', description: 'A plain kurta', descriptionLong: 'A plain kurta.', categoryText: 'Zeta Kurta', gender: 'her',
+    };
+    try {
+      const id = await newSession();
+      let view = data(await send(id, { imageUrls: ['https://memory.test/q0.jpg', 'https://memory.test/q1.jpg'] }));
+      expect(view.prompt.chips.map((c: { label: string }) => c.label)).toContain('Not 2 colours');
+      seen = null;
+      view = data(await tap(id, 'Not 2 colours', { type: 'answer', field: 'detected', value: 'single' }));
+      expect(view.prompt.field).toBe('variantGrid');
+      expect(view.prompt.grid.colors).toEqual([]);
+      const listing = await db.query.productListings.findFirst({ where: eq(productListings.id, view.listingId) });
+      expect(listing?.variantMode).toBe('single');
+    } finally { seen = null; }
+  });
+
+  it('takes details first and photos last, matching late photos to the colours already named', async () => {
+    const id = await newSession();
+    let view = data(await send(id, { text: 'Aanya kurta, Zeta Kurta' }));
+    expect(view.prompt.field).toBe('description'); // no photos yet, and no panic: the next gap is asked
+    view = data(await send(id, { text: 'Soft cotton kurta' }));
+    view = data(await send(id, { text: 'red and blue' }));
+    view = data(await send(id, { text: 'S, M' }));
+    expect(view.draft.photoCount).toBe(0);
+    expect(view.draft.missing.map((m: { id: string }) => m.id)).toContain('photos');
+
+    seen = {
+      grouping: 'color_variants', confidence: 0.9,
+      images: [
+        { index: 0, group: 0, colorName: 'red', heroScore: 8 }, { index: 1, group: 1, colorName: 'Blue', heroScore: 8 },
+      ],
+      name: 'Something Else', description: 'Other', descriptionLong: 'Other.', categoryText: 'Zeta Kurta', gender: 'her',
+    };
+    const red = 'https://memory.test/late-red.jpg';
+    const blue = 'https://memory.test/late-blue.jpg';
+    try {
+      view = data(await send(id, { imageUrls: [red, blue] }));
+      const listing = await db.query.productListings.findFirst({ where: eq(productListings.id, view.listingId) });
+      expect(listing?.name).toBe('Aanya Kurta'); // what the retailer wrote is never overwritten
+      expect(listing?.galleryUrls).toEqual(expect.arrayContaining([red, blue]));
+      const colors = (listing?.draftVariantData as { colors: Array<{ name: string; sizes: Array<{ imageUrls: string[] }> }> }).colors;
+      expect(colors.find((c) => c.name.toLowerCase() === 'red')?.sizes.every((s) => s.imageUrls.includes(red))).toBe(true);
+      expect(colors.find((c) => c.name.toLowerCase() === 'blue')?.sizes.every((s) => s.imageUrls.includes(blue))).toBe(true);
+      expect(view.draft.missing.map((m: { id: string }) => m.id)).not.toContain('photos');
+    } finally { seen = null; }
+  });
+
+  it('keeps a price given before the photos and only mentions colours the photos show', async () => {
+    const id = await newSession();
+    await send(id, { text: 'Aanya kurta, Zeta Kurta' });
+    await tap(id, 'One colour and size', { type: 'answer', field: 'structure', value: 'single' });
+    await send(id, { text: 'price 999' });
+    seen = {
+      grouping: 'color_variants', confidence: 0.9,
+      images: [{ index: 0, group: 0, colorName: 'Blue', heroScore: 8 }, { index: 1, group: 1, colorName: 'Red', heroScore: 8 }],
+      name: 'Other', description: 'Other', descriptionLong: 'Other.', categoryText: 'Zeta Kurta', gender: 'her',
+    };
+    try {
+      const view = data(await send(id, { imageUrls: ['https://memory.test/p0.jpg', 'https://memory.test/p1.jpg'] }));
+      const listing = await db.query.productListings.findFirst({ where: eq(productListings.id, view.listingId) });
+      expect(listing?.variantMode).toBe('single');
+      const saved = data(await app.inject({ method: 'GET', url: `/api/v1/retailer/listings/${view.listingId}`, headers: headers() }));
+      expect(saved.variants[0].pricePaise ?? saved.variants[0].price).toBeTruthy();
+      expect(lastReply(view)).toMatch(/2 colours in your photos/i);
+      expect(view.draft.aiFilled).not.toContain('colors');
+    } finally { seen = null; }
+  });
+
+  it('keeps the first product and says so when the photos show different products', async () => {
+    seen = {
+      grouping: 'different_products', confidence: 0.9,
+      images: [{ index: 0, group: 0, heroScore: 8 }, { index: 1, group: 1 }],
+      name: 'Shirt', description: 'A shirt', descriptionLong: 'A shirt.', categoryText: 'Zeta Kurta', gender: 'her',
+    };
+    try {
+      const id = await newSession();
+      const view = data(await send(id, { imageUrls: ['https://memory.test/r0.jpg', 'https://memory.test/r1.jpg'] }));
+      const listing = await db.query.productListings.findFirst({ where: eq(productListings.id, view.listingId) });
+      expect(listing?.galleryUrls).toEqual(['https://memory.test/r0.jpg']);
+      expect(lastReply(view)).toMatch(/different product/i);
+      expect(view.prompt.detected.leftoverUrls).toEqual(['https://memory.test/r1.jpg']);
+      const list = data(await app.inject({ method: 'GET', url: base, headers: headers() }));
+      expect(list.find((x: { id: string }) => x.id === id).summary).toMatchObject({ name: 'Shirt' });
+    } finally { seen = null; }
+  });
+
   it('lets the retailer volunteer a category in words and resolves it on the server', async () => {
     const id = await newSession();
     const view = data(await send(id, { text: 'Aanya kurta, Zeta Kurta' }));
     const listing = await db.query.productListings.findFirst({ where: eq(productListings.id, view.listingId) });
     expect(listing).toMatchObject({ name: 'Aanya Kurta', categoryId: kurtaId, gender: 'her' });
-    expect(view.prompt.field).toBe('photos');
+    expect(view.prompt.field).toBe('description'); // details first is fine: photos are asked last
   });
 
   it('files a loosely named category with the model pick, and refuses to guess when nothing fits', async () => {
@@ -193,7 +360,7 @@ describe('guided product chat', () => {
     const none = view.listingId
       ? await db.query.productListings.findFirst({ where: eq(productListings.id, view.listingId) }) : null;
     expect(none?.categoryId ?? null).toBeNull();
-    expect(view.prompt.field).toBe('photos'); // photos come first; the category list is offered once they are in
+    expect(view.prompt.field).toBe('photos'); // nothing was saved, so there is still no draft
   });
 
   it('reopens a settled field when asked to edit it, then applies the next message to it', async () => {

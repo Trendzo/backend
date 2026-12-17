@@ -194,6 +194,16 @@ describe('slide provider', () => {
     await expect(verify()).rejects.toMatchObject({ httpStatus: 503 });
   });
 
+  it.each([
+    ['plan without API access', 403, 'API access is not available on your current plan. Please upgrade.'],
+    ['key without the scope', 403, 'Missing required scope: otp:verify'],
+    ['unpaid account', 402, 'Insufficient balance'],
+  ])('reports our account being refused as 503, not as a wrong code: %s', async (_n, status, message) => {
+    useSlide();
+    routes.push([SLIDE_VERIFY, () => slideReply({ message, statusCode: status }, status)]);
+    await expect(verify()).rejects.toMatchObject({ httpStatus: 503 });
+  });
+
   it('maps provider outages and network failures to 502', async () => {
     useSlide();
     routes.push([SLIDE_VERIFY, () => slideReply({ message: 'boom' }, 500)]);

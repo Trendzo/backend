@@ -22,6 +22,7 @@ import {
   AGE_RANGES, CreateGroupBody, CreateGroupVariantBody, CreateListingBody, DefaultVariantBody,
   PatchListingBody, PatchVariantBody,
 } from '../listings/listings.validators.js';
+import { planFromAnalysis, type AnalysisResult, type PhotoAnalysis, type PhotoPlan } from './analyze.js';
 import { brandCandidates, categoryCandidates } from './context.js';
 import { MockupBody, queueSessionMockup } from './mockups.js';
 import { exactCategory, pickCategory } from './categorize.js';
@@ -47,6 +48,8 @@ export type ApplyInput = {
   imageUrls: string[];
   action: ChatAction | null;
   understood: Understanding | null;
+  /** What the photo analysis found this turn (null when it did not run or could not read the photos). */
+  analysis: AnalysisResult | null;
   signal: AbortSignal;
 };
 
@@ -72,6 +75,8 @@ type Facts = {
   structure?: 'single' | 'multi';
   generateMockups?: { mode: 'without_model' | 'with_model'; modelGender?: 'her' | 'him' };
   draftCopy?: boolean;
+  /** The retailer said "not several colours": drop the colours the photos suggested. */
+  collapseColors?: boolean;
   /** Steps this turn settles (a tap on "That is all", "Looks good", an explicit list …). */
   confirm: string[];
 };
@@ -90,6 +95,10 @@ function factsFromAction(action: ChatAction, guide: GuideState, notes: string[])
     case 'gender': if (['her', 'him', 'unisex'].includes(text)) f.gender = text as NonNullable<Facts['gender']>; break;
     case 'name': f.name = text; break;
     case 'description': f.description = text; break;
+    case 'detected':
+      if (text === 'ok' || text === 'single') f.confirm.push('detected', 'copy', 'structure', 'colors');
+      if (text === 'single') f.collapseColors = true;
+      break;
     case 'copy':
       if (text === 'ok') f.confirm.push('copy');
       else if (text === 'draft') f.draftCopy = true;
@@ -181,6 +190,68 @@ async function factsFromUnderstanding(
   return f;
 }
 
+/** The sizes / price / stock grid becomes one bundle of facts the normal pipeline already applies. */
+async function factsFromGrid(action: Extract<ChatAction, { type: 'grid' }>, listing: Listing | null): Promise<Facts> {
+  const f: Facts = { confirm: ['sizes', 'stock', 'structure', 'colors'] };
+  const sizes = unique(action.sizes);
+  const colors = listing ? unique((await loadCombos(listing)).map((c) => c.color)).filter(Boolean) : [];
+  const stockFor = (color: string, size: string): number => {
+    if (typeof action.stock === 'number') return action.stock;
+    const byColor = Object.entries(action.stock).find(([k]) => k.trim().toLowerCase() === color.toLowerCase())?.[1];
+    return Object.entries(byColor ?? {}).find(([k]) => k.trim().toLowerCase() === size.toLowerCase())?.[1] ?? 0;
+  };
+  const multi = listing?.variantMode === 'color_size' || sizes.length > 1 || colors.length > 0;
+  if (!multi) {
+    f.priceRupees = action.priceRupees;
+    if (action.mrpRupees !== undefined) f.mrpRupees = action.mrpRupees;
+    f.stock = stockFor('', sizes[0] ?? '');
+    if (sizes.length === 1) f.size = sizes[0]!;
+    return f;
+  }
+  if (sizes.length) f.sizeNames = sizes;
+  f.variantRows = (colors.length ? colors : ['']).flatMap((color) => (sizes.length ? sizes : ['']).map((size) => ({
+    color, size, priceRupees: action.priceRupees,
+    ...(action.mrpRupees !== undefined && { mrpRupees: action.mrpRupees }),
+    stock: stockFor(color, size),
+  })));
+  return f;
+}
+
+/**
+ * What the photos revealed, written into every field the retailer has not already filled.
+ * Returns the names of the fields the AI filled (shown with an "AI" tag in the app).
+ */
+async function factsFromAnalysis(
+  a: PhotoAnalysis, facts: Facts, listing: Listing | null, guide: GuideState,
+  labels: Map<string, string>, notes: string[], signal: AbortSignal | undefined, colorsApply: boolean,
+): Promise<string[]> {
+  const filled: string[] = [];
+  const blank = (v: string | null | undefined) => !v?.trim();
+  if (a.name && blank(listing?.name) && facts.name === undefined) { facts.name = a.name; filled.push('name'); }
+  if (a.description && blank(listing?.description) && facts.description === undefined) {
+    facts.description = a.description; filled.push('description');
+  }
+  if (a.descriptionLong && blank(listing?.descriptionLong) && facts.descriptionLong === undefined) {
+    facts.descriptionLong = a.descriptionLong;
+  }
+  if (a.gender && !listing?.gender && facts.gender === undefined) { facts.gender = a.gender; filled.push('gender'); }
+  if (a.occasion?.length && !listing?.occasion.length && !facts.occasion) { facts.occasion = a.occasion; filled.push('occasion'); }
+  if (a.ageGroups?.length && !listing?.ageGroups.length && !facts.ageGroups) { facts.ageGroups = a.ageGroups; filled.push('ageGroups'); }
+  const needCategory = !listing?.categoryId && facts.categoryId === undefined && !!a.categoryText;
+  const needBrand = !listing?.brandId && facts.brandId === undefined && !!a.brandText;
+  if (needCategory || needBrand) {
+    const resolved = await factsFromUnderstanding(
+      { ...(needCategory && { categoryText: a.categoryText }), ...(needBrand && { brandText: a.brandText }),
+        ...(a.gender && { gender: a.gender }) } as Understanding,
+      guide, listing, labels, notes, signal,
+    );
+    if (resolved.categoryId) { facts.categoryId = resolved.categoryId; filled.push('category'); }
+    if (resolved.brandId) { facts.brandId = resolved.brandId; filled.push('brand'); }
+  }
+  if (colorsApply) filled.push('colors');
+  return filled;
+}
+
 /** Photo-derived suggestions become chips only; nothing here is saved. */
 async function learnHints(u: Understanding, guide: GuideState, listing: Listing | null) {
   if (!listing?.categoryId && u.suggestedCategoryTexts?.length) {
@@ -254,6 +325,9 @@ async function stageGrid(auth: Auth, listing: Listing, colorNames: string[], siz
   const effectiveSizes = sizes.length ? sizes : [''];
   const have = new Set(combos.filter((c) => c.pricePaise !== null).map((c) => `${c.color.toLowerCase()}|${c.size.toLowerCase()}`));
   const previous = (listing.draftVariantData ?? {}) as { colors?: StagedColor[]; [key: string]: unknown };
+  // Photos the colour was given when it was detected must survive the placeholder row being replaced.
+  const photosOf = (name: string) => (previous.colors ?? [])
+    .find((c) => c.name.toLowerCase() === name.toLowerCase())?.sizes.find((s) => s.imageUrls.length)?.imageUrls ?? [];
   const pricedStaged = (previous.colors ?? []).map((c) => ({
     ...c, sizes: c.sizes.filter((s) => Number(s.price) > 0),
   }));
@@ -267,7 +341,8 @@ async function stageGrid(auth: Auth, listing: Listing, colorNames: string[], siz
       // Carry a price/stock over from an unpriced placeholder so nothing the retailer said is lost.
       const placeholder = (previous.colors ?? []).flatMap((c) => c.sizes).find((s) => s.size === '' || s.price === '');
       sizeRows.push({
-        size: sizeName, sku: '', price: placeholder?.price ?? '', stock: placeholder?.stock ?? '0', imageUrls: [],
+        size: sizeName, sku: '', price: placeholder?.price ?? '', stock: placeholder?.stock ?? '0',
+        imageUrls: photosOf(colorName),
       });
     }
     if (sizeRows.length) next.push({ name: colorName, ...(existing?.colorHex && { colorHex: existing.colorHex }), sizes: sizeRows });
@@ -472,12 +547,16 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
     // Re-asking a settled step must reopen it.
     guide.confirmed = guide.confirmed.filter((f) => f !== (action.field === 'name' || action.field === 'description' ? 'copy' : action.field));
     if (action.field === 'colors') guide.confirmed = guide.confirmed.filter((f) => f !== 'colors');
+    // Sizes, price and stock are one combined step: reopen it whichever part was asked for.
+    if (['price', 'stock', 'sizes'].includes(action.field)) guide.confirmed = guide.confirmed.filter((f) => f !== 'stock' && f !== 'sizes');
     return { listingId, mockupJobId, guide, saved, notes, succeeded: true };
   }
 
   // --- Collect facts ---------------------------------------------------------------------
   let facts: Facts = { confirm: [] };
+  const plan: PhotoPlan | null = input.analysis ? planFromAnalysis(input.analysis.analysis, input.analysis.urls) : null;
   if (action?.type === 'answer') facts = factsFromAction(action, guide, notes);
+  else if (action?.type === 'grid') facts = await factsFromGrid(action, listing);
   else if (u) {
     facts = await factsFromUnderstanding(u, guide, listing, labels, notes, input.signal);
     await learnHints(u, guide, listing);
@@ -489,6 +568,32 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
     if (u.intent === 'skip' && OPTIONAL_FIELDS.includes(input.currentField)) guide.skipped = [...new Set([...guide.skipped, input.currentField])];
     if (u.intent === 'done' && (input.currentField === 'colors' || input.currentField === 'sizes')) facts.confirm.push(input.currentField);
     if (u.intent === 'confirm' && input.currentField === 'copy') facts.confirm.push('copy');
+    if (u.intent === 'confirm' && input.currentField === 'detected') facts.confirm.push('detected', 'copy', 'structure', 'colors');
+  }
+
+  // Photos can arrive after the retailer has already given prices or chosen "one colour". Colours the
+  // photos show only become variants on a draft that has none yet; otherwise they are mentioned, not forced.
+  const existingVariants = listingId
+    ? await db.query.variants.findMany({ where: eq(variants.listingId, listingId), columns: { id: true } }) : [];
+  const chosenSingle = guide.confirmed.includes('structure') && listing?.variantMode === 'single';
+  const colorsApply = !!plan?.makeVariants && existingVariants.length === 0 && !chosenSingle
+    && listing?.variantMode !== 'custom';
+  if (plan?.makeVariants && !colorsApply && listing?.variantMode !== 'color_size') {
+    notes.push(`I can see ${plan.groups.length} colours in your photos, but this product is already set up as one. Tell me if you want them as separate colours.`);
+  }
+
+  if (plan && input.analysis && !action) {
+    const filled = await factsFromAnalysis(input.analysis.analysis, facts, listing, guide, labels, notes, input.signal,
+      colorsApply && listing?.variantMode !== 'color_size');
+    guide.aiFilled = [...new Set([...guide.aiFilled, ...filled])];
+    guide.analysis = {
+      grouping: plan.makeVariants ? 'color_variants' : plan.kind === 'different_products' ? 'different_products' : 'same_product_angles',
+      colors: plan.groups.map((g) => ({ name: g.name, hex: g.hex, photoCount: g.photos.length })),
+      photoCount: plan.galleryOrder.length, leftoverCount: plan.leftover.length, leftoverUrls: plan.leftover,
+    };
+    if (plan.leftover.length) {
+      notes.push(`${plan.leftover.length} photo${plan.leftover.length === 1 ? ' looks' : 's look'} like a different product, so I left ${plan.leftover.length === 1 ? 'it' : 'them'} out.`);
+    }
   }
 
   // Facts that imply a decision the guide would otherwise ask about.
@@ -521,7 +626,14 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
     notes.push('Stock must be a whole number, zero or more.'); delete facts.stock;
     facts.confirm = facts.confirm.filter((c) => c !== 'stock');
   }
-  const photos = [...new Set(input.imageUrls)].slice(0, 20);
+  const photos = [...new Set(input.imageUrls)].slice(0, 20).filter((url) => !plan?.leftover.includes(url));
+  // The best cover photo goes first, but only until the retailer has confirmed the draft.
+  const reorder = !!plan && !guide.confirmed.includes('detected');
+  const arrange = (existing: string[]) => {
+    const base = [...new Set([...existing, ...photos])];
+    if (!plan || !reorder) return base.slice(0, 20);
+    return [...new Set([...plan.galleryOrder.filter((url) => base.includes(url)), ...base])].slice(0, 20);
+  };
 
   // --- Create or patch the listing ---------------------------------------------------------
   const merged = (existing: string[] | undefined, added: string[] | undefined) => unique([...(existing ?? []), ...(added ?? [])]).slice(0, 10);
@@ -548,7 +660,7 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
   if (!listingId) {
     const created = await createListing({
       auth: input.auth,
-      body: CreateListingBody.parse({ ...fields, ...(photos.length && { galleryUrls: photos }) }),
+      body: CreateListingBody.parse({ ...fields, ...(photos.length && { galleryUrls: arrange([]) }) }),
       inTx: async (tx, row) => {
         await tx.update(productChatSessions).set({ listingId: row.id, updatedAt: new Date() })
           .where(eq(productChatSessions.id, input.sessionId));
@@ -559,7 +671,7 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
     if (photos.length) saved.push(`${photos.length} photo${photos.length === 1 ? '' : 's'}`);
   } else {
     const patch: Record<string, unknown> = { ...fields };
-    if (photos.length) patch['galleryUrls'] = [...new Set([...(listing?.galleryUrls ?? []), ...photos])].slice(0, 20);
+    if (photos.length) patch['galleryUrls'] = arrange(listing?.galleryUrls ?? []);
     if (Object.keys(patch).length) {
       await patchListing({ auth: input.auth, id: listingId, body: PatchListingBody.parse(patch) });
       if (photos.length) saved.push(`${photos.length} photo${photos.length === 1 ? '' : 's'}`);
@@ -589,6 +701,57 @@ export async function applyTurn(input: ApplyInput): Promise<ApplyOutput> {
     }
 
     guard();
+    if (plan && colorsApply && listing.variantMode !== 'color_size' && listing.variantMode !== 'custom') {
+      // Colours the photos showed become variants, each carrying its own photos (best first).
+      const savedVariants = await db.query.variants.findMany({ where: eq(variants.listingId, listingId) });
+      if (!savedVariants.length) {
+        const previous = (listing.draftVariantData ?? {}) as Record<string, unknown>;
+        await patchListing({ auth: input.auth, id: listingId, body: PatchListingBody.parse({
+          variantMode: 'color_size',
+          draftVariantData: { ...previous, colors: plan.groups.map((g) => ({
+            name: g.name, ...(g.hex && { colorHex: g.hex }),
+            sizes: [{ size: '', sku: '', price: '', stock: '0', imageUrls: g.photos.slice(0, 20) }],
+          })) },
+        }) });
+        saved.push(`${plan.groups.length} colours (${plan.groups.map((g) => g.name).join(', ')})`);
+      }
+    }
+    if (plan?.makeVariants && listing.variantMode === 'color_size' && existingVariants.length === 0) {
+      // The retailer named the colours first; give each the photos that show it.
+      const previous = (listing.draftVariantData ?? {}) as { colors?: StagedColor[] };
+      let matched = 0;
+      const colors = (previous.colors ?? []).map((c) => {
+        const group = plan.groups.find((g) => g.name.trim().toLowerCase() === c.name.trim().toLowerCase());
+        if (!group) return c;
+        matched += 1;
+        return {
+          ...c, ...(!c.colorHex && group.hex && { colorHex: group.hex }),
+          sizes: c.sizes.map((s) => ({ ...s, imageUrls: s.imageUrls?.length ? s.imageUrls : group.photos.slice(0, 20) })),
+        };
+      });
+      if (matched) {
+        await patchListing({ auth: input.auth, id: listingId, body: PatchListingBody.parse({
+          draftVariantData: { ...(listing.draftVariantData as Record<string, unknown>), colors },
+        }) });
+        saved.push(`photos matched to ${matched} colour${matched === 1 ? '' : 's'}`);
+      }
+    }
+    if (facts.collapseColors && listing.variantMode === 'color_size') {
+      const savedVariants = await db.query.variants.findMany({ where: eq(variants.listingId, listingId) });
+      if (savedVariants.length) {
+        notes.push('This product already has priced colours. Open the product editor to make it a single colour.');
+      } else {
+        const previous = { ...((listing.draftVariantData ?? {}) as Record<string, unknown>) };
+        delete previous['colors'];
+        await patchListing({ auth: input.auth, id: listingId, body: PatchListingBody.parse({
+          variantMode: 'single', draftVariantData: Object.keys(previous).length ? previous : null,
+        }) });
+        guide.aiFilled = guide.aiFilled.filter((f) => f !== 'colors');
+        if (guide.analysis) guide.analysis = { ...guide.analysis, grouping: 'same_product_angles' };
+      }
+      listing = await db.query.productListings.findFirst({ where: eq(productListings.id, listingId) }) ?? listing;
+    }
+    listing = await db.query.productListings.findFirst({ where: eq(productListings.id, listingId) }) ?? listing;
     const askedSizesOrColors = !!facts.colorNames?.length || !!facts.sizeNames?.length;
     if (facts.structure === 'multi' || (askedSizesOrColors && listing.variantMode !== 'color_size')) {
       await stageGrid(input.auth, listing, facts.colorNames ?? [], facts.sizeNames ?? []);

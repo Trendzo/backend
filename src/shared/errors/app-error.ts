@@ -31,6 +31,16 @@ export const ErrorCode = {
   InvalidState: 'invalid_state',
   SkuTaken: 'sku_taken',
 
+  // Guest mode (try before signup)
+  GuestSignupRequired: 'guest_signup_required',
+  GuestLimitReached: 'guest_limit_reached',
+  GuestAiLimitReached: 'guest_ai_limit_reached',
+  GuestModeDisabled: 'guest_mode_disabled',
+  GuestClaimed: 'guest_claimed',
+  GuestNotFound: 'guest_not_found',
+  GuestBusy: 'guest_busy',
+  GuestClaimBlocked: 'guest_claim_blocked',
+
   // Catalog publish gates
   CannotPublishIncomplete: 'cannot_publish_incomplete',
 

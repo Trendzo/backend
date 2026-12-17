@@ -1,7 +1,7 @@
 /**
  * Admin store lifecycle: list, approve, reject.
  */
-import { and, desc, eq, ilike, lt, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, ilike, lt, ne, sql, type SQL } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -14,7 +14,8 @@ import type { ApproveBody, ListQuery, RejectBody } from './stores.validators.js'
 
 export async function listStores(input: { query: z.infer<typeof ListQuery> }) {
   const { status, search, stateCode, limit, cursor } = input.query;
-  const conditions: SQL[] = [];
+  // Guest workspaces are hidden placeholders, never real stores.
+  const conditions: SQL[] = [ne(retailerStores.status, 'guest')];
   if (status) conditions.push(eq(retailerStores.status, status));
   if (search) conditions.push(ilike(retailerStores.legalName, `%${search}%`));
   if (stateCode) conditions.push(eq(retailerStores.stateCode, stateCode));

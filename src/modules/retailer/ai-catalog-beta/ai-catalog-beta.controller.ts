@@ -11,6 +11,8 @@ import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { createListing, createVariant } from '@/modules/retailer/listings/listings.controller.js';
 import { generateMockupViews } from '@/shared/ai-catalog/generate-views.js';
 import { generateProductCopy } from '@/shared/ai-catalog/product-copy.js';
+import type { GuestPrincipal } from '@/shared/guest/principal.js';
+import { consumeGuestQuota } from '@/shared/guest/quota.js';
 import type {
   DecisionBody,
   ListQuery,
@@ -46,9 +48,10 @@ async function loadStore(retailerId: string) {
  */
 export async function createSubmission(input: {
   auth: Auth;
+  guest?: GuestPrincipal | undefined;
   body: z.infer<typeof SubmissionBody>;
 }) {
-  const { auth, body } = input;
+  const { auth, body, guest } = input;
   const store = await loadStore(auth.sub);
   const requestedId = body.clientRequestId;
 
@@ -74,6 +77,11 @@ export async function createSubmission(input: {
       `Too many open drafts (${openDrafts.length}/${MAX_OPEN_DRAFTS}). Publish or reject some first.`,
     );
   }
+
+  // Guest: one free AI run per submission (refunded below if generation fails). A replayed
+  // request returned above, so it is never charged twice. The product cap is NOT checked here:
+  // a guest at the cap may still be giving an existing draft its photos; createListing enforces it.
+  const releaseGuestRun = await consumeGuestQuota(guest, 'mockup');
 
   const referenceImageUrls = [
     ...body.apparelImageUrls,
@@ -116,6 +124,7 @@ export async function createSubmission(input: {
     return ok(row);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
+    await releaseGuestRun();
     await db
       .update(aiCatalogSubmissions)
       .set({ status: 'failed', errorMessage: message })

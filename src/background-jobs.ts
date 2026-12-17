@@ -14,6 +14,7 @@ import { processAcceptanceWindowSweep } from './shared/orders/routing.js';
 import { processDoorWindowSweep } from './shared/orders/door-visit.js';
 import { runLifecycleSweeps } from './shared/orders/lifecycle-sweeps.js';
 import { processBulkMockupQueue } from './shared/bulk-mockups/worker.js';
+import { sweepGuestWorkspaces } from './shared/guest/sweep.js';
 
 const ACCEPTANCE_SWEEP_INTERVAL_MS = 60_000;
 const DOOR_SWEEP_INTERVAL_MS = 60_000;
@@ -21,6 +22,8 @@ const LIFECYCLE_SWEEP_INTERVAL_MS = 60_000;
 // Bulk-mockup queue polls fast — jobs are user-visible and the worker processes
 // one at a time (re-entrancy-guarded), so an idle tick is cheap.
 const BULK_MOCKUP_INTERVAL_MS = 5_000;
+// Abandoned guest workspaces only age out over days; hourly is plenty.
+const GUEST_SWEEP_INTERVAL_MS = 60 * 60_000;
 
 type JobLogger = Pick<FastifyBaseLogger, 'info' | 'error'>;
 
@@ -63,6 +66,13 @@ export function startBackgroundJobs(
         })
         .catch((e) => log.error({ err: e }, 'bulk-mockup-worker failed'));
     }, BULK_MOCKUP_INTERVAL_MS),
+    setInterval(() => {
+      sweepGuestWorkspaces(db)
+        .then((r) => {
+          if (r.workspaces > 0) log.info(r, 'guest-sweep');
+        })
+        .catch((e) => log.error({ err: e }, 'guest-sweep failed'));
+    }, GUEST_SWEEP_INTERVAL_MS),
   ];
   return () => handles.forEach((h) => clearInterval(h));
 }

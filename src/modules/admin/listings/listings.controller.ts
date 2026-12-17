@@ -1,7 +1,7 @@
 /**
  * Admin-side listing search for the collection picker + global Listings search page.
  */
-import { and, desc, eq, ilike, inArray, or } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, notInArray, or } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import { productListings, retailerStores } from '@/db/schema/index.js';
@@ -9,7 +9,13 @@ import { ok } from '@/shared/http/envelope.js';
 import type { SearchQuery } from './listings.validators.js';
 
 export async function searchListings(input: { query: z.infer<typeof SearchQuery> }) {
-  const filters = [];
+  // Drafts inside a guest workspace are not catalogue: keep them out of admin search.
+  const filters = [
+    notInArray(
+      productListings.storeId,
+      db.select({ id: retailerStores.id }).from(retailerStores).where(eq(retailerStores.status, 'guest')),
+    ),
+  ];
   if (input.query.q) {
     const needle = `%${input.query.q}%`;
     filters.push(

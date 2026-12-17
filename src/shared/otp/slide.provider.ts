@@ -56,14 +56,17 @@ export const slideProvider: OtpProvider = {
       throw new AppError(502, ErrorCode.InternalError, 'Could not reach the OTP provider');
     }
 
-    // Our OWN key being rejected is a deployment problem, not a user typing a wrong code:
-    // surface it as "not configured" and log it, instead of reporting every login as invalid.
-    if (status === 401 && /api key|authorization/i.test(data?.message ?? '')) {
-      console.error(`[slide] verify-token rejected our API key: ${JSON.stringify(data)}`);
+    // Our OWN account being refused is a deployment/billing problem, not a user typing a wrong
+    // code: a rejected key (401), a plan or key scope without API access (403) or an unpaid
+    // account (402). Surface it as "unavailable" and log it. Reporting it as a 401 made the apps
+    // tell every existing user they had no account.
+    const keyRejected = status === 401 && /api key|authorization/i.test(data?.message ?? '');
+    if (keyRejected || status === 402 || status === 403) {
+      console.error(`[slide] verify-token refused our account (HTTP ${status}): ${JSON.stringify(data)}`);
       throw new AppError(
         503,
         ErrorCode.InternalError,
-        'OTP verification is not configured (Slide credentials rejected).',
+        'OTP verification is temporarily unavailable.',
       );
     }
     if (status >= 500) {
