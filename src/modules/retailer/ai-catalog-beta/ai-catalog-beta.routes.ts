@@ -3,6 +3,7 @@ import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
 import * as ctrl from './ai-catalog-beta.controller.js';
 import { activeImageProvider } from '@/shared/ai-image.js';
+import { withGuestQuota } from '@/shared/guest/quota.js';
 import {
   DecisionBody,
   IdParam,
@@ -49,7 +50,7 @@ const aiCatalogBetaRoutes: FastifyPluginAsyncZod = async (app) => {
       const ai = activeImageProvider();
       req.log.info({ ...ai, mode: req.body.mode, route: 'submissions' }, 'ai-catalog generate');
       try {
-        return await ctrl.createSubmission({ auth: getAuth(req), body: req.body });
+        return await ctrl.createSubmission({ auth: getAuth(req), guest: req.guest, body: req.body });
       } catch (err) {
         req.log.error(
           { provider: ai.provider, error: err instanceof Error ? err.message : String(err) },
@@ -91,7 +92,10 @@ const aiCatalogBetaRoutes: FastifyPluginAsyncZod = async (app) => {
       const ai = activeImageProvider();
       req.log.info({ ...ai, mode: req.body.mode, route: 'mockups' }, 'ai-catalog generate');
       try {
-        return await ctrl.quickMockups({ auth: getAuth(req), body: req.body });
+        // Guest: one free AI run, refunded when generation fails.
+        return await withGuestQuota(req.guest, 'mockup', () =>
+          ctrl.quickMockups({ auth: getAuth(req), body: req.body }),
+        );
       } catch (err) {
         req.log.error(
           { provider: ai.provider, error: err instanceof Error ? err.message : String(err) },

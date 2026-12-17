@@ -1,7 +1,7 @@
 /**
  * Admin retailer lifecycle: list, approve, reject, suspend, unsuspend, terminate.
  */
-import { and, desc, eq, ilike, isNull, lt, or, type SQL } from 'drizzle-orm';
+import { and, desc, eq, ilike, isNull, lt, ne, or, type SQL } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -25,7 +25,8 @@ type Auth = AccessTokenPayload;
 
 export async function listRetailers(input: { query: z.infer<typeof ListQuery> }) {
   const { status, search, limit, cursor } = input.query;
-  const conditions: SQL[] = [];
+  // Guest workspaces are hidden placeholders, never real retailers.
+  const conditions: SQL[] = [ne(retailerAccounts.status, 'guest')];
 
   if (status === 'pending_approval') {
     conditions.push(eq(retailerAccounts.status, 'pending_approval'));

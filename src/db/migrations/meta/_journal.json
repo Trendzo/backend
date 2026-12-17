@@ -603,6 +603,20 @@
       "when": 1794650403000,
       "tag": "0084_product_chat_guided",
       "breakpoints": true
+    },
+    {
+      "idx": 86,
+      "version": "7",
+      "when": 1794650404000,
+      "tag": "0085_guest_enum_values",
+      "breakpoints": true
+    },
+    {
+      "idx": 87,
+      "version": "7",
+      "when": 1794650405000,
+      "tag": "0086_guest_mode",
+      "breakpoints": true
     }
   ]
 }

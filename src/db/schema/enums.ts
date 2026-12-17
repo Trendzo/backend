@@ -13,6 +13,7 @@ export const retailerAccountStatus = pgEnum('retailer_account_status', [
   'terminated', // account permanently dead (rejection, admin termination, staff revoke)
   'closed', // owner-requested closure, admin-approved. REVERSIBLE: records kept, store
   // suspended; the owner/manager can submit a reopen request.
+  'guest', // placeholder owner of a guest workspace (try-before-signup); never a real retailer
 ]);
 export const retailerSubRole = pgEnum('retailer_sub_role', [
   'owner',
@@ -221,6 +222,7 @@ export const retailerStoreStatus = pgEnum('retailer_store_status', [
   'paused',
   'suspended',
   'terminated',
+  'guest', // placeholder store of a guest workspace
 ]);
 export const pauseVisibility = pgEnum('pause_visibility', ['visible', 'hidden']);
 

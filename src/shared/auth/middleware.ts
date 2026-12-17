@@ -4,6 +4,8 @@ import { db } from '@/db/client.js';
 import { consumers, deliveryAgents, retailerAccounts } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { verifyAccessToken, type AccessTokenPayload, type TokenKind } from './jwt.js';
+import { isGuestAllowed } from '@/shared/guest/allow-list.js';
+import { resolveGuestPrincipal } from '@/shared/guest/principal.js';
 
 /** HTTP methods that never mutate state — allowed for terminated retailers. */
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -94,6 +96,18 @@ export function requireAuth(...allowedKinds: TokenKind[]): preHandlerAsyncHookHa
       // `status` is the single source of truth — 'terminated' is the only locked state
       // ('closed' keeps full access so the owner can file a reopen request).
       const locked = row.status === 'terminated';
+      // Guest workspace (try-before-signup): deny by default, only the draft-building
+      // surface is reachable. Going live is refused separately in assertCanPublish.
+      if (row.status === 'guest') {
+        if (!isGuestAllowed(req.method, req.url)) {
+          throw new AppError(
+            403,
+            ErrorCode.GuestSignupRequired,
+            'Create an account to use this feature.',
+          );
+        }
+        req.guest = await resolveGuestPrincipal(payload.sub);
+      }
       // A terminated/locked retailer may still POST to their appeal thread — that's
       // their only in-band channel to contest the action. Everything else stays read-only.
       const path = req.url.split('?')[0] ?? '';

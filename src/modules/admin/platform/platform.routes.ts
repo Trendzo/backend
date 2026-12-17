@@ -1,7 +1,7 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
-import { requireAuth } from '@/shared/auth/middleware.js';
+import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import * as ctrl from './platform.controller.js';
-import { CapabilityParam, ModeBody } from './platform.validators.js';
+import { CapabilityParam, GuestModeBody, ModeBody } from './platform.validators.js';
 
 const adminPlatformRoutes: FastifyPluginAsyncZod = async (app) => {
   app.addHook('preHandler', requireAuth('admin'));
@@ -13,6 +13,12 @@ const adminPlatformRoutes: FastifyPluginAsyncZod = async (app) => {
     { schema: { params: CapabilityParam, body: ModeBody } },
     async (req) =>
       ctrl.setDelegationMode({ capability: req.params.capability, body: req.body }),
+  );
+
+  // Guest mode (retailer app try-before-signup): limits, kill switch, usage snapshot.
+  app.get('/guest-mode', async () => ctrl.getGuestMode());
+  app.patch('/guest-mode', { schema: { body: GuestModeBody } }, async (req) =>
+    ctrl.setGuestMode({ adminId: getAuth(req).sub, body: req.body }),
   );
 };
 

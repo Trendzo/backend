@@ -23,6 +23,7 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { evaluateProductReadiness } from './product-readiness.js';
 import { ok } from '@/shared/http/envelope.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import { assertGuestProductSlot } from '@/shared/guest/limits.js';
 import { assertTermsAcceptedForGoLive } from '@/shared/terms.js';
 import { compact } from '@/shared/object.js';
 import {
@@ -228,7 +229,29 @@ async function skuExistsInStore(
   return rows.some((r) => r.id !== excludeVariantId);
 }
 
+/** Guest workspaces build drafts but can never go live: that needs a real, approved account. */
+function assertNotGuest(retailerStatus: string, storeStatus: string): void {
+  if (retailerStatus === 'guest' || storeStatus === 'guest') {
+    throw new AppError(
+      403,
+      ErrorCode.GuestSignupRequired,
+      'Create an account to publish your products.',
+    );
+  }
+}
+
+/**
+ * Creating a draft: same gate as going live, except a guest workspace may create drafts
+ * (capped at `guest_max_products`; deleting a draft frees a slot).
+ */
+function assertCanWriteDraft(retailerStatus: string, storeStatus: string): { isGuest: boolean } {
+  if (retailerStatus === 'guest' && storeStatus === 'guest') return { isGuest: true };
+  assertCanPublish(retailerStatus, storeStatus);
+  return { isGuest: false };
+}
+
 function assertCanPublish(retailerStatus: string, storeStatus: string): void {
+  assertNotGuest(retailerStatus, storeStatus);
   if (retailerStatus !== 'active') {
     throw new AppError(
       403,
@@ -307,7 +330,10 @@ export async function getListingReadiness(input: { auth: Auth; id: string }) {
   if (retailer.status !== 'active' || !['active', 'onboarding'].includes(store.status)) {
     readiness.publishIssues.push({
       code: 'store_unavailable', field: 'store',
-      message: 'Your account or store must be active before publishing',
+      message:
+        retailer.status === 'guest'
+          ? 'Create an account to publish your products'
+          : 'Your account or store must be active before publishing',
     });
     readiness.canPublish = false;
   }
@@ -380,7 +406,7 @@ export async function createListing(input: {
 }) {
   const retailer = await loadRetailer(input.auth.sub);
   const store = await loadOwnedStore(retailer.storeId);
-  assertCanPublish(retailer.status, store.status);
+  const { isGuest } = assertCanWriteDraft(retailer.status, store.status);
 
   const body = input.body;
   const [brand, category] = await Promise.all([
@@ -418,6 +444,8 @@ export async function createListing(input: {
 
   const id = newId(IdPrefix.Listing);
   const created = await db.transaction(async (tx) => {
+    // Guest cap: serialised per guest (row lock) so concurrent creates can't both take the last slot.
+    if (isGuest) await assertGuestProductSlot(tx, store.id);
     const [row] = await tx
       .insert(productListings)
       .values({

@@ -48,3 +48,4 @@ export * from './spin.js';
 export * from './cms.js';
 export * from './cms-themes.js';
 export * from './legal-pages.js';
+export * from './guest.js';

@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { AppError } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { consumeGuestQuota } from '@/shared/guest/quota.js';
 import { uploadObject } from '@/shared/storage/index.js';
 import { assertListingMedia, assertNotTruncated, assertThemeMedia } from '@/shared/uploads/limits.js';
 import { UploadQuery } from './uploads.validators.js';
@@ -32,10 +33,16 @@ export async function uploadMedia(req: FastifyRequest) {
   // The plugin truncates if the limit is hit; check after reading.
   const buffer = await file.toBuffer();
   assertNotTruncated(file.file.truncated);
+  // A guest only needs product photos: images only, the listing size cap, and a lifetime
+  // upload allowance. (Spent before the write so a burst cannot overshoot it.)
+  if (req.guest) {
+    assertListingMedia('listing-gallery', buffer.length, file.mimetype);
+    await consumeGuestQuota(req.guest, 'upload');
+  }
   assertListingMedia(parsedQuery.data.purpose, buffer.length, file.mimetype);
   assertThemeMedia(parsedQuery.data.purpose, buffer.length, file.mimetype, buffer);
 
-  const folderSuffix = parsedQuery.data.folder ?? 'uploads';
+  const folderSuffix = req.guest ? 'guest-uploads' : (parsedQuery.data.folder ?? 'uploads');
   const folder = `closetx/${folderSuffix.replace(/^\/+|\/+$/g, '')}`;
 
   const result = await uploadObject(buffer, {

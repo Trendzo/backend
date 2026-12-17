@@ -16,6 +16,7 @@ import { ok } from '@/shared/http/envelope.js';
 import { hashPassword } from '@/shared/auth/password.js';
 import { newId } from '@/shared/ids.js';
 import { recordAudit } from '@/shared/audit.js';
+import { claimGuestWorkspace } from '@/shared/guest/claim.js';
 import { notify } from '@/shared/notify.js';
 import { serializeApplicationMessage } from '@/shared/onboarding/messages.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
@@ -302,6 +303,23 @@ export async function approveApplication(input: {
     .where(eq(retailerApplications.id, application.id));
 
   log.info('approve: application status updated');
+
+  // Hand the applicant's guest drafts to their new store. Best effort: a busy chat or any
+  // other failure must never block approval - the app retries the claim at first login.
+  if (application.guestSessionId) {
+    try {
+      const claim = await db.transaction((tx) =>
+        claimGuestWorkspace(tx, {
+          guestSessionId: application.guestSessionId!,
+          target: { accountId: retailerId, storeId },
+          via: 'application',
+        }),
+      );
+      log.info({ ...claim }, 'approve: guest workspace claimed');
+    } catch (err) {
+      log.warn({ err }, 'approve: guest workspace claim deferred');
+    }
+  }
   await recordAudit({
     actor: auth,
     action: 'application.approve',

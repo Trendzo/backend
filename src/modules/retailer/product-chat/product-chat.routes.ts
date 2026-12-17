@@ -1,5 +1,7 @@
 import { and, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
+import { consumeGuestQuota, withGuestQuota } from '@/shared/guest/quota.js';
+import { assertGuestProductSlot } from '@/shared/guest/limits.js';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -220,6 +222,8 @@ const routes: FastifyPluginAsyncZod = async (app) => {
   app.post('/product-chat/sessions', { preHandler: requirePermission('listings.create') }, async (req) => {
     const auth = getAuth(req);
     const retailer = await owner(auth);
+    // A guest at the product cap cannot start another product: stop them before they type.
+    if (req.guest) await assertGuestProductSlot(db, retailer.storeId!);
     const [session] = await db.insert(productChatSessions).values({
       id: newId('pcs'), retailerId: auth.sub, storeId: retailer.storeId!,
       // The first question, so the app has something to show above the photo chips.
@@ -259,6 +263,11 @@ const routes: FastifyPluginAsyncZod = async (app) => {
     const auth = getAuth(req);
     const { session, lease } = await claimTurn(auth, req.params.id);
     try {
+      // Guest: a first draft needs a free product slot (surfaced as a 403, not a chat note),
+      // and a model-backed turn spends one of the guest's free chat turns. Chip taps are free.
+      if (req.guest && !session.listingId) await assertGuestProductSlot(db, req.guest.storeId);
+      const costsAi = !req.body.action || !!req.body.text || req.body.imageUrls.length > 0;
+      const refundTurn = costsAi ? await consumeGuestQuota(req.guest, 'chat_turn') : async () => {};
       const linked = session.listingId
         ? await db.query.productListings.findFirst({ where: eq(productListings.id, session.listingId), columns: { status: true } })
         : null;
@@ -301,6 +310,7 @@ const routes: FastifyPluginAsyncZod = async (app) => {
         // After an abort, wait for in-flight writes to stop before the lease is released.
         if (controller.signal.aborted) await turn.settle(TURN_SETTLE_MS);
       }
+      if (!outcome.succeeded) await refundTurn(); // a failed model turn does not burn a free turn
 
       const stateAfter: Session = {
         ...session, listingId: outcome.listingId, mockupJobId: outcome.mockupJobId, guideState: outcome.guide,
@@ -345,7 +355,7 @@ const routes: FastifyPluginAsyncZod = async (app) => {
     const tooLarge = AppError.validation('That recording is too large. Keep voice messages under a minute.');
     const buffer = await file.toBuffer().catch(() => { throw tooLarge; });
     if (file.file.truncated) throw tooLarge;
-    return ok(await transcribeVoiceNote(buffer, file.mimetype, req.log));
+    return ok(await withGuestQuota(req.guest, 'voice', () => transcribeVoiceNote(buffer, file.mimetype, req.log)));
   });
 
   app.post('/product-chat/sessions/:id/mockups', {
@@ -353,6 +363,8 @@ const routes: FastifyPluginAsyncZod = async (app) => {
     schema: { params: SessionParam, body: MockupBody },
   }, async (req) => {
     const auth = getAuth(req);
+    // Guest: one free AI run, taken up front and refunded if the job could not be queued.
+    const refundMockup = await consumeGuestQuota(req.guest, 'mockup');
     const updated = await db.transaction(async (tx) => {
       await lockSession(tx, req.params.id);
       const session = await ownedSession(auth, req.params.id);
@@ -370,6 +382,9 @@ const routes: FastifyPluginAsyncZod = async (app) => {
         updatedAt: new Date(),
       }).where(eq(productChatSessions.id, session.id)).returning();
       return row!;
+    }).catch(async (error) => {
+      await refundMockup();
+      throw error;
     });
     const { reply: _reply, ...view } = await buildView(auth, updated);
     return ok(view);

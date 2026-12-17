@@ -54,6 +54,9 @@ export const SubmitApplicationBody = ApplicationContentSchema.extend({
   // old app builds keep working (they fall back to the post-login gate); new clients
   // always send true — the current doc versions are recorded on the application.
   acceptLegal: z.boolean().optional(),
+  // Guest workspace the applicant built before signing up (retailer app). Linked so its
+  // products are claimed into the new store on approval. Never makes the signup fail.
+  guest: z.object({ guestId: z.string().max(64), secret: z.string().max(128) }).optional(),
 });
 
 export const StatusQuery = z.object({ email: EmailSchema });

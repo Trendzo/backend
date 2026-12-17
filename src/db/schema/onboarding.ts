@@ -80,6 +80,9 @@ export const retailerApplications = pgTable(
       .default(sql`'[]'::jsonb`),
     // Bumped on each retailer resubmission so admins can spot repeat applicants at a glance.
     resubmissionCount: integer('resubmission_count').notNull().default(0),
+    // Guest workspace (retailer app try-before-signup) the applicant built before signing up.
+    // Claimed into the provisioned store on approval. Plain text, no FK: it outlives the guest.
+    guestSessionId: text('guest_session_id'),
     // Set when admin approves and we provision a real account.
     provisionedRetailerAccountId: text('provisioned_retailer_account_id').references(
       () => retailerAccounts.id,
