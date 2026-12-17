@@ -200,3 +200,23 @@ describe('draft placeholder variant', () => {
     expect(await variantsOf(id)).toHaveLength(1);
   });
 });
+
+describe('draft create payloads sent by the retailer app', () => {
+  // listingCreateBody for a gallery-only draft (AI photos approved, nothing else typed yet).
+  const appPayload = {
+    name: 'Men Olive Green Textured Short Kurta',
+    listingPolicy: 'return', occasion: [], ageGroups: [], galleryUrls: [], variantMode: 'single',
+  };
+
+  it('creates a draft when draftVariantData is omitted', async () => {
+    const res = await post('/api/v1/retailer/listings', appPayload);
+    expect(res.statusCode).toBe(200);
+    expect(data(res).status).toBe('draft');
+  });
+
+  it('creates a draft when draftVariantData is null (older app builds)', async () => {
+    const res = await post('/api/v1/retailer/listings', { ...appPayload, draftVariantData: null });
+    expect(res.statusCode).toBe(200);
+    expect(data(res).status).toBe('draft');
+  });
+});

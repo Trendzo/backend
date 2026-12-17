@@ -104,7 +104,8 @@ export const CreateListingBody = z.object({
   templateId: z.string().optional(),
   // Defaults in the controller: 'custom' when templateId is set, else 'single'.
   variantMode: VariantModeEnum.optional(),
-  draftVariantData: DraftVariantData.optional(),
+  // null = nothing staged (builds before 1.9.2 send it on create); same meaning as omitted.
+  draftVariantData: DraftVariantData.nullable().optional(),
 });
 
 export const PatchListingBody = z
