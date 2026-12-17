@@ -141,6 +141,8 @@ import consumerRewardsRoutes from '@/modules/consumer/rewards/rewards.routes.js'
 import adminSpinWheelRoutes from '@/modules/admin/spin-wheel/spin-wheel.routes.js';
 import publicLegalRoutes from '@/modules/public/legal.routes.js';
 import publicLegalApiRoutes from '@/modules/public/legal-api.routes.js';
+import publicInquiryRoutes from '@/modules/public/inquiries/inquiries.routes.js';
+import adminInquiriesRoutes from '@/modules/admin/inquiries/inquiries.routes.js';
 import mcpRoutes from '@/modules/mcp/mcp.routes.js';
 import crmRoutes from '@/crm/routes.js';
 
@@ -323,6 +325,9 @@ export function buildApp() {
       await api.register(retailerOnboardingRoutes, { prefix: '' });
       // Public read-only legal content (latest published T&C / privacy) — no auth.
       await api.register(publicLegalApiRoutes, { prefix: '/legal' });
+      // Website Contact / Store-partner forms: public submit, admin queue.
+      await api.register(publicInquiryRoutes, { prefix: '/public/inquiries' });
+      await api.register(adminInquiriesRoutes, { prefix: '/admin/inquiries' });
       // §3 KYC & Compliance
       await api.register(adminComplianceRoutes, { prefix: '/admin' });
       await api.register(retailerComplianceRoutes, { prefix: '/retailer' });
