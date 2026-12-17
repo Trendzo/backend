@@ -8,6 +8,7 @@ import {
   IdParam,
   InboxQuery,
   NotificationPrefsBody,
+  AutoAcceptBody,
   OrderAcceptanceBody,
   PickupSlotCreateBody,
   PickupSlotPatchBody,
@@ -100,6 +101,20 @@ const retailerStoreOpsRoutes: FastifyPluginAsyncZod = async (app) => {
     },
     async (req) =>
       ctrl.setOrderAcceptance({
+        auth: getAuth(req),
+        body: req.body,
+        requestId: req.id,
+      }),
+  );
+
+  app.put(
+    '/store/auto-accept-orders',
+    {
+      preHandler: requirePermission('orders.accept'),
+      schema: { body: AutoAcceptBody },
+    },
+    async (req) =>
+      ctrl.setAutoAcceptOrders({
         auth: getAuth(req),
         body: req.body,
         requestId: req.id,

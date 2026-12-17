@@ -631,6 +631,13 @@
       "when": 1794650407000,
       "tag": "0088_draft_placeholder_variants",
       "breakpoints": true
+    },
+    {
+      "idx": 90,
+      "version": "7",
+      "when": 1794650408000,
+      "tag": "0089_store_auto_accept_orders",
+      "breakpoints": true
     }
   ]
 }

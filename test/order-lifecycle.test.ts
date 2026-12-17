@@ -37,6 +37,7 @@ import {
   refundCashHandovers,
   refunds,
   retailerAccounts,
+  orderTransitions,
   retailerStores,
   returns,
   reversePickups,
@@ -324,6 +325,37 @@ beforeAll(async () => {
 afterAll(async () => {
   await app.close();
   await pool.end();
+});
+
+/* ═══ Auto-accept orders (store-level switch) ═════════════════════════════ */
+
+describe('auto-accept orders', () => {
+  const setAuto = (enabled: boolean) =>
+    db.update(retailerStores).set({ autoAcceptOrders: enabled }).where(eq(retailerStores.id, storeId));
+
+  it('off (default): a paid order waits in routing for a manual accept', async () => {
+    await setAuto(false);
+    const { orderId, status } = await placeOrder({ deliveryMethod: 'standard', paymentMethod: 'upi' });
+    expect(status).toBe('routing');
+    expect((await orderRow(orderId)).status).toBe('routing');
+  });
+
+  it('on: the order is accepted at dispatch by the system, with an audit row', async () => {
+    await setAuto(true);
+    try {
+      const { orderId } = await placeOrder({ deliveryMethod: 'standard', paymentMethod: 'upi' });
+      const order = await orderRow(orderId);
+      expect(order.status).toBe('accepted');
+      expect(order.acceptedAt).toBeTruthy();
+      const t = await db.query.orderTransitions.findFirst({
+        where: and(eq(orderTransitions.orderId, orderId), eq(orderTransitions.toStatus, 'accepted')),
+      });
+      expect(t?.actorType).toBe('system');
+      expect(t?.reason).toBe('auto_accepted');
+    } finally {
+      await setAuto(false);
+    }
+  });
 });
 
 /* ═══ WS1 — money/stock correctness ═══════════════════════════════════════ */

@@ -39,6 +39,11 @@ export const OrderAcceptanceBody = z.object({
   accepting: z.boolean(),
 });
 
+export const AutoAcceptBody = z.object({
+  /** true = accept every new order automatically; false = accept by hand. */
+  enabled: z.boolean(),
+});
+
 export const NotificationPrefsBody = z.object({
   pushEnabled: z.boolean().optional(),
   emailEnabled: z.boolean().optional(),

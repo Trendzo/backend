@@ -37,7 +37,8 @@ const RULES: readonly TransitionRule[] = [
   { from: 'confirmed', to: 'routing', actors: ['system'] },
   { from: 'confirmed', to: 'cancelled', actors: ['consumer', 'admin'] },
 
-  { from: 'routing', to: 'accepted', actors: ['retailer', 'admin'] },
+  // system: store has auto-accept on — dispatchOrder accepts it at routing time.
+  { from: 'routing', to: 'accepted', actors: ['retailer', 'admin', 'system'] },
   // Auto-reroute is modelled as a routing → routing self-loop in the audit log; we record
   // it as a transition with the same status (handled by transitionOrder caller).
   // consumer: paid orders sit in routing (confirmed→routing is instant) — the

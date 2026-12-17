@@ -38,7 +38,10 @@ export function newOrderDedupeKey(orderId: string, storeId: string): string {
  * Notify the order's current store of a new order awaiting acceptance. Returns the number of
  * accounts notified (0 when already notified, the order is gone, or nobody holds orders.view).
  */
-export async function notifyStoreOfNewOrder(orderId: string): Promise<number> {
+export async function notifyStoreOfNewOrder(
+  orderId: string,
+  opts: { autoAccepted?: boolean } = {},
+): Promise<number> {
   const order = await db.query.orders.findFirst({
     where: eq(orders.id, orderId),
     columns: {
@@ -64,8 +67,8 @@ export async function notifyStoreOfNewOrder(orderId: string): Promise<number> {
     storeId: order.storeId,
     kind: 'order',
     eventKind: 'order.new',
-    title: 'New order',
-    body: parts.join(' · '),
+    title: opts.autoAccepted ? 'New order — auto-accepted' : 'New order',
+    body: opts.autoAccepted ? `${parts.join(' · ')} · start packing` : parts.join(' · '),
     deepLink: `/retailer/orders/${order.id}`,
     payload: {
       orderId: order.id,
