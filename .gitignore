@@ -26,4 +26,6 @@ Thumbs.db
 
 # drizzle
 drizzle/
-config.bat
+.env
+.env.local
+.vscode/
