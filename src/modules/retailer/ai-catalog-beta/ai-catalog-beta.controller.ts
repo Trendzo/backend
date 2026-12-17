@@ -283,6 +283,16 @@ export async function quickMockups(input: { auth: Auth; body: z.infer<typeof Moc
 }
 
 /**
+ * Copy only — NO image generation. Reads the retailer's original photos and returns the drafted
+ * name + descriptions, for retailers who keep their own photos as the gallery.
+ */
+export async function quickCopy(input: { auth: Auth; body: z.infer<typeof MockupsBody> }) {
+  await loadStore(input.auth.sub);
+  const copy = await generateProductCopy({ ...input.body, withCopy: true });
+  return ok({ copy });
+}
+
+/**
  * BETA customer virtual try-on — stateless. A person photo + 1-2 garment photos;
  * garments are layered (each result becomes the next "person", e.g. top then
  * bottom). Returns the final image plus each layering step. Uses Vertex's

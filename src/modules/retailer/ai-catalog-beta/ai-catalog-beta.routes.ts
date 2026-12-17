@@ -106,6 +106,16 @@ const aiCatalogBetaRoutes: FastifyPluginAsyncZod = async (app) => {
     },
   );
 
+  // Copy only: name + descriptions drafted from the photos, no image generation.
+  app.post(
+    '/ai-catalog-beta/copy',
+    {
+      preHandler: requirePermission('ai_catalog.generate'),
+      schema: { body: MockupsBody },
+    },
+    async (req) => ctrl.quickCopy({ auth: getAuth(req), body: req.body }),
+  );
+
   // Customer virtual try-on (Vertex virtual-try-on-001).
   app.post(
     '/ai-catalog-beta/tryon',
