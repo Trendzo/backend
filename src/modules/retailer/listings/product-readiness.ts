@@ -55,7 +55,12 @@ export function evaluateProductReadiness(
     v.isActive && v.pricePaise > 0 && !!v.sku && v.stock !== null &&
     (v.imageUrls.length > 0 || !!listing.galleryUrls?.length),
   );
-  if (!completeVariant)
+  // A draft owns a price-0 placeholder variant; it must be priced (or removed) before going live.
+  // Reported on its own so the app sends the retailer to the price field, not the variants step.
+  const unpricedActive = variants.some((v) => v.isActive && !(v.pricePaise > 0));
+  if (unpricedActive)
+    add('price_required', 'pricePaise', 'Add a selling price greater than 0');
+  if (!completeVariant && !unpricedActive)
     add('variant_required', 'variants', 'Add one active variant with a price, SKU, stock and image');
   if (listing.draftVariantData && Object.keys(listing.draftVariantData).length > 0)
     add('unfinished_variants', 'variants', 'Finish or remove incomplete variant details');

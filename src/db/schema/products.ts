@@ -192,7 +192,7 @@ export const variants = pgTable(
       .where(sql`${t.barcode} IS NOT NULL`),
     stockGuard: check(
       'variants_stock_guard',
-      sql`${t.stock} >= 0 AND ${t.reserved} >= 0 AND ${t.reserved} <= ${t.stock} AND ${t.pricePaise} > 0`,
+      sql`${t.stock} >= 0 AND ${t.reserved} >= 0 AND ${t.reserved} <= ${t.stock} AND ${t.pricePaise} >= 0`,
     ),
   }),
 );
