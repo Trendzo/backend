@@ -124,4 +124,6 @@ export const IdPrefix = {
   // Festival themes (server-driven theming: remote tokens/chrome/decor/copy)
   CmsTheme: 'cmst',
   CmsThemePublication: 'cmstp',
+  // Website Contact / Store-partner submissions
+  WebsiteInquiry: 'inq',
 } as const;
