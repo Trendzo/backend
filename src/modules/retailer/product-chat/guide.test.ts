@@ -5,7 +5,7 @@ import { EMPTY_HINTS, type GuideState } from './types.js';
 
 const state = (over: Partial<GuideState> = {}): GuideState => ({
   skipped: [], confirmed: [], focus: null, language: 'en', hints: { ...EMPTY_HINTS },
-  analysis: null, aiFilled: [], ...over,
+  analysis: null, aiFilled: [], pending: null, ...over,
 });
 
 const listing = (over: Partial<GuideListing> = {}): GuideListing => ({
@@ -53,7 +53,7 @@ describe('guided product chat: step order', () => {
     const base = input({ listing: complete() });
     expect(computePrompt(base)).toMatchObject({ field: 'copy', kind: 'confirm' });
     const confirmed = input({ listing: complete(), state: state({ confirmed: ['copy'] }) });
-    expect(computePrompt(confirmed).field).toBe('structure');
+    expect(computePrompt(confirmed).field).toBe('variantGrid');
   });
 
   it('after the photos were read, one detected card replaces category, gender, name and copy', () => {
@@ -86,10 +86,10 @@ describe('guided product chat: step order', () => {
     expect(computePrompt(input(stocked)).field).toBe('policy');
   });
 
-  it('several colours: colours, then one grid for sizes, price and stock', () => {
+  it('several colours: the variant builder is the only step until it is saved', () => {
     const multi = complete({ variantMode: 'color_size' });
     const base = { listing: multi, state: state({ confirmed: ['copy'] }) };
-    expect(computePrompt(input(base)).field).toBe('colors');
+    expect(computePrompt(input(base)).field).toBe('variantGrid');
     const withColors = {
       listing: complete({ variantMode: 'color_size', draftVariantData: { colors: [{ name: 'Blue', sizes: [{ size: '', price: '', stock: '0' }] }] } }),
       state: state({ confirmed: ['copy', 'colors'] }),
@@ -140,13 +140,13 @@ describe('guided product chat: step order', () => {
     };
     const prompt = computePrompt(input(ready));
     expect(prompt.field).toBe('review');
-    expect(prompt.progress).toEqual({ done: 7, total: 7 });
+    expect(prompt.progress).toEqual({ done: 6, total: 6 });
     expect(prompt.chips.map((c) => c.label)).toEqual(['Name', 'Category', 'Price', 'Stock', 'Brand', 'Occasion', 'Age group']);
   });
 
   it('lists every open required step, in order, for the missing-items chips', () => {
     const open = openRequired(input({ listing: complete({ categoryId: null, gender: null }), state: state() }));
-    expect(open).toEqual(['category', 'gender', 'copy', 'structure', 'variantGrid', 'policy']);
+    expect(open).toEqual(['category', 'gender', 'copy', 'variantGrid', 'policy']);
   });
 
   it('category chips come from photo hints and offer the full picker', () => {

@@ -90,6 +90,8 @@ const ChatState = Annotation.Root({
   saved: Annotation<string[]>(),
   notes: Annotation<string[]>(),
   succeeded: Annotation<boolean>(),
+  /** The product is already live: edits are staged, not written. */
+  live: Annotation<boolean>(),
 });
 type ChatStateValue = typeof ChatState.State;
 
@@ -107,7 +109,7 @@ async function understandNode(state: ChatStateValue, config: RunnableConfig) {
     // different colour" is judged across the whole set. A failed analysis must never fail the
     // turn: the plain chat flow below still works.
     let analysis: AnalysisResult | null = null;
-    if (state.imageUrls.length) {
+    if (state.imageUrls.length && !state.live) {
       try {
         analysis = await analyzePhotos({ urls: [...gallery, ...state.imageUrls], signal });
       } catch (error) {
@@ -135,6 +137,7 @@ async function applyNode(state: ChatStateValue, config: RunnableConfig) {
       auth: state.auth, sessionId: state.session.id, listingId: state.listingId, mockupJobId: state.mockupJobId,
       guide: state.guide, currentField: state.currentField, message: state.message, imageUrls: state.imageUrls,
       action: state.action, understood: state.understood, analysis: state.analysis, signal: turnOf(config).signal,
+      stage: state.live,
     });
     return {
       listingId: result.listingId, mockupJobId: result.mockupJobId, guide: result.guide,
@@ -271,10 +274,8 @@ const routes: FastifyPluginAsyncZod = async (app) => {
       const linked = session.listingId
         ? await db.query.productListings.findFirst({ where: eq(productListings.id, session.listingId), columns: { status: true } })
         : null;
-      if (session.publishedAt || linked?.status === 'active') {
-        throw new AppError(409, ErrorCode.InvalidState,
-          'This product is already published. Open it to edit, or start a new product chat.');
-      }
+      // A live product keeps its chat open: edits are staged until the retailer confirms them.
+      const live = !!session.publishedAt || linked?.status === 'active';
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), TURN_TIMEOUT_MS);
@@ -285,6 +286,7 @@ const routes: FastifyPluginAsyncZod = async (app) => {
           auth, session, message: req.body.text, imageUrls: req.body.imageUrls, action: req.body.action ?? null,
           guide: guideStateOf(session), listingId: session.listingId, mockupJobId: session.mockupJobId,
           currentField: 'photos' as GuideField, understood: null, analysis: null, saved: [], notes: [], succeeded: true,
+          live,
         }, { signal: controller.signal, configurable: { turn } });
         outcome = {
           guide: result.guide, listingId: result.listingId, mockupJobId: result.mockupJobId,
@@ -369,7 +371,6 @@ const routes: FastifyPluginAsyncZod = async (app) => {
       await lockSession(tx, req.params.id);
       const session = await ownedSession(auth, req.params.id);
       assertNoTurnRunning(session);
-      if (session.publishedAt) throw new AppError(409, ErrorCode.InvalidState, 'This product is already published');
       const job = await queueSessionMockup({ auth, session, body: req.body });
       const guide = guideStateOf(session);
       const messages = [...session.messages, {
@@ -399,8 +400,8 @@ const routes: FastifyPluginAsyncZod = async (app) => {
       await lockSession(tx, req.params.id);
       const session = await ownedSession(auth, req.params.id);
       assertNoTurnRunning(session);
-      if (!session.listingId || session.publishedAt) {
-        throw new AppError(409, ErrorCode.InvalidState, 'Open an unpublished product chat to add mockups');
+      if (!session.listingId) {
+        throw new AppError(409, ErrorCode.InvalidState, 'Add product details before adding mockups');
       }
       const job = await sessionMockupJob(session);
       if (!job || job.status !== 'ready') {
@@ -413,7 +414,6 @@ const routes: FastifyPluginAsyncZod = async (app) => {
         where: and(eq(productListings.id, session.listingId), eq(productListings.storeId, session.storeId)),
       });
       if (!listing) throw AppError.notFound('Product draft not found');
-      if (listing.status === 'active') throw new AppError(409, ErrorCode.InvalidState, 'Move this product to draft before adding mockups');
       const gallery = [...new Set([...listing.galleryUrls, ...selected])];
       if (gallery.length > 20) {
         throw AppError.validation(`Choose at most ${20 - listing.galleryUrls.length} more photos, or remove existing photos first`);
@@ -492,6 +492,76 @@ const routes: FastifyPluginAsyncZod = async (app) => {
       });
     }
     const { reply: _reply, ...view } = await buildView(auth, await ownedSession(auth, session.id));
+    return ok(view);
+  });
+
+  /** Apply the edits staged on a live product (see `guide.pending`). */
+  app.post('/product-chat/sessions/:id/changes/apply', {
+    preHandler: [requirePermission('listings.edit')], schema: { params: SessionParam },
+  }, async (req) => {
+    const auth = getAuth(req);
+    const { session, lease } = await claimTurn(auth, req.params.id);
+    try {
+      const guide = guideStateOf(session);
+      const pending = guide.pending;
+      if (!pending) throw new AppError(409, ErrorCode.InvalidState, 'There are no pending changes to apply');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), TURN_TIMEOUT_MS);
+      let result: Awaited<ReturnType<typeof applyTurn>>;
+      try {
+        result = await applyTurn({
+          auth, sessionId: session.id, listingId: session.listingId, mockupJobId: session.mockupJobId,
+          guide: { ...guide, pending: null }, currentField: 'review', message: '', imageUrls: pending.addPhotos,
+          action: null, understood: null, analysis: null, signal: controller.signal, factsOverride: pending.facts,
+        });
+      } catch (error) {
+        const message = error instanceof AppError ? error.message
+          : controller.signal.aborted ? 'That took too long. Your pending changes are kept. Please try again.'
+          : 'I could not apply the changes just now. Your pending changes are kept. Please try again.';
+        if (!(error instanceof AppError)) req.log.error({ err: error }, 'Applying staged product changes failed');
+        result = { listingId: session.listingId, mockupJobId: session.mockupJobId, guide, saved: [], notes: [message], succeeded: false };
+      } finally {
+        clearTimeout(timer);
+      }
+      const text = result.succeeded
+        ? `Updated your live product: ${pending.summary.join('; ')}.${result.notes.length ? ` ${result.notes.join(' ')}` : ''}`
+        : `${result.notes.join(' ')} Your pending changes are still here.`;
+      const updated = await db.transaction(async (tx) => {
+        await lockSession(tx, session.id);
+        const fresh = await tx.query.productChatSessions.findFirst({ where: eq(productChatSessions.id, session.id) });
+        const [row] = await tx.update(productChatSessions).set({
+          guideState: result.succeeded ? result.guide : { ...guide, pending },
+          mockupJobId: result.mockupJobId,
+          messages: [...(fresh?.messages ?? session.messages), { role: 'assistant' as const, text, at: new Date().toISOString() }].slice(-60),
+          updatedAt: new Date(),
+        }).where(eq(productChatSessions.id, session.id)).returning();
+        return row!;
+      });
+      const { reply: _reply, ...view } = await buildView(auth, updated, result.succeeded);
+      return ok(view);
+    } finally {
+      await releaseTurn(session.id, lease).catch((error) => req.log.error({ err: error }, 'Could not release chat turn'));
+    }
+  });
+
+  app.post('/product-chat/sessions/:id/changes/discard', {
+    preHandler: [requirePermission('listings.edit')], schema: { params: SessionParam },
+  }, async (req) => {
+    const auth = getAuth(req);
+    const updated = await db.transaction(async (tx) => {
+      await lockSession(tx, req.params.id);
+      const session = await ownedSession(auth, req.params.id);
+      assertNoTurnRunning(session);
+      const guide = guideStateOf(session);
+      if (!guide.pending) return session;
+      const [row] = await tx.update(productChatSessions).set({
+        guideState: { ...guide, pending: null, focus: null },
+        messages: [...session.messages, { role: 'assistant' as const, text: 'Discarded the pending changes. Your live product is unchanged.', at: new Date().toISOString() }].slice(-60),
+        updatedAt: new Date(),
+      }).where(eq(productChatSessions.id, session.id)).returning();
+      return row!;
+    });
+    const { reply: _reply, ...view } = await buildView(auth, updated);
     return ok(view);
   });
 };

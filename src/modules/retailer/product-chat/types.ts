@@ -9,7 +9,7 @@ export type ReplyLanguage = (typeof REPLY_LANGUAGES)[number];
 export const GUIDE_FIELDS = [
   'photos', 'detected', 'category', 'gender', 'name', 'description', 'copy', 'structure',
   'colors', 'sizes', 'variantGrid', 'price', 'stock', 'policy',
-  'brand', 'mrp', 'occasion', 'ageGroups', 'mockups', 'review',
+  'brand', 'mrp', 'occasion', 'ageGroups', 'mockups', 'review', 'live',
 ] as const;
 export type GuideField = (typeof GUIDE_FIELDS)[number];
 
@@ -44,6 +44,27 @@ export const ChatAction = z.discriminatedUnion('type', [
       z.record(z.string().max(60), z.record(z.string().max(20), z.number().int().min(0).max(1_000_000))),
     ]),
   }),
+  /**
+   * The variant builder: the complete colour × size set with its own price and stock per cell.
+   * What is missing from `rows` is removed from the product, so one tap can add or drop colours
+   * and sizes. No colours and one size (or none) is a single product.
+   */
+  z.object({
+    type: z.literal('variants'),
+    colors: z.array(z.object({
+      name: z.string().trim().min(1).max(60),
+      hex: z.string().trim().max(9).optional(),
+      /** Photos of this colour; omitted = leave as is. */
+      imageUrls: z.array(z.string().url()).max(20).optional(),
+    })).max(20),
+    rows: z.array(z.object({
+      color: z.string().trim().max(60),
+      size: z.string().trim().max(20),
+      priceRupees: z.number().positive().max(10_000_000),
+      mrpRupees: z.number().positive().max(10_000_000).optional(),
+      stock: z.number().int().min(0).max(1_000_000),
+    })).min(1).max(200),
+  }),
 ]);
 export type ChatAction = z.infer<typeof ChatAction>;
 
@@ -63,7 +84,8 @@ export type PromptKind =
   | 'number'   // a number, free text or voice
   | 'list'     // a short list (colours, sizes): chips add to it, free text sets it
   | 'confirm'  // yes / change
-  | 'review';  // everything done, ready to publish
+  | 'review'   // everything done, ready to publish
+  | 'live';    // the product is published: ask for changes, they are staged until confirmed  // everything done, ready to publish
 
 /** One row of the "here is what I found" card. */
 export type DetectedRow = { key: string; label: string; value: string; ai: boolean; editField: EditableField | null };
@@ -72,7 +94,11 @@ export type DetectedSpec = {
   rows: DetectedRow[]; colors: DetectedColor[]; photoCount: number; leftoverCount: number; leftoverUrls: string[];
 };
 export type GridSpec = {
-  colors: Array<{ name: string; hex: string | null }>;
+  colors: Array<{ name: string; hex: string | null; photos: string[] }>;
+  /** Every photo on the draft, so a colour can be given its own. */
+  galleryUrls: string[];
+  /** Saved or staged colour × size values ('' = no colour / no size). */
+  cells: Array<{ color: string; size: string; priceRupees: number; mrpRupees: number | null; stock: number }>;
   /** Sizes the retailer can tap, for this category. */
   sizeOptions: string[];
   selectedSizes: string[];
@@ -109,6 +135,16 @@ export type GuideState = {
   analysis: StoredAnalysis | null;
   /** Draft fields the AI filled in from the photos (shown with an "AI" tag). */
   aiFilled: string[];
+  /** Edits to a live product, staged until the retailer confirms them. */
+  pending: PendingChanges | null;
+};
+
+export type PendingChanges = {
+  /** Serialised apply-step facts (see apply.ts `Facts`). */
+  facts: Record<string, unknown>;
+  addPhotos: string[];
+  /** Plain sentences describing each staged change. */
+  summary: string[];
 };
 
 export type StoredAnalysis = {

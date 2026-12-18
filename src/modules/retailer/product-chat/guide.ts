@@ -103,11 +103,10 @@ export function openRequired(input: GuideInput): GuideField[] {
   if (!l.name.trim()) open.push('name');
   else if (!l.description?.trim() || !l.descriptionLong?.trim()) open.push('description');
   else if (!done(state, 'copy')) open.push('copy');
+  // Colours, sizes, price and stock are ONE step (the variant builder): a photo cannot show any
+  // of them. No colours and one size is simply a single product, so there is no "structure"
+  // question. The builder's Save confirms the whole set at once.
   const multi = l.variantMode === 'color_size';
-  if (!done(state, 'structure') && !multi) open.push('structure');
-  if (multi && (knownColors(input).length === 0 || !done(state, 'colors'))) open.push('colors');
-  // Sizes, price and stock are one step: a photo cannot show any of them.
-  // "One size" is a valid answer, so confirmation (not a non-empty size list) settles it.
   const sizesDone = !multi || done(state, 'sizes');
   if (!sizesDone || !hasPrice(input) || !done(state, 'stock')) open.push('variantGrid');
   if (!input.caps.delegated && !done(state, 'policy')) open.push('policy');
@@ -130,7 +129,6 @@ function progress(input: GuideInput): { done: number; total: number } {
     !!l?.categoryId,
     !!l?.gender,
     !!l && !!l.name.trim() && !!l.description?.trim() && !!l.descriptionLong?.trim() && done(state, 'copy'),
-    !!l && (multi ? knownColors(input).length > 0 && done(state, 'colors') : done(state, 'structure')),
     !!l && hasPrice(input) && done(state, 'stock') && (!multi || done(state, 'sizes')),
     input.caps.delegated || done(state, 'policy'),
   ];
@@ -268,6 +266,18 @@ export function promptFor(field: GuideField, input: GuideInput): ProductChatProm
           answer('mockups', 'without_model', 'Product shots'),
           answer('mockups', 'with_model_her', 'On her model'),
           answer('mockups', 'with_model_him', 'On him model'),
+        ],
+      });
+    case 'live':
+      return build('live', input, {
+        kind: 'live',
+        chips: [
+          chip('edit:name', 'Name', { type: 'edit', field: 'name' }),
+          chip('edit:price', 'Price & stock', { type: 'edit', field: 'price' }),
+          chip('edit:colors', 'Colours & sizes', { type: 'edit', field: 'colors' }),
+          chip('edit:description', 'Description', { type: 'edit', field: 'description' }),
+          chip('edit:category', 'Category', { type: 'edit', field: 'category' }),
+          chip('edit:brand', 'Brand', { type: 'edit', field: 'brand' }),
         ],
       });
     case 'review':

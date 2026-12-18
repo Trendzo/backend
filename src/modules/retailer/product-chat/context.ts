@@ -34,6 +34,7 @@ export function guideStateOf(session: Pick<Session, 'guideState'>): GuideState {
     },
     analysis: raw.analysis ? { ...raw.analysis, leftoverUrls: raw.analysis.leftoverUrls ?? [] } : null,
     aiFilled: raw.aiFilled ?? [],
+    pending: raw.pending ? { facts: raw.pending.facts ?? {}, addPhotos: raw.pending.addPhotos ?? [], summary: raw.pending.summary ?? [] } : null,
   };
 }
 

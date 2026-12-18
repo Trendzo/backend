@@ -118,6 +118,10 @@ export function missingItems(input: GuideInput): MissingItem[] {
     if (meta) items.push({ id: field, label: meta.label, optional: false, action: meta.edit ? { type: 'edit', field: meta.edit } : null });
   }
   const l = input.listing;
+  // Colours and sizes can always be revisited once they have been set up.
+  if (l && l.galleryUrls.length > 0 && !openRequired(input).includes('variantGrid')) {
+    items.push({ id: 'variants', label: 'Colours & sizes', optional: true, action: { type: 'edit', field: 'colors' } });
+  }
   if (l && l.galleryUrls.length > 0) {
     if (!l.brandId) items.push({ id: 'brand', label: 'Brand', optional: true, action: { type: 'edit', field: 'brand' } });
     if (!l.occasion.length) items.push({ id: 'occasion', label: 'Occasion', optional: true, action: { type: 'edit', field: 'occasion' } });
@@ -185,8 +189,33 @@ export function buildGrid(input: GuideInput, rows: GuideRows): GridSpec | null {
   }
   const range = priceRange(rows);
   const mrp = mrpPaise(rows);
+  const cells: GridSpec['cells'] = [];
+  const photosOf = (name: string): string[] => {
+    const urls: string[] = [];
+    for (const g of rows.groups.filter((x) => !x.isDefault && x.name.toLowerCase() === name.toLowerCase())) {
+      for (const v of rows.variants.filter((x) => x.groupId === g.id)) urls.push(...v.imageUrls);
+    }
+    for (const c of staged(rows).colors ?? []) {
+      if (c.name.toLowerCase() === name.toLowerCase()) for (const s of c.sizes) urls.push(...s.imageUrls);
+    }
+    return [...new Set(urls)];
+  };
+  for (const v of rows.variants) {
+    if (!(v.pricePaise > 0)) continue;
+    const group = rows.groups.find((g) => g.id === v.groupId);
+    cells.push({
+      color: group && !group.isDefault ? group.name : '', size: v.attributes?.size ?? '',
+      priceRupees: v.pricePaise / 100, mrpRupees: v.compareAtPrice ? v.compareAtPrice / 100 : null, stock: v.stock ?? 0,
+    });
+  }
+  for (const c of staged(rows).colors ?? []) for (const s of c.sizes) {
+    const p = num(s.price);
+    if (p && p > 0) cells.push({ color: c.name, size: s.size, priceRupees: p, mrpRupees: num(s.mrp), stock: num(s.stock) ?? 0 });
+  }
   return {
-    colors: colors.map((c) => ({ name: c.name, hex: c.hex })),
+    colors: colors.map((c) => ({ name: c.name, hex: c.hex, photos: photosOf(c.name) })),
+    galleryUrls: rows.listing.galleryUrls,
+    cells,
     sizeOptions: input.lookups.sizeValues,
     selectedSizes: knownSizes(input),
     priceRupees: range ? range.min / 100 : null,
