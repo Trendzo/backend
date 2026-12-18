@@ -107,7 +107,7 @@ describe('guided product chat', () => {
     expect(fresh.prompt).toMatchObject({ field: 'photos', kind: 'photos' });
     expect(fresh.messages).toHaveLength(1); // the first question, so the chips have something above them
     expect(fresh.messages[0].role).toBe('assistant');
-    expect(fresh.prompt.progress).toEqual({ done: 0, total: 7 });
+    expect(fresh.prompt.progress).toEqual({ done: 0, total: 6 });
 
     // Photos arrive: the model's photo suggestions become chips, nothing is saved from them.
     let view = data(await send(id, { imageUrls: [photo] }));
@@ -128,9 +128,7 @@ describe('guided product chat', () => {
     view = data(await send(id, { text: 'Aanya cotton kurta' }));
     expect(view.prompt.field).toBe('description');
     view = data(await send(id, { text: 'Soft cotton kurta' }));
-    expect(view.prompt.field).toBe('structure');
-
-    view = data(await tap(id, 'One colour and size', { type: 'answer', field: 'structure', value: 'single' }));
+    // No "structure" question: the variant builder opens straight away (no colours picked = one product).
     expect(view.prompt).toMatchObject({ field: 'variantGrid', kind: 'variantGrid' });
     expect(view.draft.missing.map((m: { id: string }) => m.id)).toContain('variantGrid');
     view = data(await send(id, { text: 'price 999' }));
@@ -146,62 +144,97 @@ describe('guided product chat', () => {
 
     const publish = await app.inject({ method: 'POST', url: `${base}/${id}/publish`, headers: headers() });
     expect(publish.statusCode).toBe(200);
-    expect(data(publish)).toMatchObject({ isPublished: true, prompt: null });
+    expect(data(publish)).toMatchObject({ isPublished: true, live: true, prompt: { kind: 'live' } });
     const live = await db.query.productListings.findFirst({ where: eq(productListings.id, listingId) });
     expect(live?.status).toBe('active');
     const [session] = await db.select().from(productChatSessions).where(eq(productChatSessions.id, id));
     expect(session?.publishedAt).not.toBeNull();
   });
 
-  it('builds colours and sizes from chips and one price for the whole grid', async () => {
+  it('saves a multi-colour product from one variants submit, with a price and stock per cell', async () => {
     const id = await newSession();
-    let view = data(await send(id, { imageUrls: [photo] }));
-    view = data(await tap(id, 'Zeta Kurta', { type: 'answer', field: 'category', value: kurtaId }));
-    view = data(await send(id, { text: 'Aanya cotton kurta' }));
-    view = data(await send(id, { text: 'Soft cotton kurta' }));
-    view = data(await tap(id, 'Several', { type: 'answer', field: 'structure', value: 'multi' }));
-    expect(view.prompt.field).toBe('colors');
-    expect(view.prompt.chips.map((c: { label: string }) => c.label)).toEqual(expect.arrayContaining(['Blue', 'Red']));
-    // A chip adds one colour and keeps asking; "That is all" settles the list.
-    view = data(await tap(id, 'Blue', { type: 'answer', field: 'colors', value: 'Blue' }));
-    expect(view.prompt.field).toBe('colors');
-    view = data(await tap(id, 'That is all', { type: 'answer', field: 'colors', value: 'done' }));
-    expect(view.prompt.field).toBe('variantGrid');
-    view = data(await send(id, { text: 'S, M' })); // an explicit list in free text settles the sizes
-    expect(view.prompt.field).toBe('variantGrid');
-    view = data(await tap(id, '500', { type: 'answer', field: 'price', value: 500 }));
-    expect(view.prompt.field).toBe('variantGrid');
-    view = data(await tap(id, '5', { type: 'answer', field: 'stock', value: 5 }));
-    expect(view.prompt.field).toBe('policy');
+    await send(id, { imageUrls: [photo] });
+    await tap(id, 'Zeta Kurta', { type: 'answer', field: 'category', value: kurtaId });
+    await send(id, { text: 'Aanya cotton kurta' });
+    let view = data(await send(id, { text: 'Soft cotton kurta' }));
+    expect(view.prompt).toMatchObject({ field: 'variantGrid', kind: 'variantGrid' });
+    expect(view.prompt.grid.galleryUrls).toEqual([photo]);
 
-    const listing = data(await app.inject({ method: 'GET', url: `/api/v1/retailer/listings/${view.listingId}`, headers: headers() }));
+    const rows = ['Blue', 'Red'].flatMap((color) => ['S', 'M', 'XL'].map((size) => ({
+      color, size, priceRupees: size === 'XL' ? 899 : 799, stock: color === 'Blue' ? 4 : 6,
+    })));
+    view = data(await tap(id, 'Save', {
+      type: 'variants', colors: [{ name: 'Blue', hex: '#0000FF', imageUrls: [photo] }, { name: 'Red' }], rows,
+    }));
+    expect(view.prompt.field).toBe('policy');
+    let listing = data(await app.inject({ method: 'GET', url: `/api/v1/retailer/listings/${view.listingId}`, headers: headers() }));
     expect(listing.variantMode).toBe('color_size');
-    expect(listing.variants.map((v: { pricePaise: number; stock: number }) => [v.pricePaise, v.stock])).toEqual([[50000, 5], [50000, 5]]);
-    expect(listing.draftVariantData).toBeNull();
+    expect(listing.variants).toHaveLength(6);
+    const xl = listing.variants.filter((v: { attributes: { size?: string } }) => v.attributes.size === 'XL');
+    expect(xl.map((v: { pricePaise: number }) => v.pricePaise)).toEqual([89900, 89900]);
+    expect(listing.variants.filter((v: { pricePaise: number }) => v.pricePaise === 79900)).toHaveLength(4);
+    expect(view.draft.colors.map((c: { name: string }) => c.name).sort()).toEqual(['Blue', 'Red']);
+
+    // Reopen from the draft card, drop Red and XL, add Green: the product follows exactly that set.
+    view = data(await tap(id, 'Colours & sizes', { type: 'edit', field: 'colors' }));
+    expect(view.prompt).toMatchObject({ field: 'variantGrid', kind: 'variantGrid' });
+    expect(view.prompt.grid.cells).toHaveLength(6);
+    const next = ['Blue', 'Green'].flatMap((color) => ['S', 'M'].map((size) => ({ color, size, priceRupees: 750, stock: 2 })));
+    view = data(await tap(id, 'Save', { type: 'variants', colors: [{ name: 'Blue' }, { name: 'Green' }], rows: next }));
+    listing = data(await app.inject({ method: 'GET', url: `/api/v1/retailer/listings/${view.listingId}`, headers: headers() }));
+    expect(listing.variants).toHaveLength(4);
+    expect(listing.variants.every((v: { pricePaise: number }) => v.pricePaise === 75000)).toBe(true);
+    expect(view.draft.colors.map((c: { name: string }) => c.name).sort()).toEqual(['Blue', 'Green']);
   });
 
-  it('fills sizes, price and stock for every colour from one grid submit', async () => {
+  it('treats a variants submit with no colours and no size as a single product', async () => {
     const id = await newSession();
     await send(id, { imageUrls: [photo] });
     await tap(id, 'Zeta Kurta', { type: 'answer', field: 'category', value: kurtaId });
     await send(id, { text: 'Aanya cotton kurta' });
     await send(id, { text: 'Soft cotton kurta' });
-    await tap(id, 'Several', { type: 'answer', field: 'structure', value: 'multi' });
-    await tap(id, 'Blue', { type: 'answer', field: 'colors', value: 'Blue' });
-    await tap(id, 'Red', { type: 'answer', field: 'colors', value: 'Red' });
-    let view = data(await tap(id, 'That is all', { type: 'answer', field: 'colors', value: 'done' }));
-    expect(view.prompt).toMatchObject({ field: 'variantGrid', kind: 'variantGrid' });
-    expect(view.prompt.grid.colors.map((c: { name: string }) => c.name)).toEqual(['Blue', 'Red']);
-    view = data(await tap(id, 'Save', {
-      type: 'grid', sizes: ['S', 'M'], priceRupees: 799, mrpRupees: 999,
-      stock: { Blue: { S: 3, M: 4 }, Red: { S: 5, M: 6 } },
+    const view = data(await tap(id, 'Save', {
+      type: 'variants', colors: [], rows: [{ color: '', size: '', priceRupees: 999, stock: 7 }],
     }));
     expect(view.prompt.field).toBe('policy');
     const listing = data(await app.inject({ method: 'GET', url: `/api/v1/retailer/listings/${view.listingId}`, headers: headers() }));
-    expect(listing.variants).toHaveLength(4);
-    expect(new Set(listing.variants.map((v: { pricePaise: number }) => v.pricePaise))).toEqual(new Set([79900]));
-    expect(listing.variants.map((v: { stock: number }) => v.stock).sort()).toEqual([3, 4, 5, 6]);
-    expect(view.draft.colors.map((c: { name: string }) => c.name).sort()).toEqual(['Blue', 'Red']);
+    expect(listing.variantMode).toBe('single');
+    expect(listing.variants.map((v: { pricePaise: number; stock: number }) => [v.pricePaise, v.stock])).toEqual([[99900, 7]]);
+  });
+
+  it('keeps the chat open after publish: edits are staged, then applied or discarded', async () => {
+    const id = await newSession();
+    await send(id, { imageUrls: [photo] });
+    await tap(id, 'Zeta Kurta', { type: 'answer', field: 'category', value: kurtaId });
+    await send(id, { text: 'Aanya cotton kurta' });
+    await send(id, { text: 'Soft cotton kurta' });
+    await tap(id, 'Save', { type: 'variants', colors: [], rows: [{ color: '', size: '', priceRupees: 999, stock: 10 }] });
+    await tap(id, 'Returns allowed', { type: 'answer', field: 'policy', value: 'return' });
+    const publish = await app.inject({ method: 'POST', url: `${base}/${id}/publish`, headers: headers() });
+    expect(publish.statusCode).toBe(200);
+    const listingId = data(publish).listingId;
+
+    // Stage a price change: the live listing is untouched until the retailer confirms.
+    let view = data(await tap(id, 'Price & stock', { type: 'edit', field: 'price' }));
+    expect(view.prompt.field).toBe('variantGrid');
+    view = data(await send(id, { text: 'name it Gulabo kurta' }));
+    expect(view.pending.count).toBe(1);
+    expect(lastReply(view)).toMatch(/Gulabo Kurta/);
+    let listing = await db.query.productListings.findFirst({ where: eq(productListings.id, listingId) });
+    expect(listing?.name).toBe('Aanya Cotton Kurta');
+
+    const discard = data(await app.inject({ method: 'POST', url: `${base}/${id}/changes/discard`, headers: headers() }));
+    expect(discard.pending).toBeNull();
+
+    await send(id, { text: 'name it Gulabo kurta' });
+    const applied = data(await app.inject({ method: 'POST', url: `${base}/${id}/changes/apply`, headers: headers() }));
+    expect(applied.pending).toBeNull();
+    expect(applied.live).toBe(true);
+    listing = await db.query.productListings.findFirst({ where: eq(productListings.id, listingId) });
+    expect(listing).toMatchObject({ name: 'Gulabo Kurta', status: 'active' });
+
+    const none = await app.inject({ method: 'POST', url: `${base}/${id}/changes/apply`, headers: headers() });
+    expect(none.statusCode).toBe(409);
   });
 
   it('reads colour variants from the photos, fills the draft, and asks only what a photo cannot show', async () => {

@@ -34,7 +34,7 @@ function withMockupBlock<T extends { canPublish: boolean; publishIssues: Array<{
 }
 
 /** Sizes, price and stock are one combined step, so editing any of them reopens the grid. */
-const GRID_FIELDS = ['price', 'stock', 'sizes'];
+const GRID_FIELDS = ['price', 'stock', 'sizes', 'structure', 'colors'];
 const editFieldToGuide = (field: string): GuideField =>
   (field === 'name' || field === 'description' ? 'name' : GRID_FIELDS.includes(field) ? 'variantGrid' : field) as GuideField;
 
@@ -47,6 +47,9 @@ export type SessionView = {
   listingId: string | null;
   messages: Session['messages'];
   isPublished: boolean;
+  /** Published: the chat stays open, edits are staged until the retailer confirms them. */
+  live: boolean;
+  pending: { count: number; summary: string[] } | null;
   readiness: ReturnType<typeof withMockupBlock>;
   lastTurnSucceeded: boolean | null;
   mockupJob: {
@@ -84,7 +87,7 @@ export function listView(
   return {
     summary: listing ? { name: listing.name, heroUrl: listing.galleryUrls[0] ?? null } : null,
     id: session.id, listingId: session.listingId, messages: session.messages,
-    isPublished: session.publishedAt !== null, readiness: null, lastTurnSucceeded: null,
+    isPublished: session.publishedAt !== null, live: session.publishedAt !== null, pending: null, readiness: null, lastTurnSucceeded: null,
     mockupJob: null, prompt: null, draft: null, language: guideStateOf(session).language,
   };
 }
@@ -112,8 +115,8 @@ export async function buildView(
     }))?.status : null;
   const isPublished = !!session.publishedAt || listingStatus === 'active';
   const guide = input.state;
-  const basePrompt = isPublished ? null
-    : guide.focus ? editPrompt(guide.focus, input) : computePrompt(input);
+  const basePrompt = guide.focus ? editPrompt(guide.focus, input)
+    : isPublished ? promptFor('live', input) : computePrompt(input);
   // The cards a prompt renders are built from the real rows, so they are never stale.
   const prompt = basePrompt && {
     ...basePrompt,
@@ -135,6 +138,8 @@ export async function buildView(
   }
   return {
     id: session.id, listingId: session.listingId, messages: session.messages, isPublished,
+    live: isPublished,
+    pending: guide.pending?.summary.length ? { count: guide.pending.summary.length, summary: guide.pending.summary } : null,
     readiness: blocked, lastTurnSucceeded, mockupJob: jobView(job), prompt, draft,
     language: guide.language, reply,
   };

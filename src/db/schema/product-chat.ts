@@ -26,6 +26,12 @@ export type ProductChatGuideState = {
     leftoverUrls?: string[];
   } | null;
   aiFilled?: string[];
+  /** Edits to a live product, staged until the retailer taps "Update live product". */
+  pending?: {
+    facts: Record<string, unknown>;
+    addPhotos: string[];
+    summary: string[];
+  } | null;
 };
 
 export const productChatSessions = pgTable('product_chat_sessions', {
