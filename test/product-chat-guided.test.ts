@@ -202,6 +202,21 @@ describe('guided product chat', () => {
     expect(listing.variants.map((v: { pricePaise: number; stock: number }) => [v.pricePaise, v.stock])).toEqual([[99900, 7]]);
   });
 
+  it('saves sizes without colours', async () => {
+    const id = await newSession();
+    await send(id, { imageUrls: [photo] });
+    await tap(id, 'Zeta Kurta', { type: 'answer', field: 'category', value: kurtaId });
+    await send(id, { text: 'Aanya cotton kurta' });
+    await send(id, { text: 'Soft cotton kurta' });
+    const view = data(await tap(id, 'Save', {
+      type: 'variants', colors: [],
+      rows: [{ color: '', size: 'S', priceRupees: 500, stock: 2 }, { color: '', size: 'M', priceRupees: 550, stock: 3 }],
+    }));
+    expect(view.prompt.field).toBe('policy');
+    const listing = data(await app.inject({ method: 'GET', url: `/api/v1/retailer/listings/${view.listingId}`, headers: headers() }));
+    expect(listing.variants.map((v: { pricePaise: number }) => v.pricePaise).sort()).toEqual([50000, 55000]);
+  });
+
   it('keeps the chat open after publish: edits are staged, then applied or discarded', async () => {
     const id = await newSession();
     await send(id, { imageUrls: [photo] });
