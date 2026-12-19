@@ -122,6 +122,9 @@ export const ErrorCode = {
   DisbursementNotFound: 'disbursement_not_found',
   DisbursementAlreadyTerminal: 'disbursement_already_terminal',
 
+  // Maker-checker: a money action above its threshold needs a second admin's approval
+  ApprovalRequired: 'approval_required',
+
   // Held items
   HeldItemNotFound: 'held_item_not_found',
   HeldItemNotHolding: 'held_item_not_holding',
