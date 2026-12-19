@@ -659,6 +659,20 @@
       "when": 1794650411000,
       "tag": "0092_backfill_delivery_otps",
       "breakpoints": true
+    },
+    {
+      "idx": 94,
+      "version": "7",
+      "when": 1794650412000,
+      "tag": "0093_settlement_enum_values",
+      "breakpoints": true
+    },
+    {
+      "idx": 95,
+      "version": "7",
+      "when": 1794650413000,
+      "tag": "0094_settlement_core",
+      "breakpoints": true
     }
   ]
 }

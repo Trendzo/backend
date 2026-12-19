@@ -31,7 +31,7 @@
  * discrepancy; `payment_abandon_minutes` (default 30) comfortably exceeds real
  * gateway pending windows.
  */
-import { and, eq, inArray, isNotNull, isNull, lt, ne, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
   customerIssues,
@@ -55,6 +55,7 @@ import { sweepKycDeadlines } from '@/shared/kyc/sweep.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { notifyConsumer } from '@/shared/notify-consumer.js';
 import { notifyStoreAccounts } from '@/shared/notify-store.js';
+import { DELIVERED_STUCK_AFTER_DAYS, ORDER_CLOSE_AFTER_DAYS } from '@/shared/returns/returnable.js';
 import { verifyReturn } from '@/shared/returns/verify-return.js';
 import { cancelOrder } from './cancel.js';
 import { OPEN_ISSUE_STATUSES } from './finalize-return.js';
@@ -85,15 +86,19 @@ async function lastEnteredStatusAt(
 /**
  * delivered → closed once the return window has fully elapsed AND nothing is
  * pending against the order (no pending returns, no open dispute). openReturn
- * requires status='delivered', so a closed order can no longer grow returns —
- * which is exactly why `order_close_after_days` must stay ≥ the return window.
+ * requires status='delivered', so a closed order can no longer grow returns.
+ *
+ * Closing is what makes an order payable, so an order that never closes is money that never
+ * arrives: this sweep also ALERTS (once per order) on delivered orders held open past the
+ * stuck threshold, so an undecided return or issue is chased instead of silently withholding
+ * the retailer's payout.
  */
 export async function sweepAutoCloseDelivered(database: typeof Db): Promise<number> {
-  const days = await readConfigNumber(database, 'order_close_after_days', 7);
-  const cutoff = new Date(Date.now() - days * 86_400_000);
+  const cutoff = new Date(Date.now() - ORDER_CLOSE_AFTER_DAYS * 86_400_000);
   const candidates = await database.query.orders.findMany({
     where: and(eq(orders.status, 'delivered'), lt(orders.deliveredAt, cutoff)),
     columns: { id: true },
+    orderBy: (o, { asc }) => asc(o.deliveredAt),
     limit: BATCH,
   });
   let closed = 0;
@@ -112,14 +117,20 @@ export async function sweepAutoCloseDelivered(database: typeof Db): Promise<numb
         : [];
       if (rets.some((r) => r.storeDecision === 'pending')) continue;
       const returnIds = rets.map((r) => r.id);
-      const openIssues = await database.query.customerIssues.findMany({
-        where: inArray(customerIssues.status, [...OPEN_ISSUE_STATUSES]),
-        columns: { orderId: true, returnId: true },
-      });
-      const hasOpen = openIssues.some(
-        (i) => i.orderId === o.id || (i.returnId && returnIds.includes(i.returnId)),
-      );
-      if (hasOpen) continue;
+      // Only this order's issues (directly, or through one of its returns).
+      const [openIssue] = await database
+        .select({ id: customerIssues.id })
+        .from(customerIssues)
+        .where(
+          and(
+            inArray(customerIssues.status, [...OPEN_ISSUE_STATUSES]),
+            returnIds.length > 0
+              ? or(eq(customerIssues.orderId, o.id), inArray(customerIssues.returnId, returnIds))
+              : eq(customerIssues.orderId, o.id),
+          ),
+        )
+        .limit(1);
+      if (openIssue) continue;
       await transitionOrder(database, {
         orderId: o.id,
         toStatus: 'closed',
@@ -132,7 +143,43 @@ export async function sweepAutoCloseDelivered(database: typeof Db): Promise<numb
       console.error(`[lifecycle-sweep] auto-close ${o.id}: ${(e as Error).message}`);
     }
   }
+  await alertStuckDelivered(database);
   return closed;
+}
+
+/** Delivered orders open past the stuck threshold, oldest first. */
+export async function findStuckDeliveredOrders(database: typeof Db, limit = BATCH) {
+  const stuckBefore = new Date(Date.now() - DELIVERED_STUCK_AFTER_DAYS * 86_400_000);
+  return await database
+    .select({
+      id: orders.id,
+      storeId: orders.storeId,
+      deliveredAt: orders.deliveredAt,
+      alertedAt: orders.closeAlertNotifiedAt,
+    })
+    .from(orders)
+    .where(and(eq(orders.status, 'delivered'), lt(orders.deliveredAt, stuckBefore)))
+    .orderBy(orders.deliveredAt)
+    .limit(limit);
+}
+
+async function alertStuckDelivered(database: typeof Db): Promise<void> {
+  for (const o of await findStuckDeliveredOrders(database)) {
+    if (o.alertedAt) continue;
+    const [stamped] = await database
+      .update(orders)
+      .set({ closeAlertNotifiedAt: new Date() })
+      .where(and(eq(orders.id, o.id), isNull(orders.closeAlertNotifiedAt)))
+      .returning({ id: orders.id });
+    if (!stamped) continue;
+    await notifyAllAdmins({
+      kind: 'system',
+      title: 'Delivered order cannot close — retailer payout is blocked',
+      body: `Order ${o.id} has been delivered for over ${DELIVERED_STUCK_AFTER_DAYS} days with a return or issue still undecided.`,
+      deepLink: `/orders/${o.id}`,
+      payload: { orderId: o.id, storeId: o.storeId },
+    }).catch(() => undefined);
+  }
 }
 
 /* ── 2. Stale payments ───────────────────────────────────────────────────── */

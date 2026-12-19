@@ -38,6 +38,13 @@ export default async function setup() {
   const pool = new pg.Pool({ connectionString: URL, max: 1 });
   try {
     await applyMigrations(pool);
+    // Migration 0094 stamps the settlement cut-over with "now". Tests age orders by backdating
+    // deliveredAt (money-kit `closeOrder`), which would put every one of them before the cut-over,
+    // so the suite starts with the cut-over at the epoch. Cut-over behaviour has its own test
+    // that sets the value explicitly.
+    await pool.query(
+      `UPDATE platform_config SET value = to_jsonb('2000-01-01T00:00:00.000Z'::text) WHERE key = 'settlement_cutover_at'`,
+    );
   } finally {
     await pool.end();
   }

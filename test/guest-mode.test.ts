@@ -418,6 +418,7 @@ const GUEST_CANNOT_WRITE = [
   'orders.store_id',
   'payout_adjustments.store_id',
   'payout_holds.store_id',
+  'payout_orders.store_id',
   'payouts.store_id',
   'pos_customers.store_id',
   'pos_sales.cashier_account_id',

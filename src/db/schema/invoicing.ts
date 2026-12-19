@@ -8,6 +8,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  smallint,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import {
@@ -226,6 +227,29 @@ export const payouts = pgTable(
       .notNull()
       .references(() => bankAccounts.id),
     status: payoutStatus('status').notNull().default('pending'),
+    /**
+     * 1 = legacy (built by the old delivered-window selector; columns are not decomposable),
+     * 2 = built from `payout_orders`. The component CHECKs apply to version 2 only.
+     */
+    calcVersion: smallint('calc_version').notNull().default(2),
+    // Order fees the platform keeps (delivery + handling + convenience). Never retailer money.
+    feesWithheldPaise: bigint('fees_withheld_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // Customer-paid value of items that were returned: not part of what the store sold.
+    returnedItemsPaise: bigint('returned_items_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // Cash the store itself collected (counter / store-handled COD): already in its hands.
+    storeCashHeldPaise: bigint('store_cash_held_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    tcsPaise: bigint('tcs_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // Signed: dispute-liability adjustments only (credit +, debit -).
+    disputeLiabilitiesPaise: bigint('dispute_liabilities_paise', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
+    // Debits for refunds/returns that landed after the order was already paid.
+    recoveriesPaise: bigint('recoveries_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // A negative cycle pays 0 and hands its shortfall to the next one via these two columns.
+    carriedInPaise: bigint('carried_in_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    carriedForwardPaise: bigint('carried_forward_paise', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
     statementUrl: text('statement_url'),
     gatewayPayoutId: text('gateway_payout_id'),
     // §18 — bank reconciliation metadata (set on mark-complete).
@@ -253,6 +277,74 @@ export const payouts = pgTable(
     completedAtGuard: check(
       'payouts_completed_at_guard',
       sql`${t.status} <> 'completed' OR ${t.completedAt} IS NOT NULL`,
+    ),
+    // net_paise is what is wired (never negative); carried_forward_paise is the shortfall a
+    // negative cycle hands on, so net - carried_forward is the signed sum of the components.
+    netComponentsGuard: check(
+      'payouts_v2_net_components_guard',
+      sql`${t.calcVersion} < 2
+        OR (
+          ${t.netPaise} >= 0
+          AND ${t.carriedForwardPaise} >= 0
+          AND (${t.netPaise} = 0 OR ${t.carriedForwardPaise} = 0)
+          AND ${t.netPaise} - ${t.carriedForwardPaise} =
+              ${t.grossPaise} - ${t.feesWithheldPaise} - ${t.returnedItemsPaise} + ${t.discountReimbursementPaise}
+              - ${t.storeCashHeldPaise} - ${t.commissionPaise} - ${t.commissionTaxPaise} - ${t.tcsPaise}
+              - ${t.refundsHeldPaise} - ${t.disputeHoldPaise} + ${t.adjustmentsPaise}
+              + ${t.disputeLiabilitiesPaise} - ${t.recoveriesPaise} - ${t.carriedInPaise}
+        )`,
+    ),
+    // One live payout per (store, cycle end); failed/superseded/cancelled ones free the slot.
+    liveCycleEndUniq: uniqueIndex('payouts_store_cycle_end_live_uniq')
+      .on(t.storeId, t.cycleEnd)
+      .where(sql`${t.calcVersion} >= 2 AND ${t.status} NOT IN ('failed', 'superseded', 'cancelled')`),
+    // A failed payout can be retried once.
+    previousPayoutUniq: uniqueIndex('payouts_previous_payout_uniq')
+      .on(t.previousPayoutId)
+      .where(sql`${t.previousPayoutId} IS NOT NULL AND ${t.calcVersion} >= 2`),
+  }),
+);
+
+/**
+ * Which payout paid which order. PRIMARY KEY (order_id) is the double-payment guard: an order
+ * can belong to one payout, ever. Figures are the order's settlement at payout time, so a
+ * payout is exactly the sum of its rows and a statement can be rebuilt from them.
+ */
+export const payoutOrders = pgTable(
+  'payout_orders',
+  {
+    orderId: text('order_id')
+      .primaryKey()
+      .references(() => orders.id),
+    payoutId: text('payout_id')
+      .notNull()
+      .references(() => payouts.id),
+    storeId: text('store_id')
+      .notNull()
+      .references(() => retailerStores.id),
+    calcVersion: smallint('calc_version').notNull().default(2),
+    grossPaise: bigint('gross_paise', { mode: 'bigint' }).notNull(),
+    feesWithheldPaise: bigint('fees_withheld_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    returnedItemsPaise: bigint('returned_items_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    reimbursementPaise: bigint('reimbursement_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    storeCashHeldPaise: bigint('store_cash_held_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    commissionPaise: bigint('commission_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    commissionTaxPaise: bigint('commission_tax_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    tcsPaise: bigint('tcs_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    refundsPaise: bigint('refunds_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    netPaise: bigint('net_paise', { mode: 'bigint' }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (t) => ({
+    payoutIdx: index('payout_orders_payout_idx').on(t.payoutId),
+    storeIdx: index('payout_orders_store_idx').on(t.storeId),
+    netGuard: check(
+      'payout_orders_v2_net_guard',
+      sql`${t.calcVersion} < 2
+        OR ${t.netPaise} =
+           ${t.grossPaise} - ${t.feesWithheldPaise} - ${t.returnedItemsPaise} + ${t.reimbursementPaise}
+           - ${t.storeCashHeldPaise} - ${t.commissionPaise} - ${t.commissionTaxPaise} - ${t.tcsPaise}
+           - ${t.refundsPaise}`,
     ),
   }),
 );

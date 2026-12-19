@@ -144,8 +144,7 @@ export async function getTailOfCycle() {
 export async function previewPayoutCycle(input: { body: z.infer<typeof PayoutPreviewBody> }) {
   const aggregate = await previewCycle({
     storeId: input.body.storeId,
-    cycleStart: new Date(input.body.cycleStart),
-    cycleEnd: new Date(input.body.cycleEnd),
+    cutoff: new Date(input.body.cutoff),
   });
   return ok(serializeAggregate(aggregate));
 }
@@ -156,8 +155,7 @@ export async function runPayoutCycle(input: {
 }) {
   const result = await runCycle({
     storeId: input.body.storeId,
-    cycleStart: new Date(input.body.cycleStart),
-    cycleEnd: new Date(input.body.cycleEnd),
+    cutoff: new Date(input.body.cutoff),
     bankAccountId: input.body.bankAccountId,
     actor: { type: 'admin', id: input.auth.sub },
   });
@@ -279,13 +277,20 @@ function shapeStatement(row: typeof billingStatements.$inferSelect) {
 function serializeAggregate(a: import('@/shared/settlement/payout-math.js').CycleAggregate) {
   return {
     grossPaise: Number(a.grossPaise),
+    feesWithheldPaise: Number(a.feesWithheldPaise),
+    returnedItemsPaise: Number(a.returnedItemsPaise),
+    discountReimbursementPaise: Number(a.discountReimbursementPaise),
+    storeCashHeldPaise: Number(a.storeCashHeldPaise),
     commissionPaise: Number(a.commissionPaise),
     commissionTaxPaise: Number(a.commissionTaxPaise),
+    tcsPaise: Number(a.tcsPaise),
     refundsHeldPaise: Number(a.refundsHeldPaise),
+    disputeHoldPaise: Number(a.disputeHoldPaise),
     adjustmentsPaise: Number(a.adjustmentsPaise),
     disputeLiabilitiesPaise: Number(a.disputeLiabilitiesPaise),
-    disputeHoldPaise: Number(a.disputeHoldPaise),
-    tcsPaise: Number(a.tcsPaise),
+    recoveriesPaise: Number(a.recoveriesPaise),
+    carriedInPaise: Number(a.carriedInPaise),
+    carriedForwardPaise: Number(a.carriedForwardPaise),
     netPaise: Number(a.netPaise),
     orderCount: a.orderCount,
     includedOrderIds: a.includedOrderIds,

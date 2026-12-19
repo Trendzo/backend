@@ -79,12 +79,9 @@ export async function executeDecision(input: { id: string; auth: Auth }) {
   });
   if (!bank) throw new AppError(409, ErrorCode.InvalidState, 'No bank account on file');
   const now = new Date();
-  // Cycle window: last 30 days as a sensible default for off-cycle.
-  const cycleStart = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
   const result = await runCycle({
     storeId: r.storeId,
-    cycleStart,
-    cycleEnd: now,
+    cutoff: now,
     bankAccountId: bank.id,
     actor: { type: 'admin', id: auth.sub },
   });

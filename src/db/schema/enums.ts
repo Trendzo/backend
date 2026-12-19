@@ -482,6 +482,11 @@ export const payoutStatus = pgEnum('payout_status', [
   'processing',
   'completed',
   'failed',
+  // A failed payout that has been retried: the retry row carries the money now, the
+  // original is terminal so it can never be retried a second time.
+  'superseded',
+  // A pending payout voided before any transfer. Its orders, holds and adjustments return.
+  'cancelled',
 ]);
 
 // ===== Promotions =====
@@ -590,6 +595,8 @@ export const earlyDisbursementStatus = pgEnum('early_disbursement_status', [
   'pending',
   'approved',
   'rejected',
+  // The approved request has produced its payout. Terminal: one request, one payout.
+  'executed',
 ]);
 
 export const payoutHoldStatus = pgEnum('payout_hold_status', ['active', 'released']);
@@ -597,6 +604,9 @@ export const payoutAdjustmentDirection = pgEnum('payout_adjustment_direction', [
 export const payoutAdjustmentKind = pgEnum('payout_adjustment_kind', [
   'manual',
   'dispute_liability',
+  // A cycle whose deductions exceeded what the store earned: the shortfall is a debit
+  // on the store's next payout, never a lost cycle.
+  'carry_forward',
 ]);
 export const billingStatementStatus = pgEnum('billing_statement_status', [
   'open',

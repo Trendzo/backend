@@ -1,156 +1,113 @@
 /**
  * §18 — payout cycle aggregation.
  *
- * Iterates over delivered orders for the given store in the [cycleStart, cycleEnd) window,
- * computes gross, commission (per-order snap), GST on commission (18% — accountant default),
- * deducts refunds attached to those orders, applies active dispute holds, and applies
- * unattached `payout_adjustments` for the store.
+ * A cycle pays every payable order the store has up to a cut-off (see `findPayableOrderIds`)
+ * and then applies the store-level items that are not tied to one order: active dispute holds,
+ * unattached adjustments, planned post-payout recoveries and any shortfall carried in from an
+ * earlier negative cycle. The per-order maths lives in `order-settlement.ts` only.
+ *
+ * `previewCycle` and `runCycle` both call this, so the preview is the payout.
  */
-import { and, eq, gte, isNull, lt, or, sum } from 'drizzle-orm';
-import { db } from '@/db/client.js';
+import { and, eq, isNull, lte } from 'drizzle-orm';
 import {
-  orders,
   payoutAdjustments,
   payoutHolds,
-  payouts,
-  refunds,
+  postPayoutRecoveries,
 } from '@/db/schema/index.js';
+import type { Executor } from '@/shared/db/executor.js';
+import {
+  findAwaitingCloseOrderIds,
+  findPayableOrderIds,
+  loadSettlementOrders,
+  readSettlementCutover,
+  readSettlementRules,
+} from './load.js';
+import {
+  computeOrderSettlement,
+  sumSettlements,
+  type OrderSettlement,
+  type SettlementTotals,
+} from './order-settlement.js';
+
+export type CycleOrderLine = { orderId: string; settlement: OrderSettlement };
 
 export type CycleAggregate = {
   grossPaise: bigint;
+  feesWithheldPaise: bigint;
+  returnedItemsPaise: bigint;
+  /** Platform-funded discounts on the orders paid, reimbursed to the retailer. */
+  discountReimbursementPaise: bigint;
+  storeCashHeldPaise: bigint;
   commissionPaise: bigint;
   commissionTaxPaise: bigint;
-  /** Platform-funded discounts on this cycle's orders, paid back to the retailer. */
-  discountReimbursementPaise: bigint;
+  tcsPaise: bigint;
+  /** Refunds that are not returns (goodwill / issue refunds) on the orders paid. */
   refundsHeldPaise: bigint;
+  disputeHoldPaise: bigint;
   adjustmentsPaise: bigint; // signed: manual-kind only (credit+, debit-)
   disputeLiabilitiesPaise: bigint; // signed: dispute_liability-kind only
-  disputeHoldPaise: bigint;
-  tcsPaise: bigint;
+  recoveriesPaise: bigint;
+  carriedInPaise: bigint;
+  /** Signed sum of every component. Negative means the store owes the platform. */
+  rawNetPaise: bigint;
+  /** What is wired: max(0, raw). */
   netPaise: bigint;
+  /** What the store still owes after this cycle: max(0, -raw). Becomes next cycle's carried-in. */
+  carriedForwardPaise: bigint;
   orderCount: number;
+  orders: CycleOrderLine[];
   includedOrderIds: string[];
   activeHoldIds: string[];
   unattachedAdjustmentIds: string[];
+  carryAdjustmentIds: string[];
+  recoveryIds: string[];
 };
 
-const COMMISSION_GST_RATE_BP = 1800; // 18% (intra-state combines CGST+SGST or inter-state IGST)
+async function settleOrders(
+  exec: Executor,
+  orderIds: readonly string[],
+): Promise<CycleOrderLine[]> {
+  const rules = await readSettlementRules(exec);
+  const loaded = await loadSettlementOrders(exec, orderIds);
+  // Keep the given order (oldest first) so a statement reads chronologically.
+  const byId = new Map(loaded.map((l) => [l.id, l]));
+  return orderIds.flatMap((id) => {
+    const l = byId.get(id);
+    return l ? [{ orderId: id, settlement: computeOrderSettlement(l.order, rules) }] : [];
+  });
+}
 
-export async function computeCycleAggregate(input: {
-  storeId: string;
-  cycleStart: Date;
-  cycleEnd: Date;
-}): Promise<CycleAggregate> {
-  const { storeId, cycleStart, cycleEnd } = input;
+/** What the store will earn from orders still inside their return window, if they close as they are. */
+export async function computeAwaitingClose(
+  exec: Executor,
+  storeId: string,
+): Promise<{ orders: CycleOrderLine[]; totals: SettlementTotals }> {
+  const cutover = await readSettlementCutover(exec);
+  const cycleOrders = await settleOrders(exec, await findAwaitingCloseOrderIds(exec, { storeId, cutover }));
+  return { orders: cycleOrders, totals: sumSettlements(cycleOrders.map((o) => o.settlement)) };
+}
 
-  // Delivered orders within the cycle window. Use deliveredAt for the bucket.
-  const cycleOrders = await db
-    .select({
-      id: orders.id,
-      itemsSubtotalPaise: orders.itemsSubtotalPaise,
-      grandTotalPaise: orders.grandTotalPaise,
-      // The four components netted out of grandTotalPaise. Reimbursed to the retailer:
-      // Trendzo funds promotions, the retailer does not.
-      retailerPromoPaise: orders.retailerPromoPaise,
-      platformPromoPaise: orders.platformPromoPaise,
-      couponPaise: orders.couponPaise,
-      pointsRedeemedPaise: orders.pointsRedeemedPaise,
-      taxPaise: orders.taxPaise,
-      platformFeeBpSnap: orders.platformFeeBpSnap,
-      tcsRateBpSnap: orders.tcsRateBpSnap,
-      deliveredAt: orders.deliveredAt,
-      status: orders.status,
-    })
-    .from(orders)
-    .where(
-      and(
-        eq(orders.storeId, storeId),
-        eq(orders.status, 'delivered'),
-        gte(orders.deliveredAt, cycleStart),
-        lt(orders.deliveredAt, cycleEnd),
-      ),
-    );
+export async function computeCycleAggregate(
+  exec: Executor,
+  input: { storeId: string; cutoff: Date },
+): Promise<CycleAggregate> {
+  const { storeId, cutoff } = input;
 
-  let grossPaise = 0n;
-  let discountReimbursementPaise = 0n;
-  let commissionPaise = 0n;
-  let tcsPaise = 0n;
-  const orderIds: string[] = [];
-  for (const o of cycleOrders) {
-    grossPaise += BigInt(o.grandTotalPaise);
+  const cutover = await readSettlementCutover(exec);
+  const cycleOrders = await settleOrders(exec, await findPayableOrderIds(exec, { storeId, cutoff, cutover }));
+  const totals: SettlementTotals = sumSettlements(cycleOrders.map((o) => o.settlement));
 
-    /**
-     * Add back every discount that reduced grandTotalPaise.
-     *
-     * grandTotalPaise is built on `taxBasePaise = postPromoSubtotal − coupon − loyalty`
-     * (discounts/compute.ts:192-223), so paying out on it alone meant the retailer
-     * funded every promotion the platform ran — while commission and TCS were charged
-     * on the pre-discount `itemsSubtotalPaise`, so a discounted order cost the retailer
-     * twice. Trendzo bears promotion cost, so the retailer is made whole here.
-     *
-     * `walletAppliedPaise` is deliberately NOT included: wallet is a tender applied on
-     * top of grandTotal, not a discount, so it never reduced this base.
-     *
-     * All four buckets are reimbursed today because nothing in the system is genuinely
-     * retailer-funded yet — `promotions.issuerType` records who CREATED a promotion, not
-     * who pays for it, and no code reads it for money. When an explicit funding flag
-     * lands, retailer-funded promotions get excluded from this sum and nothing else here
-     * needs to change.
-     */
-    discountReimbursementPaise += BigInt(
-      o.retailerPromoPaise + o.platformPromoPaise + o.couponPaise + o.pointsRedeemedPaise,
-    );
-
-    // Commission and TCS stay on the pre-discount subtotal. That was previously
-    // inconsistent with a post-discount payout base; with the reimbursement above, both
-    // sides of the ledger now sit on the same pre-discount value.
-    const commission = Math.floor((o.itemsSubtotalPaise * o.platformFeeBpSnap) / 10_000);
-    commissionPaise += BigInt(commission);
-    const tcs = Math.floor((o.itemsSubtotalPaise * o.tcsRateBpSnap) / 10_000);
-    tcsPaise += BigInt(tcs);
-    orderIds.push(o.id);
-  }
-  const commissionTaxPaise = (commissionPaise * BigInt(COMMISSION_GST_RATE_BP)) / 10_000n;
-
-  /**
-   * Refunds tied to those orders.
-   *
-   * This deducted EVERY refund row regardless of status: the `status='succeeded'`
-   * filter was applied to a first query whose result was then thrown away with
-   * `void refundRows`, while the loop summed a second, unfiltered query. Pending and
-   * failed refunds were being taken out of retailer payouts — money the consumer never
-   * received. The filter now lives on the query that is actually summed.
-   */
-  let refundsHeldPaise = 0n;
-  if (orderIds.length > 0) {
-    const idSet = new Set(orderIds);
-    const refundOrderRows = await db
-      .select({ amount: refunds.totalRefundPaise, orderId: refunds.orderId })
-      .from(refunds)
-      .where(eq(refunds.status, 'succeeded'));
-    for (const r of refundOrderRows) {
-      if (idSet.has(r.orderId)) refundsHeldPaise += BigInt(r.amount);
-    }
-  }
-
-  // Active holds (unattached or pre-attached to this future payout — we treat any active hold for the store).
-  const activeHolds = await db
-    .select({
-      id: payoutHolds.id,
-      amountPaise: payoutHolds.amountPaise,
-      payoutId: payoutHolds.payoutId,
-    })
+  // Active holds not yet bound to a payout.
+  const holds = await exec
+    .select({ id: payoutHolds.id, amountPaise: payoutHolds.amountPaise })
     .from(payoutHolds)
-    .where(and(eq(payoutHolds.storeId, storeId), eq(payoutHolds.status, 'active'), isNull(payoutHolds.payoutId)));
-  let disputeHoldPaise = 0n;
-  const activeHoldIds: string[] = [];
-  for (const h of activeHolds) {
-    disputeHoldPaise += h.amountPaise;
-    activeHoldIds.push(h.id);
-  }
+    .where(
+      and(eq(payoutHolds.storeId, storeId), eq(payoutHolds.status, 'active'), isNull(payoutHolds.payoutId)),
+    );
+  const disputeHoldPaise = holds.reduce((a, h) => a + h.amountPaise, 0n);
 
-  // Unattached adjustments. Split by kind: dispute_liability vs manual.
-  const unattachedAdjustments = await db
+  // Unattached adjustments, by kind.
+  const adjustments = await exec
     .select({
       id: payoutAdjustments.id,
       direction: payoutAdjustments.direction,
@@ -161,48 +118,72 @@ export async function computeCycleAggregate(input: {
     .where(and(eq(payoutAdjustments.storeId, storeId), isNull(payoutAdjustments.payoutId)));
   let adjustmentsPaise = 0n;
   let disputeLiabilitiesPaise = 0n;
+  let carriedInPaise = 0n; // positive = a debit carried in
   const unattachedAdjustmentIds: string[] = [];
-  for (const a of unattachedAdjustments) {
+  const carryAdjustmentIds: string[] = [];
+  for (const a of adjustments) {
     const signed = a.direction === 'credit' ? a.amountPaise : -a.amountPaise;
-    if (a.kind === 'dispute_liability') {
-      disputeLiabilitiesPaise += signed;
-    } else {
-      adjustmentsPaise += signed;
-    }
+    if (a.kind === 'dispute_liability') disputeLiabilitiesPaise += signed;
+    else if (a.kind === 'carry_forward') {
+      carriedInPaise -= signed;
+      carryAdjustmentIds.push(a.id);
+    } else adjustmentsPaise += signed;
     unattachedAdjustmentIds.push(a.id);
   }
 
-  // Net = gross + discountReimbursement − commission − commissionTax − refundsHeld − tcs
-  //       − holds + adjustments + disputeLiabilities
-  const netPaise =
-    grossPaise +
-    discountReimbursementPaise -
-    commissionPaise -
-    commissionTaxPaise -
-    refundsHeldPaise -
-    tcsPaise -
+  // Refunds/returns that landed after an earlier payout already paid the order.
+  const recoveries = await exec
+    .select({ id: postPayoutRecoveries.id, debit: postPayoutRecoveries.plannedDebitPaise })
+    .from(postPayoutRecoveries)
+    .where(
+      and(
+        eq(postPayoutRecoveries.storeId, storeId),
+        eq(postPayoutRecoveries.status, 'planned'),
+        lte(postPayoutRecoveries.scheduledFor, cutoff),
+      ),
+    );
+  const recoveriesPaise = recoveries.reduce((a, r) => a + BigInt(r.debit), 0n);
+
+  const rawNetPaise =
+    totals.grossPaise -
+    totals.feesWithheldPaise -
+    totals.returnedItemsPaise +
+    totals.reimbursementPaise -
+    totals.storeCashHeldPaise -
+    totals.commissionPaise -
+    totals.commissionTaxPaise -
+    totals.tcsPaise -
+    totals.refundsPaise -
     disputeHoldPaise +
     adjustmentsPaise +
-    disputeLiabilitiesPaise;
+    disputeLiabilitiesPaise -
+    recoveriesPaise -
+    carriedInPaise;
 
   return {
-    grossPaise,
-    commissionPaise,
-    commissionTaxPaise,
-    discountReimbursementPaise,
-    refundsHeldPaise,
+    grossPaise: totals.grossPaise,
+    feesWithheldPaise: totals.feesWithheldPaise,
+    returnedItemsPaise: totals.returnedItemsPaise,
+    discountReimbursementPaise: totals.reimbursementPaise,
+    storeCashHeldPaise: totals.storeCashHeldPaise,
+    commissionPaise: totals.commissionPaise,
+    commissionTaxPaise: totals.commissionTaxPaise,
+    tcsPaise: totals.tcsPaise,
+    refundsHeldPaise: totals.refundsPaise,
+    disputeHoldPaise,
     adjustmentsPaise,
     disputeLiabilitiesPaise,
-    disputeHoldPaise,
-    tcsPaise,
-    netPaise,
+    recoveriesPaise,
+    carriedInPaise,
+    rawNetPaise,
+    netPaise: rawNetPaise > 0n ? rawNetPaise : 0n,
+    carriedForwardPaise: rawNetPaise < 0n ? -rawNetPaise : 0n,
     orderCount: cycleOrders.length,
-    includedOrderIds: orderIds,
-    activeHoldIds,
+    orders: cycleOrders,
+    includedOrderIds: cycleOrders.map((o) => o.orderId),
+    activeHoldIds: holds.map((h) => h.id),
     unattachedAdjustmentIds,
+    carryAdjustmentIds,
+    recoveryIds: recoveries.map((r) => r.id),
   };
 }
-
-void payouts;
-void or;
-void sum;

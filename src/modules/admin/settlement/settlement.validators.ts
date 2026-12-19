@@ -4,24 +4,21 @@ export const IdParam = z.object({ id: z.string() });
 
 export const PayoutListQuery = z.object({
   storeId: z.string().optional(),
-  status: z.enum(['pending', 'processing', 'completed', 'failed']).optional(),
+  status: z.enum(['pending', 'processing', 'completed', 'failed', 'superseded', 'cancelled']).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(100),
 });
 
-const isoDate = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}(T.*)?$/, 'must be YYYY-MM-DD or ISO timestamp');
+/** Everything closed up to this instant is paid; it becomes the payout's cycle end. */
+const cutoff = z.string().datetime({ offset: true });
 
 export const PayoutPreviewBody = z.object({
   storeId: z.string().min(1),
-  cycleStart: isoDate,
-  cycleEnd: isoDate,
+  cutoff,
 });
 
 export const PayoutRunBody = z.object({
   storeId: z.string().min(1),
-  cycleStart: isoDate,
-  cycleEnd: isoDate,
+  cutoff,
   bankAccountId: z.string().min(1),
 });
 
