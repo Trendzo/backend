@@ -6,6 +6,7 @@ import {
   IdParam,
   ListDecisionsQuery,
   RejectBody,
+  ExecuteBody,
 } from './early-disbursement.validators.js';
 
 const adminEarlyDisbursementRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -47,9 +48,9 @@ const adminEarlyDisbursementRoutes: FastifyPluginAsyncZod = async (app) => {
     '/early-disbursement-decisions/:id/execute',
     {
       preHandler: requirePermission('early_disbursement.decide'),
-      schema: { params: IdParam },
+      schema: { params: IdParam, body: ExecuteBody },
     },
-    async (req) => ctrl.executeDecision({ id: req.params.id, auth: getAuth(req) }),
+    async (req) => ctrl.executeDecision({ id: req.params.id, auth: getAuth(req), body: req.body }),
   );
 };
 

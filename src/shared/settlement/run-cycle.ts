@@ -17,11 +17,12 @@ import {
   payoutTransitions,
   payouts,
   postPayoutRecoveries,
+  retailerStores,
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import type { Executor } from '@/shared/db/executor.js';
-import { readSettlementCutover } from './load.js';
+import { findPayableOrderIds, readSettlementCutover } from './load.js';
 import { findOwedOrderIds } from './reconstruct.js';
 import { computeCycleAggregate, type CycleAggregate } from './payout-math.js';
 
@@ -32,15 +33,18 @@ export type RunCycleInput = {
   bankAccountId: string;
   actor: { type: 'admin' | 'system'; id: string };
   /**
-   * Historical settlement: pay exactly these orders (closed before the cut-over, unclaimed, not
-   * in doubt) instead of selecting by cut-off. Each must be on the owed list.
+   * Pay exactly these orders instead of every payable order up to the cut-off.
+   *   historical — closed before the cut-over, unclaimed, not in doubt: each must be on the owed list.
+   *   early      — an early disbursement: each must be payable now (closed, unclaimed, post-cut-over).
    */
-  historicalOrderIds?: readonly string[] | undefined;
+  only?: { kind: 'historical' | 'early'; orderIds: readonly string[] } | undefined;
   /**
    * Called inside the transaction once the real figures are known, before anything is written.
    * Throwing aborts the run. Used for approvals and audit that must commit with the payout.
    */
   gate?: ((tx: Executor, aggregate: CycleAggregate) => Promise<void>) | undefined;
+  /** Called inside the transaction once the payout row exists (e.g. to link the request that caused it). */
+  onCreated?: ((tx: Executor, created: { payoutId: string; aggregate: CycleAggregate }) => Promise<void>) | undefined;
 };
 
 export type RunCycleResult = {
@@ -48,6 +52,9 @@ export type RunCycleResult = {
   aggregate: CycleAggregate;
   alreadyExisted: boolean;
 };
+
+/** A suspended store is not paid until the suspension is lifted; guest/onboarding stores have no real money. */
+const PAYABLE_STORE_STATUSES: readonly (typeof retailerStores.$inferSelect.status)[] = ['active', 'paused', 'terminated'];
 
 /** Payout statuses that no longer hold their cycle slot or their claimed orders hostage. */
 const SLOT_FREE_STATUSES = ['failed', 'superseded', 'cancelled'] as const;
@@ -88,13 +95,29 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
       };
     }
 
+    // Money only goes to a verified account of THIS store, and only for a store that may be paid.
     const [bank] = await tx
-      .select({ id: bankAccounts.id })
+      .select({ id: bankAccounts.id, verifiedAt: bankAccounts.verifiedAt })
       .from(bankAccounts)
       .where(and(eq(bankAccounts.id, input.bankAccountId), eq(bankAccounts.storeId, input.storeId)))
       .limit(1);
     if (!bank) {
       throw new AppError(422, ErrorCode.ValidationError, 'Bank account does not belong to this store');
+    }
+    if (!bank.verifiedAt) {
+      throw new AppError(409, ErrorCode.InvalidState, 'Bank account is not verified');
+    }
+    const [store] = await tx
+      .select({ status: retailerStores.status })
+      .from(retailerStores)
+      .where(eq(retailerStores.id, input.storeId))
+      .limit(1);
+    if (!store || !PAYABLE_STORE_STATUSES.includes(store.status)) {
+      throw new AppError(
+        409,
+        ErrorCode.InvalidState,
+        `A ${store?.status ?? 'missing'} store cannot be paid; lift the restriction first`,
+      );
     }
 
     // The cycle starts where the store's previous live cycle ended (or at the cut-over).
@@ -122,15 +145,26 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
       throw new AppError(422, ErrorCode.ValidationError, 'Cut-off cannot be in the future');
     }
 
-    if (input.historicalOrderIds) {
-      const owed = new Set(await findOwedOrderIds(tx, { storeId: input.storeId }));
-      const notOwed = input.historicalOrderIds.filter((id) => !owed.has(id));
-      if (notOwed.length > 0 || input.historicalOrderIds.length === 0) {
+    if (input.only) {
+      const { kind, orderIds } = input.only;
+      const allowed = new Set(
+        kind === 'historical'
+          ? await findOwedOrderIds(tx, { storeId: input.storeId })
+          : await findPayableOrderIds(tx, {
+              storeId: input.storeId,
+              cutoff: input.cutoff,
+              cutover: await readSettlementCutover(tx),
+            }),
+      );
+      const notAllowed = orderIds.filter((id) => !allowed.has(id));
+      if (notAllowed.length > 0 || orderIds.length === 0) {
         throw new AppError(
           409,
           ErrorCode.InvalidState,
-          notOwed.length > 0
-            ? `Not owed (already paid, in doubt, or not closed before the cut-over): ${notOwed.join(', ')}`
+          notAllowed.length > 0
+            ? kind === 'historical'
+              ? `Not owed (already paid, in doubt, or not closed before the cut-over): ${notAllowed.join(', ')}`
+              : `Not payable now (already paid or not closed): ${notAllowed.join(', ')}`
             : 'No orders given',
         );
       }
@@ -138,7 +172,7 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
     const aggregate = await computeCycleAggregate(tx, {
       storeId: input.storeId,
       cutoff: input.cutoff,
-      orderIds: input.historicalOrderIds,
+      orderIds: input.only?.orderIds,
     });
     await input.gate?.(tx, aggregate);
 
@@ -232,6 +266,8 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
         createdByAdminId: input.actor.type === 'admin' ? input.actor.id : null,
       });
     }
+
+    await input.onCreated?.(tx, { payoutId, aggregate });
 
     await tx.insert(payoutTransitions).values({
       id: newId('pyt'),

@@ -13,6 +13,7 @@
  * out of pocket. (The wider pre-existing gap — that COD cash never nets against store
  * payouts at all — is untouched here.)
  */
+import { recordAdjustment } from '@/shared/settlement/adjustments.js';
 import { and, eq, inArray } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
@@ -129,25 +130,22 @@ export async function settleCashAtCounter(
       );
     }
 
+    // The store fronted platform money: repay it out of the next payout cycle. Written in the
+    // same transaction as the settlement, so the cash and its repayment cannot diverge.
+    await recordAdjustment(
+      {
+        storeId: input.storeId,
+        direction: 'credit',
+        amountPaise: input.amountPaise,
+        reason: `Cash refund paid at counter for refund ${d.refundId}`,
+        adminId: 'system',
+        kind: 'manual',
+      },
+      { tx },
+    );
+
     return rollUpRefundStatus(tx, d.refundId);
   });
-
-  // Repay the store out of the next payout cycle — they fronted platform money.
-  try {
-    const { recordAdjustment } = await import('@/shared/settlement/adjustments.js');
-    await recordAdjustment({
-      storeId: input.storeId,
-      direction: 'credit',
-      amountPaise: input.amountPaise,
-      reason: `Cash refund paid at counter for refund ${d.refundId}`,
-      adminId: 'system',
-      kind: 'manual',
-    });
-  } catch (err) {
-    console.error(
-      `[counter-cash] payout adjustment failed for refund ${d.refundId}: ${(err as Error).message}`,
-    );
-  }
 
   await notifyConsumer({
     consumerId: d.refund.order.consumerId,

@@ -12,7 +12,7 @@ import {
 const adminFeesRoutes: FastifyPluginAsyncZod = async (app) => {
   app.addHook('preHandler', requireAuth('admin'));
 
-  app.get('/fees', async () => ctrl.getFees());
+  app.get('/fees', { preHandler: requirePermission('platform_config.view') }, async () => ctrl.getFees());
 
   app.patch(
     '/fees',

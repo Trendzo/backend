@@ -2,6 +2,7 @@ import { and, desc, eq } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import { payoutAdjustments } from '@/db/schema/index.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
 import { ok } from '@/shared/http/envelope.js';
 import { recordAdjustment } from '@/shared/settlement/adjustments.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
@@ -37,12 +38,29 @@ export async function postAdjustment(input: {
   body: z.infer<typeof CreateAdjustmentBody>;
   auth: AccessTokenPayload;
 }) {
-  const r = await recordAdjustment({
-    storeId: input.body.storeId,
-    direction: input.body.direction,
-    amountPaise: input.body.amountPaise,
-    reason: input.body.reason,
-    adminId: input.auth.sub,
+  const { body, auth } = input;
+  const r = await db.transaction(async (tx) => {
+    const created = await recordAdjustment(
+      { storeId: body.storeId, direction: body.direction, amountPaise: body.amountPaise, reason: body.reason, adminId: auth.sub },
+      { tx },
+    );
+    await gateMoneyAction(tx, {
+      auth,
+      action: 'payout_adjustment.create',
+      resourceKind: 'payout_adjustment',
+      resourceId: created.adjustmentId,
+      approval: {
+        kind: 'payout_adjustment',
+        // The adjustment does not exist when the second admin approves, so the approval is about the store.
+        subjectId: body.storeId,
+        payload: { storeId: body.storeId, direction: body.direction, amountPaise: body.amountPaise },
+        amountPaise: body.amountPaise,
+        approvalId: body.approvalId,
+        reason: body.reason,
+      },
+      after: { storeId: body.storeId, direction: body.direction, amountPaise: body.amountPaise },
+    });
+    return created;
   });
   return ok(r);
 }

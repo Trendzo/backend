@@ -7,7 +7,7 @@ import { ok } from '@/shared/http/envelope.js';
 import { previewCycle, runCycle } from '@/shared/settlement/run-cycle.js';
 import { recordAudit } from '@/shared/audit.js';
 import { casStatus } from '@/shared/db/cas.js';
-import { requireApproval } from '@/shared/approvals/approvals.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
 import { computeCycleAggregate } from '@/shared/settlement/payout-math.js';
 import { findOwedOrderIds, reconstructLegacyPayouts } from '@/shared/settlement/reconstruct.js';
 import { normalizeUtr, retryPayout, transitionPayout } from '@/shared/settlement/transition-payout.js';
@@ -165,10 +165,7 @@ export async function previewPayoutCycle(input: { body: z.infer<typeof PayoutPre
 
 type ApprovalInput = { approvalId?: string | undefined; reason?: string | undefined };
 
-/**
- * One gate for every payout money action: second-admin approval above the threshold (a lone
- * admin must give a reason below it), and an audit row that commits with the action.
- */
+/** Payout money actions: second-admin approval above the threshold, audit in the same transaction. */
 function payoutGate<R extends { id: string; storeId: string; netPaise: bigint }>(opts: {
   auth: AccessTokenPayload;
   action: string;
@@ -176,30 +173,25 @@ function payoutGate<R extends { id: string; storeId: string; netPaise: bigint }>
   input?: ApprovalInput | undefined;
   note?: string | undefined;
 }) {
-  return async (tx: Executor, row: R) => {
-    let outcome: Record<string, unknown> = {};
-    if (opts.approval) {
-      outcome = await requireApproval(tx, {
-        kind: opts.approval.kind,
-        subjectId: row.id,
-        payload: opts.approval.payload(row),
-        amountPaise: Number(row.netPaise),
-        approvalId: opts.input?.approvalId,
-        reason: opts.input?.reason,
-      });
-    }
-    await recordAudit(
-      {
-        actor: opts.auth,
-        action: opts.action,
-        resourceKind: 'payout',
-        resourceId: row.id,
-        after: { storeId: row.storeId, netPaise: Number(row.netPaise), ...outcome },
-        note: opts.note ?? opts.input?.reason ?? null,
-      },
-      { tx },
-    );
-  };
+  return (tx: Executor, row: R) =>
+    gateMoneyAction(tx, {
+      auth: opts.auth,
+      action: opts.action,
+      resourceKind: 'payout',
+      resourceId: row.id,
+      ...(opts.approval && {
+        approval: {
+          kind: opts.approval.kind,
+          subjectId: row.id,
+          payload: opts.approval.payload(row),
+          amountPaise: Number(row.netPaise),
+          approvalId: opts.input?.approvalId,
+          reason: opts.input?.reason,
+        },
+      }),
+      after: { storeId: row.storeId, netPaise: Number(row.netPaise) },
+      note: opts.note ?? opts.input?.reason,
+    });
 }
 
 export async function runPayoutCycle(input: {
@@ -213,27 +205,22 @@ export async function runPayoutCycle(input: {
     cutoff,
     bankAccountId: body.bankAccountId,
     actor: { type: 'admin', id: auth.sub },
-    gate: async (tx, aggregate) => {
-      const outcome = await requireApproval(tx, {
-        kind: 'payout_run',
-        subjectId: body.storeId,
-        payload: { storeId: body.storeId, cutoff: cutoff.toISOString(), bankAccountId: body.bankAccountId },
-        amountPaise: Number(aggregate.netPaise),
-        approvalId: body.approvalId,
-        reason: body.reason,
-      });
-      await recordAudit(
-        {
-          actor: auth,
-          action: 'payout.run',
-          resourceKind: 'payout',
-          resourceId: body.storeId,
-          after: { cutoff: cutoff.toISOString(), orderCount: aggregate.orderCount, netPaise: Number(aggregate.netPaise), ...outcome },
-          note: body.reason ?? null,
+    gate: (tx, aggregate) =>
+      gateMoneyAction(tx, {
+        auth,
+        action: 'payout.run',
+        resourceKind: 'payout',
+        resourceId: body.storeId,
+        approval: {
+          kind: 'payout_run',
+          subjectId: body.storeId,
+          payload: { storeId: body.storeId, cutoff: cutoff.toISOString(), bankAccountId: body.bankAccountId },
+          amountPaise: Number(aggregate.netPaise),
+          approvalId: body.approvalId,
+          reason: body.reason,
         },
-        { tx },
-      );
-    },
+        after: { cutoff: cutoff.toISOString(), orderCount: aggregate.orderCount, netPaise: Number(aggregate.netPaise) },
+      }),
   });
   if (result.alreadyExisted) {
     throw new AppError(
@@ -570,27 +557,23 @@ export async function runHistoricalSettlement(input: {
     cutoff: new Date(),
     bankAccountId: body.bankAccountId,
     actor: { type: 'admin', id: auth.sub },
-    historicalOrderIds: orderIds,
-    gate: async (tx, aggregate) => {
-      const outcome = await requireApproval(tx, {
-        kind: 'historical_settlement',
-        subjectId: body.storeId,
-        payload: { storeId: body.storeId, orderIds, bankAccountId: body.bankAccountId },
-        amountPaise: Number(aggregate.netPaise),
-        approvalId: body.approvalId,
-        reason: body.reason,
-      });
-      await recordAudit(
-        {
-          actor: auth,
-          action: 'settlement.historical_run',
-          resourceKind: 'payout',
-          resourceId: body.storeId,
-          after: { orderCount: orderIds.length, netPaise: Number(aggregate.netPaise), ...outcome },
+    only: { kind: 'historical', orderIds },
+    gate: (tx, aggregate) =>
+      gateMoneyAction(tx, {
+        auth,
+        action: 'settlement.historical_run',
+        resourceKind: 'payout',
+        resourceId: body.storeId,
+        approval: {
+          kind: 'historical_settlement',
+          subjectId: body.storeId,
+          payload: { storeId: body.storeId, orderIds, bankAccountId: body.bankAccountId },
+          amountPaise: Number(aggregate.netPaise),
+          approvalId: body.approvalId,
+          reason: body.reason,
         },
-        { tx },
-      );
-    },
+        after: { orderCount: orderIds.length, netPaise: Number(aggregate.netPaise) },
+      }),
   });
   return ok({ payoutId: result.payoutId, aggregate: serializeAggregate(result.aggregate) });
 }

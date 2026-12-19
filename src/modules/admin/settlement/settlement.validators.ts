@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ApprovalFields } from '@/shared/approvals/fields.js';
 
 export const IdParam = z.object({ id: z.string() });
 
@@ -14,16 +15,6 @@ const cutoff = z.string().datetime({ offset: true });
 export const PayoutPreviewBody = z.object({
   storeId: z.string().min(1),
   cutoff,
-});
-
-/**
- * Maker-checker fields for every action that moves or commits payout money. At/above the
- * configured threshold a second admin's approval (`approvalId`) is required; below it the
- * acting admin must state a `reason`. See shared/approvals.
- */
-export const ApprovalFields = z.object({
-  approvalId: z.string().min(1).optional(),
-  reason: z.string().trim().min(5).max(500).optional(),
 });
 
 export const PayoutRunBody = ApprovalFields.extend({

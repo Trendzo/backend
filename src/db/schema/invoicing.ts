@@ -480,8 +480,17 @@ export const earlyDisbursementRequests = pgTable(
     decidedAt: timestamp('decided_at', { withTimezone: true, mode: 'date' }),
     decidedByAccountId: text('decided_by_account_id'),
     decisionNote: text('decision_note'),
+    // The payout this request produced. One request, one payout.
+    payoutId: text('payout_id').references(() => payouts.id),
   },
   (t) => ({
+    amountPositive: check('early_disbursement_amount_positive', sql`${t.amountPaise} > 0`),
+    payoutUniq: uniqueIndex('early_disbursement_payout_uniq')
+      .on(t.payoutId)
+      .where(sql`${t.payoutId} IS NOT NULL`),
+    oneOpenPerStore: uniqueIndex('early_disbursement_one_open_per_store')
+      .on(t.storeId)
+      .where(sql`${t.status} IN ('pending', 'approved')`),
     storeStatusIdx: index('early_disbursement_requests_store_status_idx').on(t.storeId, t.status),
   }),
 );
@@ -587,8 +596,10 @@ export const payoutHolds = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     releasedAt: timestamp('released_at', { withTimezone: true, mode: 'date' }),
     releasedReason: text('released_reason'),
+    releasedByAdminId: text('released_by_admin_id'),
   },
   (t) => ({
+    amountPositive: check('payout_holds_amount_positive', sql`${t.amountPaise} > 0`),
     storeStatusIdx: index('payout_holds_store_status_idx').on(t.storeId, t.status),
     disputeIdx: index('payout_holds_dispute_idx').on(t.disputeId),
   }),
@@ -620,6 +631,7 @@ export const payoutAdjustments = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (t) => ({
+    amountPositive: check('payout_adjustments_amount_positive', sql`${t.amountPaise} > 0`),
     storePayoutIdx: index('payout_adjustments_store_payout_idx').on(t.storeId, t.payoutId),
     kindIdx: index('payout_adjustments_kind_idx').on(t.kind),
   }),

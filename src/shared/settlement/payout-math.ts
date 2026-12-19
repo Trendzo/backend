@@ -63,7 +63,7 @@ export type CycleAggregate = {
   recoveryIds: string[];
 };
 
-async function settleOrders(
+export async function settleOrders(
   exec: Executor,
   orderIds: readonly string[],
 ): Promise<CycleOrderLine[]> {

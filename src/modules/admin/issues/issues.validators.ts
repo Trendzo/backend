@@ -51,6 +51,8 @@ export const RequestEvidenceBody = z.object({
 });
 
 export const DecideBody = z.object({
+  /** Second admin's approval; required when the decision charges the store above the threshold. */
+  approvalId: z.string().min(1).optional(),
   decision: DecisionEnum,
   decisionNote: z.string().trim().min(1).max(2000),
   adjustmentPaise: z.coerce.number().int().nonnegative().optional(),

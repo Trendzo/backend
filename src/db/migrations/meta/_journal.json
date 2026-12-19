@@ -687,6 +687,13 @@
       "when": 1794650415000,
       "tag": "0096_payout_manual_rail_controls",
       "breakpoints": true
+    },
+    {
+      "idx": 98,
+      "version": "7",
+      "when": 1794650416000,
+      "tag": "0097_payout_controls",
+      "breakpoints": true
     }
   ]
 }

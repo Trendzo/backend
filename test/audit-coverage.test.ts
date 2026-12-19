@@ -11,7 +11,8 @@
  *     fails until it is), so the list can only shrink. Its end state is empty (Phase 7).
  *
  * Static check, by design: it is cheap and runs with the unit suite. A controller is
- * compliant when it calls recordAudit at least once and every call passes `{ tx }`.
+ * compliant when it audits at least once and every audit is inside a transaction: either
+ * `recordAudit(..., { tx })`, or `gateMoneyAction(tx, ...)` (approval + audit in the caller's tx).
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -34,33 +35,30 @@ const MONEY_CONTROLLERS = [
   'store-returns/store-returns',
   'returns/returns',
   'disputes/disputes',
+  'issues/issues',
   'money-approvals/money-approvals',
 ];
 
 /** Not yet on `recordAudit(..., { tx })`. Value = the plan phase that rewrites it. */
 const KNOWN_GAPS: Record<string, string> = {
-  'early-disbursement/early-disbursement': 'Phase 2',
-  'recovery/recovery': 'Phase 2',
-  'payout-holds/payout-holds': 'Phase 2',
-  'payout-adjustments/payout-adjustments': 'Phase 2',
   'wallet/wallet': 'Phase 7',
   'loyalty/loyalty': 'Phase 7',
   'payments/payments': 'Phase 4',
-  'fees/fees': 'Phase 2',
   'invoicing/invoicing': 'Phase 5',
   'orders/orders': 'Phase 3',
   'store-orders/store-orders': 'Phase 3',
   'store-returns/store-returns': 'Phase 3',
   'returns/returns': 'Phase 3',
-  'disputes/disputes': 'Phase 2',
 };
 
 function compliant(name: string): boolean {
   const file = resolve(process.cwd(), 'src/modules/admin', `${name}.controller.ts`);
   const source = readFileSync(file, 'utf8');
-  const calls = source.match(/recordAudit\(/g)?.length ?? 0;
-  const withTx = source.match(/\{\s*tx\s*[,}]/g)?.length ?? 0;
-  return calls > 0 && withTx >= calls;
+  const audits = source.match(/recordAudit\(/g)?.length ?? 0;
+  const auditsInTx = source.match(/\{\s*tx\s*[,}]/g)?.length ?? 0;
+  const gates = source.match(/gateMoneyAction\(/g)?.length ?? 0;
+  const gatesInTx = source.match(/gateMoneyAction\(tx,/g)?.length ?? 0;
+  return audits + gates > 0 && auditsInTx >= audits && gatesInTx === gates;
 }
 
 describe('admin money controllers write audit rows in the money transaction', () => {

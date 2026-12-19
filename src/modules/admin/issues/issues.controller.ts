@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import { customerIssues, heldItems, returns as returnsTable, orderItems } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
 import { ok } from '@/shared/http/envelope.js';
 import {
   addIssueMessage,
@@ -244,6 +245,27 @@ export async function postDecide(input: { id: string; body: z.infer<typeof Decid
     adjustmentPaise: input.body.adjustmentPaise,
     itemDecisions: input.body.itemDecisions,
     adminId: input.auth.sub,
+    gate: (tx, decided) =>
+      gateMoneyAction(tx, {
+        auth: input.auth,
+        action: 'issue.decide',
+        resourceKind: 'customer_issue',
+        resourceId: input.id,
+        // Only a decision that charges the store moves money out of the retailer's payout;
+        // a favour-retailer decision is audited but needs no second admin.
+        ...(decided.adjustmentPaise > 0 && {
+          approval: {
+            kind: 'dispute_decision',
+            subjectId: input.id,
+            payload: { issueId: input.id, decision: decided.decision, adjustmentPaise: decided.adjustmentPaise },
+            amountPaise: decided.adjustmentPaise,
+            approvalId: input.body.approvalId,
+            reason: input.body.decisionNote,
+          },
+        }),
+        after: { decision: decided.decision, adjustmentPaise: decided.adjustmentPaise },
+        note: input.body.decisionNote,
+      }),
   });
   return ok(r);
 }
