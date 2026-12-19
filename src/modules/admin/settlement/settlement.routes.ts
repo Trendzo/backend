@@ -3,6 +3,13 @@ import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
 import * as ctrl from './settlement.controller.js';
 import {
+  BankStatementBody,
+  CancelPayoutBody,
+  InitiateBody,
+  ExceptionListQuery,
+  HistoricalRunBody,
+  OwedQuery,
+  ResolveExceptionBody,
   BillingCloseBody,
   BillingStatementsQuery,
   IdParam,
@@ -68,9 +75,18 @@ const adminSettlementRoutes: FastifyPluginAsyncZod = async (app) => {
     '/payouts/:id/initiate',
     {
       preHandler: requirePermission('payouts.initiate'),
-      schema: { params: IdParam },
+      schema: { params: IdParam, body: InitiateBody },
     },
-    async (req) => ctrl.initiatePayout({ id: req.params.id, auth: getAuth(req) }),
+    async (req) => ctrl.initiatePayout({ id: req.params.id, body: req.body, auth: getAuth(req) }),
+  );
+
+  app.post(
+    '/payouts/:id/cancel',
+    {
+      preHandler: requirePermission('payouts.initiate'),
+      schema: { params: IdParam, body: CancelPayoutBody },
+    },
+    async (req) => ctrl.cancelPayout({ id: req.params.id, body: req.body, auth: getAuth(req) }),
   );
 
   app.post(
@@ -106,7 +122,7 @@ const adminSettlementRoutes: FastifyPluginAsyncZod = async (app) => {
       preHandler: requirePermission('payouts.initiate'),
       schema: { body: BillingCloseBody },
     },
-    async (req) => ctrl.closeBillingPeriod({ body: req.body }),
+    async (req) => ctrl.closeBillingPeriod({ body: req.body, auth: getAuth(req) }),
   );
 
   app.get(
@@ -125,6 +141,45 @@ const adminSettlementRoutes: FastifyPluginAsyncZod = async (app) => {
       schema: { params: IdParam },
     },
     async (req) => ctrl.getBillingStatementPdf({ id: req.params.id }),
+  );
+
+  app.post(
+    '/payouts/reconstruct-legacy',
+    { preHandler: requirePermission('payouts.initiate') },
+    async (req) => ctrl.reconstructLegacy({ auth: getAuth(req) }),
+  );
+
+  app.get(
+    '/payouts/owed',
+    { preHandler: requirePermission('payouts.view'), schema: { querystring: OwedQuery } },
+    async (req) => ctrl.getOwed({ query: req.query }),
+  );
+
+  app.get(
+    '/payouts/exceptions',
+    { preHandler: requirePermission('payouts.view'), schema: { querystring: ExceptionListQuery } },
+    async (req) => ctrl.listExceptions({ query: req.query }),
+  );
+
+  app.post(
+    '/payouts/exceptions/:id/resolve',
+    {
+      preHandler: requirePermission('payouts.initiate'),
+      schema: { params: IdParam, body: ResolveExceptionBody },
+    },
+    async (req) => ctrl.resolveException({ id: req.params.id, body: req.body, auth: getAuth(req) }),
+  );
+
+  app.post(
+    '/payouts/historical-run',
+    { preHandler: requirePermission('payouts.initiate'), schema: { body: HistoricalRunBody } },
+    async (req) => ctrl.runHistoricalSettlement({ body: req.body, auth: getAuth(req) }),
+  );
+
+  app.post(
+    '/payouts/bank-statement',
+    { preHandler: requirePermission('payouts.initiate'), schema: { body: BankStatementBody } },
+    async (req) => ctrl.importBankStatement({ body: req.body, auth: getAuth(req) }),
   );
 };
 

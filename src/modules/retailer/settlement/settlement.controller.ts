@@ -56,7 +56,7 @@ function shapePayoutRow(
     netPaise: Number(p.netPaise),
     status: mapStatus(p.status),
     bankAccountMasked: bankAccount ? maskAccount(bankAccount.accountNumber) : '—',
-    bankConfirmationRef: p.gatewayPayoutId,
+    bankConfirmationRef: p.bankConfirmationRef,
     retryCount: 0,
     initiatedAt: p.initiatedAt ? p.initiatedAt.toISOString() : null,
     settledAt: p.completedAt ? p.completedAt.toISOString() : null,

@@ -20,7 +20,9 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
+import type { Executor } from '@/shared/db/executor.js';
 import { readSettlementCutover } from './load.js';
+import { findOwedOrderIds } from './reconstruct.js';
 import { computeCycleAggregate, type CycleAggregate } from './payout-math.js';
 
 export type RunCycleInput = {
@@ -29,6 +31,16 @@ export type RunCycleInput = {
   cutoff: Date;
   bankAccountId: string;
   actor: { type: 'admin' | 'system'; id: string };
+  /**
+   * Historical settlement: pay exactly these orders (closed before the cut-over, unclaimed, not
+   * in doubt) instead of selecting by cut-off. Each must be on the owed list.
+   */
+  historicalOrderIds?: readonly string[] | undefined;
+  /**
+   * Called inside the transaction once the real figures are known, before anything is written.
+   * Throwing aborts the run. Used for approvals and audit that must commit with the payout.
+   */
+  gate?: ((tx: Executor, aggregate: CycleAggregate) => Promise<void>) | undefined;
 };
 
 export type RunCycleResult = {
@@ -110,10 +122,25 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
       throw new AppError(422, ErrorCode.ValidationError, 'Cut-off cannot be in the future');
     }
 
+    if (input.historicalOrderIds) {
+      const owed = new Set(await findOwedOrderIds(tx, { storeId: input.storeId }));
+      const notOwed = input.historicalOrderIds.filter((id) => !owed.has(id));
+      if (notOwed.length > 0 || input.historicalOrderIds.length === 0) {
+        throw new AppError(
+          409,
+          ErrorCode.InvalidState,
+          notOwed.length > 0
+            ? `Not owed (already paid, in doubt, or not closed before the cut-over): ${notOwed.join(', ')}`
+            : 'No orders given',
+        );
+      }
+    }
     const aggregate = await computeCycleAggregate(tx, {
       storeId: input.storeId,
       cutoff: input.cutoff,
+      orderIds: input.historicalOrderIds,
     });
+    await input.gate?.(tx, aggregate);
 
     const nothingToSettle =
       aggregate.orderCount === 0 &&

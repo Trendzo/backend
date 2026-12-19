@@ -39,7 +39,6 @@ const MONEY_CONTROLLERS = [
 
 /** Not yet on `recordAudit(..., { tx })`. Value = the plan phase that rewrites it. */
 const KNOWN_GAPS: Record<string, string> = {
-  'settlement/settlement': 'Phase 2',
   'early-disbursement/early-disbursement': 'Phase 2',
   'recovery/recovery': 'Phase 2',
   'payout-holds/payout-holds': 'Phase 2',

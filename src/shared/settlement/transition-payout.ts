@@ -24,7 +24,23 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { notifyStoreAccounts } from '@/shared/notify-store.js';
+import type { Executor } from '@/shared/db/executor.js';
 import { lockStorePayouts } from './run-cycle.js';
+
+const UTR_PATTERN = /^[A-Z0-9]{12,22}$/;
+
+/** Bank transfer references (NEFT/IMPS/RTGS/UPI UTR) are 12-22 alphanumerics; case is not significant. */
+export function normalizeUtr(raw: string | undefined): string {
+  const utr = (raw ?? '').replace(/[\s-]/g, '').toUpperCase();
+  if (!UTR_PATTERN.test(utr)) {
+    throw new AppError(
+      422,
+      ErrorCode.ValidationError,
+      'Bank reference (UTR) must be 12-22 letters/digits as shown on the bank statement',
+    );
+  }
+  return utr;
+}
 
 type PayoutStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
 
@@ -44,6 +60,11 @@ export async function transitionPayout(input: {
   reason?: string;
   bankConfirmationRef?: string;
   failureReason?: string;
+  /**
+   * Runs inside the transition's transaction after the status move is won, before commit.
+   * Throwing rolls the move back. Approvals and audit rows go here so they commit WITH it.
+   */
+  gate?: ((tx: Executor, payout: typeof payouts.$inferSelect) => Promise<void>) | undefined;
 }): Promise<{ payoutId: string; toStatus: PayoutStatus }> {
   const { payoutId, toStatus } = input;
   const from = FROM[toStatus];
@@ -55,17 +76,12 @@ export async function transitionPayout(input: {
 
   const now = new Date();
   const update: Partial<typeof payouts.$inferInsert> & { status: PayoutStatus } = { status: toStatus };
-  if (toStatus === 'processing') {
-    update.initiatedAt = now;
-    // Simulated gateway reference assigned on initiate (if first time).
-    if (!row.gatewayPayoutId) {
-      update.gatewayPayoutId = `PAY-SIM-${payoutId.slice(-10)}`;
-    }
-  }
+  if (toStatus === 'processing') update.initiatedAt = now;
   if (toStatus === 'completed') {
     update.completedAt = now;
-    if (input.bankConfirmationRef) {
-      update.bankConfirmationRef = input.bankConfirmationRef;
+    // The UTR is the only proof the transfer happened: required whenever money was wired.
+    if (row.netPaise > 0n) {
+      update.bankConfirmationRef = normalizeUtr(input.bankConfirmationRef);
       update.bankConfirmedAt = now;
     }
   }
@@ -73,9 +89,11 @@ export async function transitionPayout(input: {
     update.failureReason = input.failureReason ?? input.reason ?? 'unspecified';
   }
 
+  try {
   await db.transaction(async (tx) => {
     await lockStorePayouts(tx, row.storeId);
-    await casStatus(tx, payouts, payoutId, from, update);
+    const moved = await casStatus(tx, payouts, payoutId, from, update);
+    await input.gate?.(tx, moved);
     if (toStatus === 'cancelled') await releaseClaims(tx, payoutId);
     await tx.insert(payoutTransitions).values({
       id: newId('pyt'),
@@ -88,6 +106,13 @@ export async function transitionPayout(input: {
       at: now,
     });
   });
+  } catch (err) {
+    // One bank transfer can settle one payout: a reused UTR is the admin's mistake, not a crash.
+    if ((err as { code?: string }).code === '23505' && String((err as { constraint?: string }).constraint).includes('bank_ref')) {
+      throw new AppError(409, ErrorCode.InvalidState, 'That bank reference (UTR) is already recorded on another payout');
+    }
+    throw err;
+  }
 
   // Notifications (best-effort).
   try {
@@ -163,6 +188,7 @@ async function releaseClaims(tx: Parameters<Parameters<typeof db.transaction>[0]
 export async function retryPayout(input: {
   payoutId: string;
   actor: { type: 'admin' | 'system'; id: string };
+  gate?: ((tx: Executor, original: typeof payouts.$inferSelect) => Promise<void>) | undefined;
 }): Promise<{ newPayoutId: string }> {
   const row = await db.query.payouts.findFirst({ where: eq(payouts.id, input.payoutId) });
   if (!row) throw new AppError(404, ErrorCode.NotFound, 'Payout not found');
@@ -171,8 +197,9 @@ export async function retryPayout(input: {
     await lockStorePayouts(tx, row.storeId);
     // The CAS is the gate: only one caller can supersede a failed payout.
     const original = await casStatus(tx, payouts, input.payoutId, 'failed', { status: 'superseded' });
+    await input.gate?.(tx, original);
     const { id: _id, status: _s, createdAt: _c, initiatedAt: _i, completedAt: _d, gatewayPayoutId: _g,
-      bankConfirmationRef: _b, bankConfirmedAt: _bc, failureReason: _f, ...carried } = original;
+      bankConfirmationRef: _b, bankConfirmedAt: _bc, statementMatchedAt: _sm, failureReason: _f, ...carried } = original;
     await tx.insert(payouts).values({
       ...carried,
       id: newPayoutId,

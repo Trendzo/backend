@@ -89,12 +89,19 @@ export async function computeAwaitingClose(
 
 export async function computeCycleAggregate(
   exec: Executor,
-  input: { storeId: string; cutoff: Date },
+  input: {
+    storeId: string;
+    cutoff: Date;
+    /** Pay exactly these orders (the historical run) instead of selecting by cut-off. */
+    orderIds?: readonly string[] | undefined;
+  },
 ): Promise<CycleAggregate> {
   const { storeId, cutoff } = input;
 
-  const cutover = await readSettlementCutover(exec);
-  const cycleOrders = await settleOrders(exec, await findPayableOrderIds(exec, { storeId, cutoff, cutover }));
+  const orderIds =
+    input.orderIds ??
+    (await findPayableOrderIds(exec, { storeId, cutoff, cutover: await readSettlementCutover(exec) }));
+  const cycleOrders = await settleOrders(exec, orderIds);
   const totals: SettlementTotals = sumSettlements(cycleOrders.map((o) => o.settlement));
 
   // Active holds not yet bound to a payout.

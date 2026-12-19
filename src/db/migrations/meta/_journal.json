@@ -673,6 +673,20 @@
       "when": 1794650413000,
       "tag": "0094_settlement_core",
       "breakpoints": true
+    },
+    {
+      "idx": 96,
+      "version": "7",
+      "when": 1794650414000,
+      "tag": "0095_settlement_exceptions",
+      "breakpoints": true
+    },
+    {
+      "idx": 97,
+      "version": "7",
+      "when": 1794650415000,
+      "tag": "0096_payout_manual_rail_controls",
+      "breakpoints": true
     }
   ]
 }

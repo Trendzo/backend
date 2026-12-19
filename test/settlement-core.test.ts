@@ -300,7 +300,7 @@ describe('payout state machine (SET-F4)', () => {
     await makeClosedOrder(world);
     const { payoutId } = await runFor(world);
     await expect(
-      transitionPayout({ payoutId, toStatus: 'completed', bankConfirmationRef: 'UTR1', actor: actor(world) }),
+      transitionPayout({ payoutId, toStatus: 'completed', bankConfirmationRef: 'UTR123456789', actor: actor(world) }),
     ).rejects.toMatchObject({ httpStatus: 409 });
     const { fulfilled } = await raceAll(5, () =>
       transitionPayout({ payoutId, toStatus: 'processing', actor: actor(world) }),

@@ -426,6 +426,7 @@ const GUEST_CANNOT_WRITE = [
   'post_payout_recoveries.store_id',
   'promotions.store_id',
   'refund_cash_handovers.store_id',
+  'settlement_exceptions.store_id',
   'retailer_staff_invites.invited_by_account_id',
   'reverse_pickups.store_id',
   'store_media.store_id',

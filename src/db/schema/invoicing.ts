@@ -4,6 +4,7 @@ import {
   check,
   index,
   integer,
+  jsonb,
   pgTable,
   primaryKey,
   text,
@@ -255,6 +256,8 @@ export const payouts = pgTable(
     // §18 — bank reconciliation metadata (set on mark-complete).
     bankConfirmationRef: text('bank_confirmation_ref'),
     bankConfirmedAt: timestamp('bank_confirmed_at', { withTimezone: true, mode: 'date' }),
+    // An imported bank statement line matched this payout's UTR and amount (proof money moved).
+    statementMatchedAt: timestamp('statement_matched_at', { withTimezone: true, mode: 'date' }),
     // §18 — failure reason + retry chain.
     failureReason: text('failure_reason'),
     retryCount: integer('retry_count').notNull().default(0),
@@ -294,6 +297,17 @@ export const payouts = pgTable(
               + ${t.disputeLiabilitiesPaise} - ${t.recoveriesPaise} - ${t.carriedInPaise}
         )`,
     ),
+    bankRefUniq: uniqueIndex('payouts_bank_ref_uniq')
+      .on(t.bankConfirmationRef)
+      .where(sql`${t.bankConfirmationRef} IS NOT NULL AND ${t.calcVersion} >= 2`),
+    bankRefGuard: check(
+      'payouts_v2_bank_ref_guard',
+      sql`${t.calcVersion} < 2
+        OR (
+          (${t.bankConfirmationRef} IS NULL OR ${t.bankConfirmationRef} ~ '^[A-Z0-9]{12,22}$')
+          AND (${t.status} <> 'completed' OR ${t.netPaise} = 0 OR ${t.bankConfirmationRef} IS NOT NULL)
+        )`,
+    ),
     // One live payout per (store, cycle end); failed/superseded/cancelled ones free the slot.
     liveCycleEndUniq: uniqueIndex('payouts_store_cycle_end_live_uniq')
       .on(t.storeId, t.cycleEnd)
@@ -302,6 +316,46 @@ export const payouts = pgTable(
     previousPayoutUniq: uniqueIndex('payouts_previous_payout_uniq')
       .on(t.previousPayoutId)
       .where(sql`${t.previousPayoutId} IS NOT NULL AND ${t.calcVersion} >= 2`),
+  }),
+);
+
+/**
+ * History that could not be proven during reconstruction of legacy payouts (see
+ * shared/settlement/reconstruct.ts): a payout whose orders do not add up to its gross, or an
+ * order that two payouts both claim. Reported for an admin; never acted on automatically.
+ */
+export const settlementExceptions = pgTable(
+  'settlement_exceptions',
+  {
+    id: text('id').primaryKey(),
+    kind: text('kind').notNull(),
+    payoutId: text('payout_id')
+      .notNull()
+      .references(() => payouts.id),
+    storeId: text('store_id')
+      .notNull()
+      .references(() => retailerStores.id),
+    expectedPaise: bigint('expected_paise', { mode: 'bigint' }).notNull(),
+    foundPaise: bigint('found_paise', { mode: 'bigint' }).notNull(),
+    orderIds: jsonb('order_ids').$type<string[]>().notNull(),
+    status: text('status').notNull().default('open'),
+    resolutionNote: text('resolution_note'),
+    resolvedBy: text('resolved_by'),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true, mode: 'date' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (t) => ({
+    kindPayoutUniq: uniqueIndex('settlement_exceptions_kind_payout_uniq').on(t.kind, t.payoutId),
+    storeStatusIdx: index('settlement_exceptions_store_status_idx').on(t.storeId, t.status),
+    kindGuard: check(
+      'settlement_exceptions_kind_guard',
+      sql`${t.kind} IN ('reconstruction_mismatch', 'duplicate_payment')`,
+    ),
+    statusGuard: check(
+      'settlement_exceptions_status_guard',
+      sql`(${t.status} = 'open' AND ${t.resolvedAt} IS NULL)
+        OR (${t.status} = 'resolved' AND ${t.resolvedAt} IS NOT NULL AND ${t.resolutionNote} IS NOT NULL)`,
+    ),
   }),
 );
 
