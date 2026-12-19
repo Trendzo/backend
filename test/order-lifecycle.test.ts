@@ -45,6 +45,7 @@ import {
   variants,
 } from '@/db/schema/index.js';
 import { signAccessToken } from '@/shared/auth/jwt.js';
+import { signedWebhook } from './helpers/money-kit.js';
 import { enableMoneySimulation } from '@/shared/payments/simulation-guard.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { computeDriverCashTotals } from '@/shared/driver-cash/balance.js';
@@ -1951,11 +1952,10 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     const hook = await app.inject({
       method: 'POST',
       url: '/api/v1/webhooks/razorpay',
-      headers: { 'content-type': 'application/json', 'x-razorpay-signature': 'skipped-in-dev' },
-      payload: {
+      ...signedWebhook({
         event: 'payment.captured',
         payload: { payment: { entity: { id: 'pay_webhook1', order_id: gwOrder } } },
-      },
+      }),
     });
     expect(hook.statusCode).toBe(200);
     for (const child of body.orders) {
@@ -2006,11 +2006,10 @@ describe('razorpay webhook — refund.failed rolls the refund back', () => {
     const hook = await app.inject({
       method: 'POST',
       url: '/api/v1/webhooks/razorpay',
-      headers: { 'content-type': 'application/json', 'x-razorpay-signature': 'skipped-in-dev' },
-      payload: {
+      ...signedWebhook({
         event: 'refund.failed',
         payload: { refund: { entity: { id: gatewayRefundId, status: 'failed' } } },
-      },
+      }),
     });
     expect(hook.statusCode).toBe(200);
 
@@ -2055,11 +2054,10 @@ describe('razorpay webhook — refund.failed rolls the refund back', () => {
       app.inject({
         method: 'POST',
         url: '/api/v1/webhooks/razorpay',
-        headers: { 'content-type': 'application/json', 'x-razorpay-signature': 'skipped-in-dev' },
-        payload: {
+        ...signedWebhook({
           event: 'refund.failed',
           payload: { refund: { entity: { id: gatewayRefundId, status: 'failed' } } },
-        },
+        }),
       });
 
     expect((await fire()).statusCode).toBe(200);

@@ -32,7 +32,7 @@ export type ResolveDestinationInput = {
   /** Unclaimed cash already handed for these returns, if any. */
   handover: { id: string; availablePaise: number } | null;
   gatewayActive: boolean;
-  /** `env.NODE_ENV !== 'production'`, injected. */
+  /** True only when the test runner injected money simulation (`simulatedMoneyAllowed()`). */
   simulationAllowed: boolean;
 };
 

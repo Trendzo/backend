@@ -66,7 +66,7 @@ describe('enqueueJob', () => {
 
 describe('runDueJobs', () => {
   it('runs a due job once and marks it succeeded', async () => {
-    const fn = vi.fn(async () => undefined);
+    const fn = vi.fn(async (_job: { subjectId: string; payload: unknown }) => undefined);
     handler('t.ok', fn);
     await enqueueJob(db, { kind: 't.ok', subjectId: 's1', payload: { a: 1 } });
     const res = await runDueJobs();

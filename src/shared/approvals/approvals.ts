@@ -160,9 +160,9 @@ export type RequireApprovalInput = {
   payload: Record<string, unknown>;
   amountPaise: number;
   /** Required at or above the threshold. */
-  approvalId?: string;
+  approvalId?: string | undefined;
   /** Required below the threshold (a single admin acting alone must say why). */
-  reason?: string;
+  reason?: string | undefined;
 };
 
 export type ApprovalOutcome =

@@ -11,6 +11,7 @@
  *   raceAll / expectSingleWinner  fire N identical calls at once and assert on the outcome
  *   freezeClock / unfreezeClock   pin `new Date()` (DB `now()` is NOT affected)
  */
+import { createHmac } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { expect, vi } from 'vitest';
 import type { buildApp } from '@/app.js';
@@ -226,7 +227,9 @@ export type PlaceOptions = {
 export async function placeOrder(world: MoneyWorld, opts: PlaceOptions = {}) {
   const paymentMethod = opts.paymentMethod ?? 'upi';
   if (opts.awaitingPayment) enableMoneySimulation('deferred');
-  const res = await world.app.inject({
+  let res: Awaited<ReturnType<typeof world.app.inject>>;
+  try {
+  res = await world.app.inject({
     method: 'POST',
     url: '/api/v1/consumer/checkout',
     headers: auth(world.consumerToken),
@@ -239,7 +242,10 @@ export async function placeOrder(world: MoneyWorld, opts: PlaceOptions = {}) {
       ...(opts.applyWallet !== undefined ? { applyWallet: opts.applyWallet } : {}),
     },
   });
-  if (opts.awaitingPayment) enableMoneySimulation('immediate');
+  } finally {
+    // Never leave the suite in deferred mode, even if the request throws.
+    if (opts.awaitingPayment) enableMoneySimulation('immediate');
+  }
   expect(res.statusCode, res.body).toBe(200);
   const placed = data(res) as { orderId: string; status: string };
   // The injected simulation captures inside checkout; when a capture is still outstanding
@@ -326,4 +332,16 @@ export function freezeClock(at: Date | string) {
 }
 export function unfreezeClock() {
   vi.useRealTimers();
+}
+
+/** A correctly signed Razorpay webhook request, as the gateway would send it. */
+export function signedWebhook(body: object, secret = process.env.RAZORPAY_WEBHOOK_SECRET ?? '') {
+  const raw = JSON.stringify(body);
+  return {
+    headers: {
+      'content-type': 'application/json',
+      'x-razorpay-signature': createHmac('sha256', secret).update(raw).digest('hex'),
+    },
+    payload: raw,
+  };
 }

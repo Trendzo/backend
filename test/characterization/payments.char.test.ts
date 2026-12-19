@@ -17,7 +17,7 @@ import { IdPrefix, newId } from '@/shared/ids.js';
 import { sweepStalePayments } from '@/shared/orders/lifecycle-sweeps.js';
 import { settleGatewayCapture } from '@/shared/payments/settle-gateway.js';
 import { forceFailDisbursement } from '@/shared/refunds/force-fail.js';
-import { auth, createMoneyWorld, orderRow, placeOrder } from '../helpers/money-kit.js';
+import { createMoneyWorld, orderRow, placeOrder, signedWebhook } from '../helpers/money-kit.js';
 
 let app: ReturnType<typeof buildApp>;
 beforeAll(async () => {
@@ -29,14 +29,32 @@ afterAll(async () => {
   await pool.end();
 });
 
+describe('webhook signature (PAY-F11: no unsigned path in any environment)', () => {
+  const body = { event: 'payment.captured', payload: { payment: { entity: { id: 'pay_x', order_id: 'order_x' } } } };
+  const post = (headers: Record<string, string>, payload: string) =>
+    app.inject({ method: 'POST', url: '/api/v1/webhooks/razorpay', headers, payload });
+
+  it('rejects a missing, malformed or wrongly keyed signature', async () => {
+    const ok = signedWebhook(body);
+    expect((await post({ 'content-type': 'application/json' }, ok.payload)).statusCode).toBe(400);
+    expect((await post({ ...ok.headers, 'x-razorpay-signature': 'nope' }, ok.payload)).statusCode).toBe(400);
+    const wrongKey = signedWebhook(body, 'some-other-secret');
+    expect((await post(wrongKey.headers, wrongKey.payload)).statusCode).toBe(400);
+  });
+
+  it('rejects a body that was altered after signing', async () => {
+    const ok = signedWebhook(body);
+    expect((await post(ok.headers, ok.payload.replace('pay_x', 'pay_y'))).statusCode).toBe(400);
+  });
+});
+
 describe('PAY-F1: the webhook swallows handler failures', () => {
   it('a capture whose handler throws is still acknowledged 200 (Razorpay will not retry)', async () => {
     vi.mocked(settleGatewayCapture).mockRejectedValueOnce(new Error('database unavailable'));
     const res = await app.inject({
       method: 'POST',
       url: '/api/v1/webhooks/razorpay',
-      headers: { 'content-type': 'application/json', 'x-razorpay-signature': 'unverified-in-test' },
-      payload: JSON.stringify({
+      ...signedWebhook({
         event: 'payment.captured',
         payload: { payment: { entity: { id: 'pay_x', order_id: 'order_x' } } },
       }),

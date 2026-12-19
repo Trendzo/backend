@@ -42,15 +42,12 @@ export const QuoteBody = z.object({
 });
 
 /**
- * Place order. Same shape as a quote, plus the payment outcome and an optional
- * idempotency key.
+ * Place order. Same shape as a quote, plus an optional idempotency key.
  *
- * NOTE: paymentOutcome is accepted from the client as a pre-gateway stopgap — there
- * is no payment gateway yet. This is INSECURE for real money (a consumer could
- * self-declare 'succeeded'); replace with a gateway-driven outcome/webhook before
- * production. COD ignores this field entirely: the payment row is always born
- * 'pending' and settles when cash is collected at door/counter, while the order
- * still confirms and routes.
+ * There is no payment outcome in the request: the server alone decides whether money
+ * arrived (a gateway confirms or fails it later). COD payment rows are always born
+ * 'pending' and settle when cash is collected at door/counter, while the order still
+ * confirms and routes.
  */
 /** Consumer-initiated cancellation. Reason is optional free text for the audit log. */
 export const CancelOrderBody = z.object({

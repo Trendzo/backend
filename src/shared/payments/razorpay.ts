@@ -96,33 +96,17 @@ export function verifyCheckoutSignature(input: {
 
 /**
  * Webhook proof: HMAC-SHA256(raw body, webhook_secret) === X-Razorpay-Signature.
- * When RAZORPAY_WEBHOOK_SECRET is unset (webhook not yet registered) verification
- * is SKIPPED with a warning — acceptable in dev, set the secret in prod.
+ *
+ * Fails CLOSED in every environment. This endpoint is what marks an order paid, so with no
+ * secret configured it would be an open "mark any order paid" API (a gateway order id is
+ * all an attacker needs). It used to skip verification outside production; the skip is
+ * gone. Tests configure a secret and sign their requests (test/helpers/money-kit.ts
+ * `signedWebhook`), and production refuses to boot without one.
  */
 export function verifyWebhookSignature(rawBody: Buffer | string, signature: string): boolean {
   if (!env.RAZORPAY_WEBHOOK_SECRET) {
-    /**
-     * Fail CLOSED everywhere except dev/test.
-     *
-     * This used to return true — an unset secret meant every webhook was accepted
-     * unverified. That was survivable when a client could declare its own payment
-     * outcome, because the webhook was merely a convergence path. It is not
-     * survivable now: card/UPI orders deliberately wait at 'pending' until the
-     * gateway confirms, so THIS endpoint is what marks an order paid. Without the
-     * secret it would be an open "mark any order paid" API, and a gateway order id
-     * is the only thing an attacker would need.
-     *
-     * Dev and test keep the permissive path so the local webhook test stays
-     * network- and secret-free.
-     */
-    if (env.NODE_ENV === 'production') {
-      console.error(
-        '[razorpay] RAZORPAY_WEBHOOK_SECRET unset in production — rejecting webhook',
-      );
-      return false;
-    }
-    console.warn('[razorpay] RAZORPAY_WEBHOOK_SECRET unset — webhook signature NOT verified');
-    return true;
+    console.error('[razorpay] RAZORPAY_WEBHOOK_SECRET unset — rejecting webhook');
+    return false;
   }
   const expected = createHmac('sha256', env.RAZORPAY_WEBHOOK_SECRET).update(rawBody).digest('hex');
   return safeEqualHex(expected, signature);

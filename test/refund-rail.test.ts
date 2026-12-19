@@ -134,12 +134,11 @@ describe('decideRefundStatus — derived from the LEAF disbursements', () => {
 
 describe('simulation guard', () => {
   /**
-   * The suite blanks the Razorpay env on purpose so the mock gateway drives every money
-   * path. Gating the production hardening on NODE_ENV rather than on isRazorpayActive()
-   * is exactly what keeps that working — this asserts we did not disable ourselves.
+   * Simulated money is an injected capability: the vitest setup file turns it on, and
+   * nothing in `src/` ever does. Production additionally refuses to boot without a real
+   * gateway (config/production-readiness.ts).
    */
-  it('simulated money is allowed under NODE_ENV=test', () => {
-    expect(process.env.NODE_ENV).toBe('test');
+  it('is enabled here only because test/setup.ts injected it', () => {
     expect(simulatedMoneyAllowed()).toBe(true);
   });
 });

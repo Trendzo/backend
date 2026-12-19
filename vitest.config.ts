@@ -24,7 +24,9 @@ export default defineConfig({
       // network; the injected stand-in gateway (test/setup.ts) takes over. env.ts treats '' as unset.
       RAZORPAY_KEY_ID: '',
       RAZORPAY_KEY_SECRET: '',
-      RAZORPAY_WEBHOOK_SECRET: '',
+      // Not blank: the webhook fails closed without a secret, so tests sign their requests.
+      // (The key id/secret stay blank, so the gateway itself is NOT active.)
+      RAZORPAY_WEBHOOK_SECRET: 'test_webhook_secret_not_real',
       // In-process storage: uploads exercise the real key derivation, sniffing and guards
       // without touching Cloudinary or S3. A developer's .env may carry live credentials.
       STORAGE_DRIVER: 'memory',
