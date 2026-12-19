@@ -49,7 +49,7 @@ describe('pricing engine (pure)', () => {
 
   it('applies a flat-amount coupon before tax', () => {
     const coupon: EnginePromotion = {
-      id: 'p1', mechanism: 'coupon', discountType: 'flat_amount', appliedTo: 'coupon',
+      id: 'p1', mechanism: 'coupon', discountType: 'flat_amount', appliedTo: 'coupon', fundedBy: 'platform',
       config: { amountPaise: 50000 }, scope: {}, stackableWith: [], nonStackable: [],
     };
     const b = run({ promotions: [coupon] });
@@ -63,5 +63,45 @@ describe('pricing engine (pure)', () => {
   it('honours a store delivery-fee override', () => {
     const b = compute({ cart: baseCart(), promotions: [], clubbingMatrix: [], config: { ...CONFIG, deliveryOverridePaise: 0 } });
     expect(b.deliveryFeePaise).toBe(0);
+  });
+});
+
+describe('who funds the discount', () => {
+  const coupon = (fundedBy: 'retailer' | 'platform', amountPaise = 50000): EnginePromotion => ({
+    id: `c_${fundedBy}`, mechanism: 'coupon', discountType: 'flat_amount', appliedTo: 'coupon', fundedBy,
+    config: { amountPaise }, scope: {}, stackableWith: [], nonStackable: [],
+  });
+  const offer = (fundedBy: 'retailer' | 'platform'): EnginePromotion => ({
+    id: `o_${fundedBy}`, mechanism: 'offer', discountType: 'flat_amount', appliedTo: 'retailer_promo', fundedBy,
+    config: { amountPaise: 10000 }, scope: {}, stackableWith: [], nonStackable: [],
+  });
+
+  it('nothing is retailer-funded without a retailer-funded promotion', () => {
+    expect(run({ promotions: [coupon('platform')] }).retailerFundedDiscountPaise).toBe(0);
+    expect(run().retailerFundedDiscountPaise).toBe(0);
+  });
+
+  it('a retailer-funded coupon and offer are the retailer cost; points never are', () => {
+    const b = run({ promotions: [coupon('retailer'), offer('retailer')] });
+    expect(b.couponDiscountPaise).toBe(50000);
+    expect(b.retailerFundedDiscountPaise).toBe(b.retailerPromoDiscountPaise + b.couponDiscountPaise);
+    const withPoints = run({ promotions: [coupon('retailer')], pointsToRedeem: 100, consumerLoyaltyBalance: 1000 });
+    expect(withPoints.loyaltyDiscountPaise).toBeGreaterThan(0);
+    expect(withPoints.retailerFundedDiscountPaise).toBe(withPoints.couponDiscountPaise);
+  });
+
+  it('a coupon clamped by the cap is retailer-funded only up to what was actually given', () => {
+    const b = run({ promotions: [coupon('retailer', 5_000_000)] });
+    expect(b.couponDiscountPaise).toBeLessThan(5_000_000);
+    expect(b.retailerFundedDiscountPaise).toBe(b.couponDiscountPaise);
+  });
+
+  it('a group child carries the funding of the cart coupon it was handed', () => {
+    const retailer = run({ preAllocated: { couponPaise: 20000, loyaltyPaise: 0, couponFundedBy: 'retailer' } });
+    expect(retailer.couponDiscountPaise).toBe(20000);
+    expect(retailer.retailerFundedDiscountPaise).toBe(20000);
+    const platform = run({ preAllocated: { couponPaise: 20000, loyaltyPaise: 0, couponFundedBy: 'platform' } });
+    expect(platform.retailerFundedDiscountPaise).toBe(0);
+    expect(run({ preAllocated: { couponPaise: 20000, loyaltyPaise: 0 } }).retailerFundedDiscountPaise).toBe(0);
   });
 });

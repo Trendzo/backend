@@ -85,7 +85,9 @@ export const invoices = pgTable(
     tcsRateBpSnap: integer('tcs_rate_bp_snap').notNull().default(100),
     grandTotalPaise: integer('grand_total_paise').notNull(),
 
+    // Legacy public URL (pre-0099 documents). New PDFs are private: see pdfKey.
     pdfUrl: text('pdf_url'),
+    pdfKey: text('pdf_key'),
     status: invoiceStatus('status').notNull().default('draft'),
     issuedAt: timestamp('issued_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
@@ -171,6 +173,7 @@ export const creditNotes = pgTable(
     tcsReversedPaise: integer('tcs_reversed_paise').notNull().default(0),
     grandTotalReversedPaise: integer('grand_total_reversed_paise').notNull(),
     pdfUrl: text('pdf_url'),
+    pdfKey: text('pdf_key'),
 
     issuedAt: timestamp('issued_at', { withTimezone: true, mode: 'date' })
       .notNull()

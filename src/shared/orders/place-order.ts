@@ -39,6 +39,7 @@ import {
   bumpVoucherCodeCounter,
 } from '@/modules/admin/promotions/redemption-counter.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import type { PreAllocatedShare } from '@/shared/orders/compute-quote.js';
 import {
   buildOrderItemSnapshot,
   buildOrderSnapshot,
@@ -98,9 +99,7 @@ export type PlaceOrderInput = {
    * `finalizeGroupCouponAndPoints`. The child still writes its share into
    * order/order_items so per-child refunds stay correct.
    */
-  preAllocated?:
-    | { couponPaise: number; pointsPaise: number; couponPromotionId?: string; voucherCodeId?: string }
-    | undefined;
+  preAllocated?: PreAllocatedShare | undefined;
   /** §9 — pickup slot snap. Required when deliveryMethod==='pickup' and the caller
    *  is a consumer (real checkout). Admin test placement may omit (auto-default).
    *  All three are stored on the order so slot config edits don't drift. */
@@ -461,6 +460,7 @@ export async function placeOrder(
       pickupSlotEnd: input.pickupSlotEnd ?? null,
       itemsSubtotalPaise: breakdown.lineSubtotalPaise,
       retailerPromoPaise: breakdown.retailerPromoDiscountPaise,
+      retailerFundedDiscountPaise: breakdown.retailerFundedDiscountPaise,
       platformPromoPaise: breakdown.platformPromoDiscountPaise,
       couponPaise: breakdown.couponDiscountPaise,
       pointsRedeemedPaise: breakdown.loyaltyDiscountPaise,
@@ -773,6 +773,7 @@ function pricingFromOrderRow(o: typeof orders.$inferSelect): PricingBreakdown {
     excludedPromotions: [],
     retailerPromoDiscountPaise: o.retailerPromoPaise,
     platformPromoDiscountPaise: o.platformPromoPaise,
+    retailerFundedDiscountPaise: o.retailerFundedDiscountPaise,
     couponDiscountPaise: o.couponPaise,
     loyaltyDiscountPaise: o.pointsRedeemedPaise,
     shippingSubsidyPaise: 0,

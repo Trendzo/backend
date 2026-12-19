@@ -18,7 +18,7 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
-import { sanitizeKeySegment } from '@/shared/storage/keys.js';
+import { documentPdfLocation } from '@/shared/invoicing/document-url.js';
 import { composeNumber, currentFiscalYear, resolveNumberingRule, reserveNextSequence } from '@/shared/invoicing/numbering.js';
 import { renderInvoicePdf } from '@/shared/invoicing/pdf.js';
 
@@ -200,10 +200,10 @@ async function renderAndUploadCommissionPdf(input: {
     footer: `Commission invoice issued by ClosetX to ${input.store.legalName} (${input.store.gstin}). Eligible for input tax credit.`,
   });
   const up = await uploadObject(buffer, {
-    folder: 'closetx/commission-invoices',
+    ...documentPdfLocation(input.store.legalEntityId, input.invoiceId),
     resourceType: 'raw',
     contentType: 'application/pdf',
-    publicId: sanitizeKeySegment(input.invoiceNumber),
+    visibility: 'private',
   });
-  await db.update(invoices).set({ pdfUrl: up.url }).where(eq(invoices.id, input.invoiceId));
+  await db.update(invoices).set({ pdfKey: up.publicId }).where(eq(invoices.id, input.invoiceId));
 }

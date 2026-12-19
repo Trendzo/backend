@@ -65,7 +65,9 @@ export type ComputeInput = {
    * loyalty redemption (child gets no coupon promo + `pointsToRedeem=0`). The single
    * counter-bump + points-debit happen once at group level.
    */
-  preAllocated?: { couponPaise: number; loyaltyPaise: number } | undefined;
+  preAllocated?:
+    | { couponPaise: number; loyaltyPaise: number; couponFundedBy?: 'retailer' | 'platform' | undefined }
+    | undefined;
 };
 
 export function compute(input: ComputeInput): PricingBreakdown {
@@ -153,6 +155,18 @@ export function compute(input: ComputeInput): PricingBreakdown {
     }
   }
 
+  // Funding of the discounts that came from promotions (before the cap below): what the
+  // retailer itself bears. Coupons are scaled by the cap afterwards.
+  let retailerFundedPromoPaise = 0;
+  let retailerFundedCouponRawPaise = 0;
+  for (const e of kept) {
+    if (e.promotion.fundedBy !== 'retailer') continue;
+    if (e.promotion.appliedTo === 'coupon') retailerFundedCouponRawPaise += e.amountPaise;
+    else if (e.promotion.appliedTo === 'retailer_promo' || e.promotion.appliedTo === 'platform_promo') {
+      retailerFundedPromoPaise += e.amountPaise;
+    }
+  }
+
   // Group child: inject this child's pre-allocated coupon share (the coupon was
   // resolved once against the whole cart; the child carries no coupon promo).
   if (input.preAllocated) {
@@ -186,6 +200,17 @@ export function compute(input: ComputeInput): PricingBreakdown {
     loyaltyPaise: loyalty.discountPaise,
   });
   const cappedCouponDiscountPaise = capped.cappedCouponPaise;
+  // The coupon the retailer bears, scaled by the same cap that scaled the coupon itself.
+  const retailerFundedCouponPaise = input.preAllocated
+    ? input.preAllocated.couponFundedBy === 'retailer'
+      ? cappedCouponDiscountPaise
+      : 0
+    : couponDiscountPaise > 0
+      ? Math.min(
+          cappedCouponDiscountPaise,
+          Math.floor((cappedCouponDiscountPaise * retailerFundedCouponRawPaise) / couponDiscountPaise),
+        )
+      : 0;
   const loyaltyDiscountPaise = capped.cappedLoyaltyPaise;
 
   // 7. Tax base — floored at 0 via shared helper (§11).
@@ -239,6 +264,7 @@ export function compute(input: ComputeInput): PricingBreakdown {
     excludedPromotions: excluded,
     retailerPromoDiscountPaise,
     platformPromoDiscountPaise,
+    retailerFundedDiscountPaise: retailerFundedPromoPaise + retailerFundedCouponPaise,
     couponDiscountPaise: cappedCouponDiscountPaise,
     loyaltyDiscountPaise,
     shippingSubsidyPaise,

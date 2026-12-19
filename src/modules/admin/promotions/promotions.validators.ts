@@ -30,11 +30,15 @@ export const ListQuery = z.object({
     .transform((v) => v === 'true'),
 });
 
+/** Who bears the discount. Platform-funded discounts are reimbursed to the retailer at settlement. */
+const FundedBy = z.enum(['retailer', 'platform']);
+
 export const CreateBody = PromotionCommonSchema.extend({
   storeId: z.string().optional(),
+  fundedBy: FundedBy.default('platform'),
 });
 
-export const PatchBody = PromotionPatchSchema;
+export const PatchBody = PromotionPatchSchema.extend({ fundedBy: FundedBy.optional() });
 
 export const PauseBody = z
   .object({ reason: z.string().trim().min(3).max(500).optional() })

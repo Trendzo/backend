@@ -515,6 +515,11 @@ export const promotionIssuerType = pgEnum('promotion_issuer_type', [
   'retailer',
   'system',
 ]);
+/**
+ * Who bears the cost of a promotion's discount. The retailer is reimbursed for the discounts it
+ * did NOT fund (settlement); a retailer-funded discount stays its own cost.
+ */
+export const promotionFundedBy = pgEnum('promotion_funded_by', ['retailer', 'platform']);
 export const promotionAppliedTo = pgEnum('promotion_applied_to', [
   'retailer_promo',
   'platform_promo',

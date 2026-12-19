@@ -11,6 +11,7 @@
  * PDF render happens AFTER the issuance txn commits — render failures only leave pdfUrl=null
  * and never block the invoice row itself. A retry job can backfill.
  */
+import { documentPdfLocation } from './document-url.js';
 import { and, eq } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import {
@@ -25,7 +26,6 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
-import { sanitizeKeySegment } from '@/shared/storage/keys.js';
 import { composeNumber, currentFiscalYear, resolveNumberingRule, reserveNextSequence } from './numbering.js';
 import { renderInvoicePdf, type InvoiceLine } from './pdf.js';
 
@@ -341,12 +341,12 @@ async function renderAndUploadInvoicePdf(input: {
   });
 
   const up = await uploadObject(buffer, {
-    folder: 'closetx/invoices',
+    ...documentPdfLocation(input.store.legalEntityId, input.invoiceId),
     resourceType: 'raw',
     contentType: 'application/pdf',
-    publicId: sanitizeKeySegment(input.invoiceNumber),
+    visibility: 'private',
   });
-  await db.update(invoices).set({ pdfUrl: up.url }).where(eq(invoices.id, input.invoiceId));
+  await db.update(invoices).set({ pdfKey: up.publicId }).where(eq(invoices.id, input.invoiceId));
 }
 
 export type IssueCreditNoteResult = {
@@ -534,12 +534,12 @@ async function renderAndUploadCreditNotePdf(input: {
     },
   });
   const up = await uploadObject(buffer, {
-    folder: 'closetx/credit-notes',
+    ...documentPdfLocation(input.parent.legalEntityId, input.creditNoteId),
     resourceType: 'raw',
     contentType: 'application/pdf',
-    publicId: sanitizeKeySegment(input.creditNoteNumber),
+    visibility: 'private',
   });
-  await db.update(creditNotes).set({ pdfUrl: up.url }).where(eq(creditNotes.id, input.creditNoteId));
+  await db.update(creditNotes).set({ pdfKey: up.publicId }).where(eq(creditNotes.id, input.creditNoteId));
 }
 
 function buildBillingAddress(order: typeof ordersTable.$inferSelect): string {

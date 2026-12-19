@@ -694,6 +694,20 @@
       "when": 1794650416000,
       "tag": "0097_payout_controls",
       "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1794650417000,
+      "tag": "0098_promotion_funding",
+      "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "7",
+      "when": 1794650418000,
+      "tag": "0099_document_pdf_storage",
+      "breakpoints": true
     }
   ]
 }

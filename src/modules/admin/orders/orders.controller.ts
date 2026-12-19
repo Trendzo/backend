@@ -5,6 +5,7 @@
  * admin-declared payment outcome. Orders are placed by the consumer checkout; payment is
  * confirmed only by the gateway.
  */
+import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { and, asc, desc, eq, inArray, lt, ne, sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -548,15 +549,17 @@ export async function listInvoices(orderId: string) {
     orderBy: asc(invoices.createdAt),
   });
   return ok(
-    rows.map((r) => ({
-      id: r.id,
-      number: r.invoiceNumber,
-      kind: r.kind,
-      status: r.status,
-      totalPaise: r.grandTotalPaise,
-      pdfUrl: r.pdfUrl,
-      issuedAt: r.issuedAt ? r.issuedAt.toISOString() : null,
-      createdAt: r.createdAt.toISOString(),
-    })),
+    await Promise.all(
+      rows.map(async (r) => ({
+        id: r.id,
+        number: r.invoiceNumber,
+        kind: r.kind,
+        status: r.status,
+        totalPaise: r.grandTotalPaise,
+        pdfUrl: await documentPdfUrl(r),
+        issuedAt: r.issuedAt ? r.issuedAt.toISOString() : null,
+        createdAt: r.createdAt.toISOString(),
+      })),
+    ),
   );
 }

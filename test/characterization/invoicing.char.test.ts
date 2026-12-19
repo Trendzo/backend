@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
 import { invoices } from '@/db/schema/index.js';
+import { memoryObjects } from '@/shared/storage/drivers/memory.driver.js';
 import { composeNumber, currentFiscalYear } from '@/shared/invoicing/numbering.js';
 import { createMoneyWorld, driveToDelivered, placeOrder } from '../helpers/money-kit.js';
 
@@ -33,8 +34,8 @@ describe('numbering (pure)', () => {
   });
 });
 
-describe('INV-C1: two sellers get the same invoice number and therefore the same PDF object', () => {
-  it('each legal entity restarts at 00001, and the stored pdf_url collides', async () => {
+describe('INV-C1: two sellers with the same invoice number do not share a PDF object', () => {
+  it('each PDF is a private object under its own legal entity and document id', async () => {
     const worldA = await createMoneyWorld(app);
     const worldB = await createMoneyWorld(app);
     const a = await placeOrder(worldA, {});
@@ -42,15 +43,29 @@ describe('INV-C1: two sellers get the same invoice number and therefore the same
     await driveToDelivered(worldA, a.orderId);
     await driveToDelivered(worldB, b.orderId);
 
-    const rows = await db
-      .select()
-      .from(invoices)
-      .where(inArray(invoices.orderId, [a.orderId, b.orderId]));
-    const taxInvoices = rows.filter((r) => r.kind === 'tax_invoice');
+    // Rendering runs after the issuing transaction commits.
+    const deadline = Date.now() + 5000;
+    let taxInvoices: (typeof invoices.$inferSelect)[] = [];
+    while (Date.now() < deadline) {
+      const rows = await db
+        .select()
+        .from(invoices)
+        .where(inArray(invoices.orderId, [a.orderId, b.orderId]));
+      taxInvoices = rows.filter((r) => r.kind === 'tax_invoice');
+      if (taxInvoices.length === 2 && taxInvoices.every((r) => r.pdfKey)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
     expect(taxInvoices).toHaveLength(2);
     const [first, second] = taxInvoices;
+    // Numbers still repeat across sellers (each restarts at 1; fixed with the numbering rewrite)...
     expect(first!.legalEntityId).not.toBe(second!.legalEntityId);
     expect(first!.invoiceNumber).toBe(second!.invoiceNumber);
-    if (first!.pdfUrl && second!.pdfUrl) expect(first!.pdfUrl).toBe(second!.pdfUrl);
+    // ...but the stored documents can never collide.
+    expect(first!.pdfKey).toBe(`documents/${first!.legalEntityId}/${first!.id}.pdf`);
+    expect(second!.pdfKey).toBe(`documents/${second!.legalEntityId}/${second!.id}.pdf`);
+    expect(first!.pdfKey).not.toBe(second!.pdfKey);
+    expect(first!.pdfUrl).toBeNull(); // no public URL is ever written for a new document
+    expect(memoryObjects.has(first!.pdfKey!)).toBe(true);
+    expect(memoryObjects.has(second!.pdfKey!)).toBe(true);
   });
 });

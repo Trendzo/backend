@@ -12,8 +12,10 @@ import {
   payoutAdjustments,
   payoutHolds,
   payoutOrders,
+  orders,
   platformConfig,
   postPayoutRecoveries,
+  promotions,
   refundDisbursements,
   refunds,
   refundLines,
@@ -22,7 +24,17 @@ import { newId } from '@/shared/ids.js';
 import { createIssue } from '@/shared/issues/index.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 import { previewCycle, runCycle } from '@/shared/settlement/run-cycle.js';
-import { auth, body, createMoneyWorld, makeClosedOrder, type MoneyWorld } from './helpers/money-kit.js';
+import {
+  auth,
+  body,
+  captureGatewayPayment,
+  closeOrder,
+  createMoneyWorld,
+  driveToDelivered,
+  makeClosedOrder,
+  orderRow,
+  type MoneyWorld,
+} from './helpers/money-kit.js';
 
 let app: ReturnType<typeof buildApp>;
 beforeAll(async () => {
@@ -379,5 +391,79 @@ describe('fee and TCS edits', () => {
     } finally {
       await setThresholds(null);
     }
+  });
+});
+
+describe('promotion funding: only platform-funded discounts are reimbursed', () => {
+  async function closedOrderWithCoupon(fundedBy: 'retailer' | 'platform') {
+    const world = await createMoneyWorld(app);
+    const code = `FUND${fundedBy.toUpperCase()}${Date.now()}`;
+    await db.insert(promotions).values({
+      id: newId('prm'),
+      name: code,
+      mechanism: 'coupon',
+      discountType: 'flat_amount',
+      issuerType: 'admin',
+      fundedBy,
+      appliedTo: 'coupon',
+      config: { amountPaise: 5000 },
+      status: 'active',
+      validFrom: new Date(Date.now() - 86_400_000),
+      validUntil: new Date(Date.now() + 86_400_000),
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/consumer/checkout',
+      headers: auth(world.consumerToken),
+      payload: {
+        storeId: world.storeId,
+        items: [{ variantId: world.variantId, qty: 1 }],
+        deliveryMethod: 'standard',
+        paymentMethod: 'upi',
+        addressId: world.addressId,
+        couponCode: code,
+      },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const orderId = body(res).data.orderId as string;
+    await captureGatewayPayment(orderId);
+    await driveToDelivered(world, orderId);
+    await closeOrder(orderId);
+    const preview = await previewCycle({ storeId: world.storeId, cutoff: new Date() });
+    return { order: await orderRow(orderId), line: preview.orders[0]!.settlement };
+  }
+
+  it('a platform-funded coupon is reimbursed; a retailer-funded one stays the retailer cost', async () => {
+    const platform = await closedOrderWithCoupon('platform');
+    expect(platform.order.couponPaise).toBe(5000);
+    expect(platform.order.retailerFundedDiscountPaise).toBe(0);
+    expect(platform.line.reimbursementPaise).toBe(5000);
+
+    const retailer = await closedOrderWithCoupon('retailer');
+    expect(retailer.order.couponPaise).toBe(5000);
+    expect(retailer.order.retailerFundedDiscountPaise).toBe(5000);
+    expect(retailer.line.reimbursementPaise).toBe(0);
+    expect(retailer.order.moneyRulesVersion).toBe(2);
+  });
+
+  it('a retailer-issued promotion cannot be platform-funded', async () => {
+    const world = await createMoneyWorld(app);
+    await expect(
+      db.insert(promotions).values({
+        id: newId('prm'),
+        storeId: world.storeId,
+        name: `BAD${Date.now()}`,
+        mechanism: 'coupon',
+        discountType: 'flat_amount',
+        issuerType: 'retailer',
+        fundedBy: 'platform',
+        appliedTo: 'coupon',
+        config: { amountPaise: 100 },
+        status: 'draft',
+        validFrom: new Date(),
+        validUntil: new Date(Date.now() + 86_400_000),
+      }),
+    ).rejects.toThrow();
+    void orders;
   });
 });

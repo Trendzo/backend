@@ -162,6 +162,7 @@ export async function createPromotion(input: { body: z.infer<typeof CreateBody> 
       mechanism: body.mechanism,
       discountType: body.discountType,
       issuerType: 'admin',
+      fundedBy: body.fundedBy,
       appliedTo,
       scope: (body.scope ?? {}) as Record<string, unknown>,
       config: validatedConfig as unknown as Record<string, unknown>,
@@ -201,6 +202,7 @@ export async function patchPromotion(input: {
   const updates: Partial<typeof promotions.$inferInsert> = {};
 
   if (body.name !== undefined) updates.name = body.name;
+  if (body.fundedBy !== undefined) updates.fundedBy = body.fundedBy;
   if (body.appliedTo !== undefined) updates.appliedTo = body.appliedTo;
   if (body.config !== undefined) {
     const validated = validateConfigForDiscountType(promo.discountType, body.config);

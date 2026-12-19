@@ -15,7 +15,7 @@ import { db } from '@/db/client.js';
 import { invoices, retailerStores as retailerStoresTable } from '@/db/schema/index.js';
 import { newId } from '@/shared/ids.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
-import { sanitizeKeySegment } from '@/shared/storage/keys.js';
+import { documentPdfLocation } from '@/shared/invoicing/document-url.js';
 import {
   composeNumber,
   currentFiscalYear,
@@ -184,10 +184,10 @@ async function renderAndUploadPosInvoicePdf(input: {
   });
 
   const up = await uploadObject(buffer, {
-    folder: 'closetx/pos-invoices',
+    ...documentPdfLocation(data.store.legalEntityId, input.invoiceId),
     resourceType: 'raw',
     contentType: 'application/pdf',
-    publicId: sanitizeKeySegment(input.invoiceNumber),
+    visibility: 'private',
   });
-  await db.update(invoices).set({ pdfUrl: up.url }).where(eq(invoices.id, input.invoiceId));
+  await db.update(invoices).set({ pdfKey: up.publicId }).where(eq(invoices.id, input.invoiceId));
 }
