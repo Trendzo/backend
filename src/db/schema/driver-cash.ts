@@ -3,6 +3,7 @@ import { index, integer, pgTable, text, timestamp, uniqueIndex } from 'drizzle-o
 import { driverCashDepositStatus, driverCashEntryKind } from './enums.js';
 import { adminAccounts, deliveryAgents } from './identity.js';
 import { orders } from './orders.js';
+import { reversePickups } from './reverse-pickups.js';
 
 /**
  * Driver COD cash accounting.
@@ -33,7 +34,7 @@ export const driverCashLedger = pgTable(
     /** Source deposit for 'deposited' entries. */
     depositId: text('deposit_id'),
     /** Source task for 'refund_paid' entries (cash handed back at a reverse pickup). */
-    reversePickupId: text('reverse_pickup_id'),
+    reversePickupId: text('reverse_pickup_id').references(() => reversePickups.id),
     note: text('note'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()

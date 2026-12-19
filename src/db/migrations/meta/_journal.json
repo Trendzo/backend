@@ -638,6 +638,13 @@
       "when": 1794650408000,
       "tag": "0089_store_auto_accept_orders",
       "breakpoints": true
+    },
+    {
+      "idx": 91,
+      "version": "7",
+      "when": 1794650409000,
+      "tag": "0090_baseline_gap_loyalty_community",
+      "breakpoints": true
     }
   ]
 }

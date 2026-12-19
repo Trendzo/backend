@@ -10,6 +10,7 @@
 
 import { relations, sql } from 'drizzle-orm';
 import {
+  index,
   integer,
   jsonb,
   pgTable,
@@ -195,7 +196,9 @@ export const applicationMessagesRelations = relations(applicationMessages, ({ on
  * the retailer already has an account and signs in read-only, so they can appeal a
  * suspension/termination and the admin can respond in-band before lifting or upholding.
  */
-export const accountAppealMessages = pgTable('account_appeal_messages', {
+export const accountAppealMessages = pgTable(
+  'account_appeal_messages',
+  {
   id: text('id').primaryKey(),
   storeId: text('store_id')
     .notNull()
@@ -206,7 +209,11 @@ export const accountAppealMessages = pgTable('account_appeal_messages', {
   body: text('body').notNull(),
   attachmentUrls: jsonb('attachment_urls').$type<string[]>(),
   at: timestamp('at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
-});
+  },
+  (t) => ({
+    storeIdx: index('account_appeal_messages_store_idx').on(t.storeId, t.at),
+  }),
+);
 
 export const accountAppealMessagesRelations = relations(accountAppealMessages, ({ one }) => ({
   store: one(retailerStores, {
