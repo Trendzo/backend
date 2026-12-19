@@ -4,7 +4,6 @@
  *
  * Caller responsibilities:
  *   - Resolve consumer, store, address, items.
- *   - Pick paymentOutcome (test surface; in real checkout this comes from the gateway).
  *
  * Inside the transaction we:
  *   1. Look up idempotency-key collision; if found, return the existing order.
@@ -47,13 +46,17 @@ import {
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
 import { ensureWallet } from '@/shared/wallet/ensure-wallet.js';
 import { createRazorpayOrder, isRazorpayActive, razorpayKeyId } from '@/shared/payments/razorpay.js';
-import { simulatedMoneyAllowed } from '@/shared/payments/simulation-guard.js';
+import {
+  simulatedCaptureAtPlacement,
+  simulatedMoneyAllowed,
+} from '@/shared/payments/simulation-guard.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { computeQuote, resolveWalletApplyPaise } from './compute-quote.js';
 import { generateDeliveryOtp, generatePickupCode } from './pickup-code.js';
 import { transitionOrder } from './transition.js';
 
-export type PaymentOutcome = 'succeeded' | 'failed' | 'pending';
+/** What placement can decide on its own. A gateway confirms or fails a payment later, never the caller. */
+export type PaymentOutcome = 'succeeded' | 'pending';
 
 export type PlaceOrderInput = {
   consumerId: string;
@@ -62,16 +65,6 @@ export type PlaceOrderInput = {
   items: Array<{ variantId: string; qty: number }>;
   deliveryMethod: 'express' | 'standard' | 'pickup' | 'try_and_buy';
   paymentMethod: 'upi' | 'card' | 'cod' | 'wallet' | 'gift_card';
-  /**
-   * ADMIN TEST SURFACE ONLY — `POST /admin/orders/test`, where an authenticated
-   * admin is deliberately simulating an outcome.
-   *
-   * Consumer checkout does NOT send this and cannot: the field was removed from
-   * its request schema. A payment's fate is decided here from the method, and
-   * confirmed by the gateway. Absent means `pending`, so anything this function
-   * does not explicitly know how to settle stays unpaid.
-   */
-  paymentOutcome?: PaymentOutcome | undefined;
   /** Required for non-pickup; pickup orders may omit. */
   addressId?: string | undefined;
   couponCode?: string | undefined;
@@ -569,7 +562,7 @@ export async function placeOrder(
      * still has no way to influence whether a payment counts as received.
      */
     const isMockCardCharge =
-      isConsumerCardCharge && !isRazorpayActive() && simulatedMoneyAllowed();
+      isConsumerCardCharge && !isRazorpayActive() && simulatedCaptureAtPlacement();
     /**
      * The server decides. Nothing a caller says can mark money as received.
      *
@@ -577,10 +570,9 @@ export async function placeOrder(
      *   because the wallet debit above is the real movement of money.
      * - COD → pending until cash is collected at the door/counter.
      * - Gateway → pending until Razorpay's signed callback verifies capture.
-     * - Anything else → `input.paymentOutcome` only reaches here from the admin
-     *   test endpoint; for every other caller it is undefined and falls to
-     *   'pending'. It used to default to 'succeeded', which meant an unknown or
-     *   unimplemented payment method confirmed the order having collected nothing.
+     * - Anything else stays 'pending'. It used to default to 'succeeded', which meant an
+     *   unknown or unimplemented payment method confirmed the order having collected
+     *   nothing. A gateway confirms or fails a payment later; the caller never does.
      */
     const effectiveOutcome: PaymentOutcome =
       amountChargedPaise === 0
@@ -589,12 +581,10 @@ export async function placeOrder(
           ? 'pending'
           : isMockCardCharge
             ? 'succeeded'
-            : (input.paymentOutcome ?? 'pending');
+            : 'pending';
     const paymentId = newId(IdPrefix.Payment);
     const settledAt =
-      effectiveOutcome === 'succeeded' || effectiveOutcome === 'failed'
-        ? new Date()
-        : null;
+      effectiveOutcome === 'succeeded' ? new Date() : null;
     await tx.insert(payments).values({
       id: paymentId,
       orderId,
@@ -718,16 +708,6 @@ export async function placeOrder(
     const { dispatchOrder } = await import('./routing.js');
     await dispatchOrder(placed.orderId);
     finalStatus = 'routing';
-  } else if (placed.effectiveOutcome === 'failed') {
-    await transitionOrder(database, {
-      orderId: placed.orderId,
-      toStatus: 'payment_failed',
-      actorType: 'system',
-      actorId: 'system',
-      reason: 'payment_failed',
-      metadata: { paymentId: placed.paymentId },
-    });
-    finalStatus = 'payment_failed';
   } else {
     // pending — no transition; placement itself is the initial record (no row in
     // order_transitions for the initial 'pending' state — fromStatus would be null).

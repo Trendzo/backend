@@ -10,7 +10,6 @@ import {
   consumerFlags,
   consumers,
   giftCards,
-  retailerStores,
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
@@ -32,7 +31,6 @@ import type {
   LiftBanBody,
   ListBansQuery,
   ListQuery,
-  MintTestBody,
   ResolveFlagBody,
   SuspendBody,
   UnsuspendBody,
@@ -394,58 +392,4 @@ export async function createConsumer(input: {
     requestId: input.requestId,
   });
   return ok({ id, email: body.email, phone: body.phone, name: body.name });
-}
-
-export async function mintTestConsumer(input: { body: z.infer<typeof MintTestBody> }) {
-  const body = input.body as { legalName?: string; storeId?: string };
-  const slug = newId(IdPrefix.Consumer).slice(4, 12);
-  const name = body.legalName?.trim() || `Test Consumer ${slug}`;
-  const email = `test-${slug}@closetx.test`;
-  const phone = `+91${Math.floor(7000000000 + Math.random() * 999999999)}`;
-  const passwordHash = await hashPassword('TestPass!1');
-
-  let stateCode = '27';
-  let lat = 19.076;
-  let lng = 72.8777;
-  const city = 'Mumbai';
-  const pincode = '400001';
-  if (body.storeId) {
-    const store = await db.query.retailerStores.findFirst({
-      where: eq(retailerStores.id, body.storeId),
-    });
-    if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
-    stateCode = store.stateCode;
-    lat = store.lat;
-    lng = store.lng;
-  }
-
-  const consumerId = newId(IdPrefix.Consumer);
-  await db.insert(consumers).values({
-    id: consumerId,
-    email,
-    phone,
-    name,
-    passwordHash,
-    referralCode: referralCodeFor(consumerId),
-  });
-
-  const addressId = newId(IdPrefix.Address);
-  await db.insert(addresses).values({
-    id: addressId,
-    consumerId,
-    label: 'home',
-    line1: 'Test Address Line 1',
-    line2: null,
-    city,
-    pincode,
-    stateCode,
-    lat,
-    lng,
-    isDefault: true,
-  });
-
-  return ok({
-    consumer: { id: consumerId, email, phone, name },
-    addressId,
-  });
 }

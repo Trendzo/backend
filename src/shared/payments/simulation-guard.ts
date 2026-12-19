@@ -1,25 +1,41 @@
 /**
- * Simulated money movement is a DEV/TEST affordance. It must never happen in production.
+ * Simulated money movement is a TEST affordance. It must never happen in production.
  *
  * Two paths used to fall into a fabricated success purely because the gateway was
- * inactive: a consumer card/UPI charge at placement (`isMockCardCharge`) and a refund
- * disbursement whose source ref was not a `pay_…` id (every COD refund). Both were
- * gated on `isRazorpayActive()` alone, so a production deploy with the Razorpay env
+ * inactive: a consumer card/UPI charge at placement and a refund disbursement whose source
+ * ref was not a `pay_…` id (every COD refund). A production deploy with the Razorpay env
  * unset shipped orders for free and told customers their COD refund was complete.
  *
- * The gate is `NODE_ENV`, deliberately — NOT `isRazorpayActive()`. The test suite
- * blanks the Razorpay env on purpose (`vitest.config.ts`) so the mock gateway drives
- * every money path; gating on the gateway would have disabled the whole suite.
+ * The capability is now INJECTED, not derived from an environment variable: it is off
+ * unless something calls `enableMoneySimulation()`, and only the vitest setup file
+ * (test/setup.ts) does. Nothing in `src/` calls it, so no environment, however
+ * misconfigured, can switch simulated money on. (Production additionally refuses to boot
+ * without the real gateway: config/production-readiness.ts.)
  *
- * Mirrors the existing prod-only precedent in `razorpay.ts`, where a missing webhook
- * secret fails closed in production and is skipped in dev/test.
+ *  - 'immediate': the checkout "captures" at placement, like a gateway that confirms
+ *                 synchronously. The suite default, so most flows stay one request.
+ *  - 'deferred':  the order is born `pending` and waits for a capture, like Razorpay. For
+ *                 tests of the awaiting-payment state (stale-pending sweep, verify, webhook).
  */
-import { env } from '@/config/env.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 
+export type SimulationMode = 'immediate' | 'deferred';
+
+let mode: SimulationMode | null = null;
+
+/** Test setup only. */
+export function enableMoneySimulation(next: SimulationMode = 'immediate'): void {
+  mode = next;
+}
+
 export function simulatedMoneyAllowed(): boolean {
-  return env.NODE_ENV !== 'production';
+  return mode !== null;
+}
+
+/** True when a simulated checkout should settle inside the placement request. */
+export function simulatedCaptureAtPlacement(): boolean {
+  return mode === 'immediate';
 }
 
 /**

@@ -49,25 +49,7 @@ describe('PAY-F1: the webhook swallows handler failures', () => {
 describe('PAY-F1: abandonment sweep decides from OUR database only', () => {
   it('a pending UPI order past the abandon window is cancelled with no gateway lookup', async () => {
     const world = await createMoneyWorld(app);
-    // Consumer checkout simulates the capture when no Razorpay keys exist, so an unpaid
-    // order can only be seeded through the admin simulation endpoint (deleted in Phase 1;
-    // this test then moves to an injected gateway that withholds the capture).
-    const placed = await app.inject({
-      method: 'POST',
-      url: '/api/v1/admin/test-orders',
-      headers: auth(world.adminToken),
-      payload: {
-        storeId: world.storeId,
-        consumerId: world.consumerId,
-        items: [{ variantId: world.variantId, qty: 1 }],
-        deliveryMethod: 'standard',
-        paymentMethod: 'upi',
-        paymentOutcome: 'pending',
-        addressId: world.addressId,
-      },
-    });
-    expect(placed.statusCode, placed.body).toBe(200);
-    const orderId = JSON.parse(placed.body).data.orderId as string;
+    const { orderId } = await placeOrder(world, { awaitingPayment: true });
     expect((await orderRow(orderId)).status).toBe('pending');
     await db
       .update(orders)

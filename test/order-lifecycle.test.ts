@@ -45,6 +45,7 @@ import {
   variants,
 } from '@/db/schema/index.js';
 import { signAccessToken } from '@/shared/auth/jwt.js';
+import { enableMoneySimulation } from '@/shared/payments/simulation-guard.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { computeDriverCashTotals } from '@/shared/driver-cash/balance.js';
 import { openReturn } from '@/shared/returns/open-return.js';
@@ -105,35 +106,26 @@ async function orderRow(id: string) {
 async function placeOrder(opts: {
   deliveryMethod: 'express' | 'standard' | 'pickup' | 'try_and_buy';
   paymentMethod: 'upi' | 'cod';
-  paymentOutcome?: 'succeeded' | 'failed' | 'pending';
+  /** Leave the UPI payment awaiting the gateway (the order stays 'pending'), like Razorpay before capture. */
+  awaitingPayment?: boolean;
   applyWallet?: boolean;
 }) {
   const isPickup = opts.deliveryMethod === 'pickup';
-
-  // Consumer checkout no longer accepts `paymentOutcome` — the server alone decides
-  // whether money arrived, so a client cannot post itself a settled (or a pending)
-  // payment. Tests that need a specific outcome go through the admin simulation
-  // endpoint, which is the one surface where declaring one is legitimate.
-  if (opts.paymentOutcome) {
-    const admin = await app.inject({
-      method: 'POST',
-      url: '/api/v1/admin/test-orders',
-      headers: auth(adminToken),
-      payload: {
-        storeId,
-        consumerId,
-        items: [{ variantId, qty: 1 }],
-        deliveryMethod: opts.deliveryMethod,
-        paymentMethod: opts.paymentMethod,
-        paymentOutcome: opts.paymentOutcome,
-        ...(isPickup ? {} : { addressId }),
-        ...(opts.applyWallet !== undefined ? { applyWallet: opts.applyWallet } : {}),
-      },
-    });
-    expect(admin.statusCode).toBe(200);
-    return data(admin) as { orderId: string; status: string };
+  // The server alone decides whether money arrived; no caller can declare an outcome. The
+  // awaiting-payment state comes from the injected simulation mode, the way a real gateway
+  // leaves an order unpaid until its capture callback arrives.
+  if (opts.awaitingPayment) enableMoneySimulation('deferred');
+  try {
+    return await checkoutOnce(opts, isPickup);
+  } finally {
+    if (opts.awaitingPayment) enableMoneySimulation('immediate');
   }
+}
 
+async function checkoutOnce(
+  opts: { deliveryMethod: string; paymentMethod: string; applyWallet?: boolean },
+  isPickup: boolean,
+) {
   const res = await app.inject({
     method: 'POST',
     url: '/api/v1/consumer/checkout',
@@ -465,7 +457,6 @@ describe('WS1 — COD payment truth', () => {
     const { orderId, status } = await placeOrder({
       deliveryMethod: 'standard',
       paymentMethod: 'cod',
-      paymentOutcome: 'succeeded', // must be ignored for COD
     });
     expect(status).toBe('routing');
     let pay = await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) });
@@ -702,7 +693,7 @@ describe('WS2 — sweeps', () => {
     const stale = await placeOrder({
       deliveryMethod: 'standard',
       paymentMethod: 'upi',
-      paymentOutcome: 'pending',
+      awaitingPayment: true,
     });
     expect(stale.status).toBe('pending');
     await db
@@ -1840,7 +1831,7 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     const { orderId, status } = await placeOrder({
       deliveryMethod: 'standard',
       paymentMethod: 'upi',
-      paymentOutcome: 'pending', // simulates the two-phase "awaiting Checkout" state
+      awaitingPayment: true, // the two-phase "awaiting Checkout" state
     });
     expect(status).toBe('pending');
     const gwOrder = `order_test_${Date.now()}`;
@@ -1881,7 +1872,7 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     const { orderId } = await placeOrder({
       deliveryMethod: 'standard',
       paymentMethod: 'upi',
-      paymentOutcome: 'pending',
+      awaitingPayment: true,
     });
     const gwOrder = `order_testfail_${Date.now()}`;
     await db

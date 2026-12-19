@@ -1,9 +1,9 @@
 /**
- * Admin order management. Test-order placement, list, detail, cancellation.
+ * Admin order management: list, detail, cancellation, door and routing overrides.
  *
- * Test-order placement bypasses any real payment gateway — the admin chooses the
- * payment outcome on the form so the team can exercise the failure-retry chain
- * without integrating Razorpay yet.
+ * There is deliberately no way to place an order on a customer's behalf with an
+ * admin-declared payment outcome. Orders are placed by the consumer checkout; payment is
+ * confirmed only by the gateway.
  */
 import { and, asc, desc, eq, inArray, lt, ne, sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
@@ -26,11 +26,9 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
-import { newId, IdPrefix } from '@/shared/ids.js';
 import { recordAudit } from '@/shared/audit.js';
 import { cancelOrder as cancelOrderShared } from '@/shared/orders/cancel.js';
 import { closeDoor, extendDoor, openDoor } from '@/shared/orders/door-visit.js';
-import { placeOrder } from '@/shared/orders/place-order.js';
 import { logTransitionMarker } from '@/shared/orders/transition.js';
 import { findExpiredAcceptances, rerouteOrder } from '@/shared/orders/routing.js';
 import { type OrderStatus, transitionsFrom } from '@/shared/orders/state-machine.js';
@@ -40,36 +38,9 @@ import type {
   DoorCloseBody,
   FeeOverrideBody,
   ListOrdersQuery,
-  PlaceTestOrderBody,
   RerouteBody,
 } from './orders.validators.js';
 import type { CancelRequestMarker } from './orders.types.js';
-
-export async function placeTestOrder(input: {
-  adminId: string;
-  body: z.infer<typeof PlaceTestOrderBody>;
-}) {
-  const { adminId, body } = input;
-  const idempotencyKey =
-    body.idempotencyKey ?? newId(IdPrefix.Order).replace(/^ord_/, 'ik_');
-  const result = await placeOrder(db, {
-    consumerId: body.consumerId,
-    storeId: body.storeId,
-    items: body.items,
-    deliveryMethod: body.deliveryMethod,
-    paymentMethod: body.paymentMethod,
-    paymentOutcome: body.paymentOutcome,
-    ...(body.addressId !== undefined && { addressId: body.addressId }),
-    ...(body.couponCode !== undefined && { couponCode: body.couponCode }),
-    ...(body.voucherCode !== undefined && { voucherCode: body.voucherCode }),
-    ...(body.pointsToRedeem !== undefined && { pointsToRedeem: body.pointsToRedeem }),
-    ...(body.applyWallet !== undefined && { applyWallet: body.applyWallet }),
-    idempotencyKey,
-    placedByActorType: 'admin',
-    placedByActorId: adminId,
-  });
-  return ok(result);
-}
 
 export async function listOrders(input: { query: z.infer<typeof ListOrdersQuery> }) {
   const { query } = input;

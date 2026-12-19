@@ -2,8 +2,7 @@
  * Money test kit: the shared scaffolding for every finance test (settlement, refunds,
  * invoicing, POS, wallet). It drives the REAL code paths: consumer checkout, retailer
  * order actions, the gateway-capture settler, the lifecycle sweeps. It never reaches for
- * a simulation endpoint or a QA backdoor, so a fix that removes either (the `1111` OTP,
- * `/admin/test-orders`) cannot break the tests that use this kit.
+ * a simulation endpoint or a QA backdoor (both are gone from the app).
  *
  *   createMoneyWorld(app)       admin + store(+owner, bank account) + consumer + variant
  *   placeOrder(world, opts)     consumer checkout; UPI orders are captured like Razorpay would
@@ -33,6 +32,7 @@ import {
 } from '@/db/schema/index.js';
 import { signAccessToken } from '@/shared/auth/jwt.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import { enableMoneySimulation } from '@/shared/payments/simulation-guard.js';
 import { sweepAutoCloseDelivered } from '@/shared/orders/lifecycle-sweeps.js';
 import { settleGatewayCapture } from '@/shared/payments/settle-gateway.js';
 
@@ -219,10 +219,13 @@ export type PlaceOptions = {
   paymentMethod?: 'upi' | 'cod';
   qty?: number;
   applyWallet?: boolean;
+  /** Withhold the capture: a UPI order stays 'pending', as with Razorpay before its callback. */
+  awaitingPayment?: boolean;
 };
 
 export async function placeOrder(world: MoneyWorld, opts: PlaceOptions = {}) {
   const paymentMethod = opts.paymentMethod ?? 'upi';
+  if (opts.awaitingPayment) enableMoneySimulation('deferred');
   const res = await world.app.inject({
     method: 'POST',
     url: '/api/v1/consumer/checkout',
@@ -236,11 +239,12 @@ export async function placeOrder(world: MoneyWorld, opts: PlaceOptions = {}) {
       ...(opts.applyWallet !== undefined ? { applyWallet: opts.applyWallet } : {}),
     },
   });
+  if (opts.awaitingPayment) enableMoneySimulation('immediate');
   expect(res.statusCode, res.body).toBe(200);
   const placed = data(res) as { orderId: string; status: string };
-  // Without Razorpay keys checkout simulates the capture itself; with them the order waits
-  // for the gateway, so settle it here exactly as the verify/webhook path would.
-  if (paymentMethod === 'upi') await captureGatewayPayment(placed.orderId);
+  // The injected simulation captures inside checkout; when a capture is still outstanding
+  // (a gateway order), settle it here exactly as the verify/webhook path would.
+  if (paymentMethod === 'upi' && !opts.awaitingPayment) await captureGatewayPayment(placed.orderId);
   return { orderId: placed.orderId, order: await orderRow(placed.orderId) };
 }
 

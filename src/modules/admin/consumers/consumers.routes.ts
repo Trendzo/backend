@@ -15,7 +15,6 @@ import {
   LiftBanBody,
   ListBansQuery,
   ListQuery,
-  MintTestBody,
   ResolveFlagBody,
   SuspendBody,
   UnsuspendBody,
@@ -195,15 +194,6 @@ const adminConsumersRoutes: FastifyPluginAsyncZod = async (app) => {
     },
     async (req) =>
       ctrl.createConsumer({ body: req.body, auth: getAuth(req), requestId: req.id }),
-  );
-
-  app.post(
-    '/test',
-    {
-      preHandler: requirePermission('simulate.run'),
-      schema: { body: MintTestBody },
-    },
-    async (req) => ctrl.mintTestConsumer({ body: req.body }),
   );
 };
 

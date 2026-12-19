@@ -76,6 +76,38 @@ describe('PAY-F11: the delivery OTP is the only proof of handover (backdoors rem
   });
 });
 
+describe('PAY-F12: no simulated-money endpoints in the runtime app', () => {
+  it('there is no admin route that places an order with a declared payment outcome', async () => {
+    const world = await createMoneyWorld(app);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/test-orders',
+      headers: auth(world.adminToken),
+      payload: {
+        storeId: world.storeId,
+        consumerId: world.consumerId,
+        items: [{ variantId: world.variantId, qty: 1 }],
+        deliveryMethod: 'standard',
+        paymentMethod: 'upi',
+        paymentOutcome: 'succeeded',
+        addressId: world.addressId,
+      },
+    });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('there is no admin route that mints a test consumer', async () => {
+    const world = await createMoneyWorld(app);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/consumers/test',
+      headers: auth(world.adminToken),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(404);
+  });
+});
+
 describe('LED-F5: COD collection is not reconciled with what was due', () => {
   async function codOrderWithDriver(world: MoneyWorld) {
     const driverId = newId(IdPrefix.Driver);
