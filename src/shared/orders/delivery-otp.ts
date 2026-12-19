@@ -1,45 +1,47 @@
 /**
- * The consumer's delivery OTP — one implementation, one policy.
+ * The consumer's delivery OTP and the reverse-pickup collect OTP — one implementation, one
+ * policy: the stored code is the ONLY accepted proof.
  *
- * This check used to live only inside the driver deliveries controller, so the
- * retailer's `mark-delivered` route (and its door-close twin) could push an order to
- * `delivered` with an empty request body and no proof of handover at all. Every path
- * that claims goods reached the customer now calls the same assertion.
+ * There is no QA code and no "legacy order, accept anything" path. Both existed (a `1111`
+ * accepted outside production, and an order with no stored OTP accepting any value) and
+ * made the proof of handover — which releases payment and stock — decorative. Orders that
+ * pre-dated delivery OTPs were given a real one by migration 0092; every new non-pickup
+ * order mints one at placement, so a missing code now means "cannot be delivered", never
+ * "anything goes". Pickup orders never reach these checks (they use the pickup code).
  *
- * The reverse-pickup COLLECT OTP is deliberately separate — different secret,
- * different door, different actor.
+ * The reverse-pickup COLLECT OTP is a different secret for a different door and actor; it
+ * shares only this comparison.
  */
-import { env } from '@/config/env.js';
+import { timingSafeEqual } from 'node:crypto';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 
-/**
- * QA backdoor: accepted as the consumer delivery OTP so QA can deliver without the
- * real code. Gated to non-production — in production the real crypto OTP is the ONLY
- * accepted value.
- */
-export const TEST_DELIVERY_OTP = '1111';
-const ALLOW_TEST_OTP = env.NODE_ENV !== 'production';
-
-export function deliveryOtpAccepted(
-  orderOtp: string | null,
+/** True only when `expected` is a real stored code and `submitted` is exactly it. */
+export function otpMatches(
+  expected: string | null | undefined,
   submitted: string | undefined,
 ): boolean {
-  if (!orderOtp) return true; // legacy orders minted before delivery OTPs existed
-  if (submitted === orderOtp) return true;
-  return ALLOW_TEST_OTP && submitted === TEST_DELIVERY_OTP;
+  if (!expected || submitted === undefined) return false;
+  const a = Buffer.from(expected);
+  const b = Buffer.from(submitted);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/**
- * Throw 403 unless the submitted OTP proves handover. Returns whether a real OTP was
- * actually verified, so the caller can record `otpVerified:false` on the legacy rows
- * that carry no OTP and audit can find them later.
- */
+/** Throw 403 unless `submitted` is the order's delivery OTP. */
 export function assertDeliveryOtp(
   order: { deliveryOtp: string | null },
   submitted: string | undefined,
-): boolean {
-  if (!deliveryOtpAccepted(order.deliveryOtp, submitted)) {
-    throw new AppError(403, ErrorCode.ValidationError, 'Invalid delivery OTP');
+): void {
+  if (!otpMatches(order.deliveryOtp, submitted)) {
+    throw new AppError(403, ErrorCode.ValidationError, 'Delivery OTP missing or incorrect');
   }
-  return order.deliveryOtp !== null;
+}
+
+/** Throw 403 unless `submitted` is the reverse-pickup task's collect OTP. */
+export function assertCollectOtp(
+  task: { collectOtp: string | null },
+  submitted: string | undefined,
+): void {
+  if (!otpMatches(task.collectOtp, submitted)) {
+    throw new AppError(403, ErrorCode.ValidationError, 'Collection OTP missing or incorrect');
+  }
 }

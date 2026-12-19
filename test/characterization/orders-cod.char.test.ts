@@ -38,8 +38,8 @@ async function outForDelivery(world: MoneyWorld, orderId: string) {
   await retailerPost(world, orderId, 'depart');
 }
 
-describe('PAY-F11: delivery-OTP backdoors', () => {
-  it("'1111' delivers an order whose real OTP is something else (non-production)", async () => {
+describe('PAY-F11: the delivery OTP is the only proof of handover (backdoors removed)', () => {
+  it("'1111' no longer delivers an order whose real OTP is something else", async () => {
     const world = await createMoneyWorld(app);
     const { orderId } = await placeOrder(world, {});
     await outForDelivery(world, orderId);
@@ -47,38 +47,32 @@ describe('PAY-F11: delivery-OTP backdoors', () => {
     expect(real).toBeTruthy();
     expect(real).not.toBe('1111');
     const res = await retailerPost(world, orderId, 'mark-delivered', { otp: '1111' });
+    expect(res.statusCode).toBe(403);
+    expect((await orderRow(orderId)).status).toBe('out_for_delivery');
+  });
+
+  it('the real OTP still delivers', async () => {
+    const world = await createMoneyWorld(app);
+    const { orderId } = await placeOrder(world, {});
+    await outForDelivery(world, orderId);
+    const real = (await orderRow(orderId)).deliveryOtp!;
+    const res = await retailerPost(world, orderId, 'mark-delivered', { otp: real });
     expect(res.statusCode).toBe(200);
     expect((await orderRow(orderId)).status).toBe('delivered');
   });
 
-  it('an order with no stored OTP is delivered by ANY submitted value', async () => {
+  it('an order with no stored OTP cannot be delivered by ANY submitted value', async () => {
     const world = await createMoneyWorld(app);
     const { orderId } = await placeOrder(world, {});
     await outForDelivery(world, orderId);
     await db.update(orders).set({ deliveryOtp: null }).where(eq(orders.id, orderId));
-    const res = await retailerPost(world, orderId, 'mark-delivered', { otp: 'wxyz' });
-    expect(res.statusCode).toBe(200);
-  });
-});
-
-describe('PAY-F12: simulated-money endpoint lives in the runtime app', () => {
-  it('POST /admin/test-orders places an order with an admin-declared payment outcome', async () => {
-    const world = await createMoneyWorld(app);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/admin/test-orders',
-      headers: auth(world.adminToken),
-      payload: {
-        storeId: world.storeId,
-        consumerId: world.consumerId,
-        items: [{ variantId: world.variantId, qty: 1 }],
-        deliveryMethod: 'standard',
-        paymentMethod: 'upi',
-        paymentOutcome: 'succeeded',
-        addressId: world.addressId,
-      },
-    });
-    expect(res.statusCode).toBe(200);
+    for (const otp of ['wxyz', '1111', 'null', '000000']) {
+      const res = await retailerPost(world, orderId, 'mark-delivered', { otp });
+      expect(res.statusCode).toBe(403);
+    }
+    // And with no OTP in the body at all the request is invalid before it gets that far.
+    expect((await retailerPost(world, orderId, 'mark-delivered', {})).statusCode).toBe(422);
+    expect((await orderRow(orderId)).status).toBe('out_for_delivery');
   });
 });
 

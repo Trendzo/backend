@@ -182,6 +182,11 @@ const driverPost = (token: string, path: string, payload?: unknown) =>
     ...(payload !== undefined ? { payload } : { payload: {} }),
   });
 
+/** The real codes the consumer would read out. There is no QA code: tests read the stored one. */
+const otpOf = async (orderId: string) => (await orderRow(orderId)).deliveryOtp!;
+const collectOtpOf = async (taskId: string) =>
+  (await db.query.reversePickups.findFirst({ where: eq(reversePickups.id, taskId) }))!.collectOtp;
+
 /** accept → pack, then a driver claims the offer and the store verifies the code. */
 async function packAndPickUp(orderId: string) {
   expect((await retailerPost(`/${orderId}/accept`)).statusCode).toBe(200);
@@ -469,7 +474,7 @@ describe('WS1 — COD payment truth', () => {
 
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
-    const deliver = await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: '1111' });
+    const deliver = await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: await otpOf(orderId) });
     expect(deliver.statusCode).toBe(200);
 
     const order = await orderRow(orderId);
@@ -543,12 +548,16 @@ describe('WS1 — door-return refund on arrival', () => {
     const { orderId } = await placeOrder({ deliveryMethod: 'try_and_buy', paymentMethod: 'upi' });
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
-    // OTP now proves handover at door/open (start of the window). No OTP → 403.
+    // OTP now proves handover at door/open (start of the window). No OTP → 403, and the old
+    // QA code is no longer a substitute.
     expect(
       (await driverPost(driverToken, `/deliveries/${orderId}/door/open`)).statusCode,
     ).toBe(403);
     expect(
       (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: '1111' })).statusCode,
+    ).toBe(403);
+    expect(
+      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     // Explicit all-at-once close still works (no OTP here anymore).
@@ -592,7 +601,7 @@ describe('WS1 — standard return restock', () => {
     expect((await retailerPost(`/${orderId}/pack`)).statusCode).toBe(200);
     expect((await retailerPost(`/${orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' })).statusCode).toBe(200);
     expect((await retailerPost(`/${orderId}/depart`)).statusCode).toBe(200);
-    expect((await retailerPost(`/${orderId}/mark-delivered`, { otp: '1111' })).statusCode).toBe(200);
+    expect((await retailerPost(`/${orderId}/mark-delivered`, { otp: await otpOf(orderId) })).statusCode).toBe(200);
     const afterDeliver = await variantRow();
 
     const open = await app.inject({
@@ -657,7 +666,7 @@ describe('WS2 — sweeps', () => {
     await retailerPost(`/${a.orderId}/pack`);
     await retailerPost(`/${a.orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' });
     await retailerPost(`/${a.orderId}/depart`);
-    await retailerPost(`/${a.orderId}/mark-delivered`, { otp: '1111' });
+    await retailerPost(`/${a.orderId}/mark-delivered`, { otp: await otpOf(a.orderId) });
     await db
       .update(orders)
       .set({ deliveredAt: new Date(Date.now() - 8 * 86_400_000) })
@@ -669,7 +678,7 @@ describe('WS2 — sweeps', () => {
     await retailerPost(`/${b.orderId}/pack`);
     await retailerPost(`/${b.orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' });
     await retailerPost(`/${b.orderId}/depart`);
-    await retailerPost(`/${b.orderId}/mark-delivered`, { otp: '1111' });
+    await retailerPost(`/${b.orderId}/mark-delivered`, { otp: await otpOf(b.orderId) });
     const bItem = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, b.orderId) });
     await app.inject({
       method: 'POST',
@@ -724,7 +733,7 @@ describe('WS2 — sweeps', () => {
     await retailerPost(`/${orderId}/pack`);
     await retailerPost(`/${orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' });
     await retailerPost(`/${orderId}/depart`);
-    await retailerPost(`/${orderId}/mark-delivered`, { otp: '1111' });
+    await retailerPost(`/${orderId}/mark-delivered`, { otp: await otpOf(orderId) });
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     const open = await app.inject({
       method: 'POST',
@@ -763,7 +772,7 @@ describe('WS2 — sweeps', () => {
     await retailerPost(`/${orderId}/pack`);
     await retailerPost(`/${orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' });
     await retailerPost(`/${orderId}/depart`);
-    await retailerPost(`/${orderId}/mark-delivered`, { otp: '1111' });
+    await retailerPost(`/${orderId}/mark-delivered`, { otp: await otpOf(orderId) });
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     const rid = newId(IdPrefix.Return);
     await db.insert(returns).values({
@@ -870,7 +879,7 @@ describe('WS3 — reverse pickup', () => {
     await packAndPickUp(rpOrderId);
     expect((await driverPost(driverToken, `/deliveries/${rpOrderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${rpOrderId}/deliver`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${rpOrderId}/deliver`, { otp: await otpOf(rpOrderId) })).statusCode,
     ).toBe(200);
 
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, rpOrderId) });
@@ -920,7 +929,7 @@ describe('WS3 — reverse pickup', () => {
     const winnerToken = task!.assignedDriverId === driverId ? driverToken : driver2Token;
 
     const collect = await driverPost(winnerToken, `/reverse-pickups/${rpTaskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(rpTaskId),
       photos: ['https://example.com/proof.jpg'],
     });
     expect(collect.statusCode).toBe(200);
@@ -975,7 +984,7 @@ describe('WS4 — COD cash refund rail', () => {
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const pay = await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) });
     expect(pay!.status).toBe('succeeded');
@@ -1010,16 +1019,24 @@ describe('WS4 — COD cash refund rail', () => {
 
     expect((await driverPost(driver3Token, `/reverse-pickups/${taskId}/accept`)).statusCode).toBe(200);
 
+    // The old QA code is not a way in: the stored collect OTP is the only proof.
+    const qaCode = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
+      otp: '1111',
+      photos: ['https://example.com/a.jpg'],
+      cashHandedPaise: due,
+    });
+    expect(qaCode.statusCode).toBe(403);
+
     // Omitting the amount is refused — the driver must consciously hand the money over.
     const noCash = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(taskId),
       photos: ['https://example.com/a.jpg'],
     });
     expect(noCash.statusCode).toBe(422);
 
     // A driver-chosen figure is refused too: that would be a skimming surface.
     const wrongCash = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(taskId),
       photos: ['https://example.com/a.jpg'],
       cashHandedPaise: due - 100,
     });
@@ -1034,7 +1051,7 @@ describe('WS4 — COD cash refund rail', () => {
     ).toBeFalsy();
 
     const okCollect = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(taskId),
       photos: ['https://example.com/a.jpg'],
       cashHandedPaise: due,
     });
@@ -1061,7 +1078,7 @@ describe('WS4 — COD cash refund rail', () => {
 
     // A replayed collect cannot pay twice.
     const replay = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(taskId),
       photos: ['https://example.com/a.jpg'],
       cashHandedPaise: due,
     });
@@ -1283,7 +1300,7 @@ describe('WS5 — returns cannot double-refund, and cannot silently strand', () 
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     return { orderId, orderItemId: item!.id };
@@ -1371,7 +1388,7 @@ describe('WS5 — returns cannot double-refund, and cannot silently strand', () 
     expect(
       (
         await driverPost(driver2Token, `/reverse-pickups/${taskId}/collect`, {
-          otp: '1111',
+          otp: await collectOtpOf(taskId),
           photos: ['https://example.com/b.jpg'],
         })
       ).statusCode,
@@ -1402,7 +1419,7 @@ describe('WS5 — returns cannot double-refund, and cannot silently strand', () 
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const items = await db.query.orderItems.findMany({ where: eq(orderItems.orderId, orderId) });
     const close = await driverPost(driverToken, `/deliveries/${orderId}/door/close`, {
@@ -2275,7 +2292,7 @@ describe('WS-door — customer-driven try-on decisions', () => {
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     return { orderId, itemId: item!.id };
@@ -2393,8 +2410,18 @@ describe('WS-door — customer-driven try-on decisions', () => {
     const { orderId } = await placeOrder({ deliveryMethod: 'standard', paymentMethod: 'upi' });
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
-    const open = await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: '1111' });
+    const open = await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: await otpOf(orderId) });
     expect(open.statusCode).toBe(409); // only try_and_buy has a try-on window
+  });
+
+  it('a driver cannot complete a delivery with the retired QA code or on an order with no OTP', async () => {
+    const { orderId } = await placeOrder({ deliveryMethod: 'standard', paymentMethod: 'upi' });
+    await packAndPickUp(orderId);
+    expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
+    expect((await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: '1111' })).statusCode).toBe(403);
+    await db.update(orders).set({ deliveryOtp: null }).where(eq(orders.id, orderId));
+    expect((await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: 'anything' })).statusCode).toBe(403);
+    expect((await orderRow(orderId)).status).toBe('out_for_delivery');
   });
 
   it('the expiry sweep closes an untouched window to delivered AND pays the driver', async () => {

@@ -617,7 +617,7 @@ export async function markDelivered(input: {
     );
   }
   // Same proof the driver path demands: the consumer's delivery OTP.
-  const otpVerified = assertDeliveryOtp(order, input.body.otp);
+  assertDeliveryOtp(order, input.body.otp);
 
   const result = await db.transaction(async (tx) => {
     const items = await tx
@@ -660,9 +660,6 @@ export async function markDelivered(input: {
     reason: 'delivery_confirmed',
     metadata: {
       attemptNumber: result.nextAttempt,
-      // false only for legacy orders minted before delivery OTPs existed — recorded so
-      // an audit can find the handovers that carry no cryptographic proof.
-      otpVerified,
       ...(input.auth.impersonating
         ? { impersonatingAdminSessionId: input.auth.impersonating.sessionId }
         : {}),

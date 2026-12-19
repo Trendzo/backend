@@ -7,11 +7,11 @@
  */
 import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import type { z } from 'zod';
-import { env } from '@/config/env.js';
 import { db } from '@/db/client.js';
 import { deliveryAgents, deliveryAttempts, orderItems, orders, variants } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { assertDeliveryOtp } from '@/shared/orders/delivery-otp.js';
 import { transitionOrder } from '@/shared/orders/transition.js';
 import { arriveOrderAtStore } from '@/shared/orders/arrive-at-store.js';
 import { settleCodPaymentOnDelivery } from '@/shared/payments/settle-cod.js';
@@ -65,17 +65,6 @@ async function loadAssignedOrder(orderId: string, driverId: string) {
 
 function actorOf(auth: Auth): { type: 'delivery_agent'; id: string } {
   return { type: 'delivery_agent', id: auth.sub };
-}
-
-// QA test backdoor: '1111' is accepted as the consumer delivery OTP so QA can close
-// doors / deliver without the real code. Gated to non-production — in production the
-// real crypto OTP is the ONLY accepted value.
-const TEST_DELIVERY_OTP = '1111';
-const ALLOW_TEST_OTP = env.NODE_ENV !== 'production';
-function otpOk(orderOtp: string | null, submitted: string | undefined): boolean {
-  if (!orderOtp) return true; // legacy orders with no OTP
-  if (submitted === orderOtp) return true;
-  return ALLOW_TEST_OTP && submitted === TEST_DELIVERY_OTP;
 }
 
 // `packed` is included so an assigned driver sees the order as "ready for pickup" and
@@ -185,9 +174,7 @@ export async function depart(input: { auth: Auth; id: string }) {
 export async function deliver(input: { auth: Auth; id: string; body: z.infer<typeof DeliverBody> }) {
   const driverId = await getDriverId(input.auth);
   const order = await loadAssignedOrder(input.id, driverId);
-  if (!otpOk(order.deliveryOtp, input.body.otp)) {
-    throw new AppError(403, ErrorCode.ValidationError, 'Delivery OTP missing or incorrect');
-  }
+  assertDeliveryOtp(order, input.body.otp);
 
   const result = await db.transaction(async (tx) => {
     const items = await tx
@@ -251,9 +238,7 @@ export async function deliver(input: { auth: Auth; id: string; body: z.infer<typ
 export async function doorOpen(input: { auth: Auth; id: string; body: z.infer<typeof DoorOpenBody> }) {
   const driverId = await getDriverId(input.auth);
   const order = await loadAssignedOrder(input.id, driverId);
-  if (!otpOk(order.deliveryOtp, input.body.otp)) {
-    throw new AppError(403, ErrorCode.ValidationError, 'Delivery OTP missing or incorrect');
-  }
+  assertDeliveryOtp(order, input.body.otp);
   const r = await openDoor(db, input.id, actorOf(input.auth));
   // Tell the customer their try-on window is live.
   void pushConsumer(order.consumerId, {
