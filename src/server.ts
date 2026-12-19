@@ -1,8 +1,13 @@
 import { buildApp } from './app.js';
 import { env } from './config/env.js';
+import { assertProductionReady } from './config/production-readiness.js';
 import { pool } from './db/client.js';
 import { startBackgroundJobs } from './background-jobs.js';
 import { closeCrmDb } from './crm/db/client.js';
+
+// Before anything is built or listening: a production box with no payment gateway must
+// fail its health check, not take orders it cannot be paid for.
+assertProductionReady(env);
 
 const app = buildApp();
 
