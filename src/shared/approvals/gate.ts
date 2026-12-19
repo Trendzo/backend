@@ -30,7 +30,9 @@ export type GateInput = {
 };
 
 export async function gateMoneyAction(tx: Executor, input: GateInput): Promise<void> {
-  const outcome = input.approval ? await requireApproval(tx, input.approval) : null;
+  const outcome = input.approval
+    ? await requireApproval(tx, { ...input.approval, requestedBy: input.auth.sub })
+    : null;
   await recordAudit(
     {
       actor: input.auth,

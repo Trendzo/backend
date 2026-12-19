@@ -11,7 +11,7 @@
  * PDF render happens AFTER the issuance txn commits — render failures only leave pdfUrl=null
  * and never block the invoice row itself. A retry job can backfill.
  */
-import { documentPdfLocation } from './document-url.js';
+import { documentPdfLocation, documentPdfUrl } from './document-url.js';
 import { and, eq } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import {
@@ -64,7 +64,7 @@ export async function issueInvoiceForOrder(input: {
           invoiceId: existing.id,
           invoiceNumber: existing.invoiceNumber,
           alreadyExisted: true,
-          pdfUrl: existing.pdfUrl,
+          pdfUrl: await documentPdfUrl(existing),
         };
       }
     }
@@ -89,7 +89,7 @@ export async function issueInvoiceForOrder(input: {
           invoiceId: match.id,
           invoiceNumber: match.invoiceNumber,
           alreadyExisted: true,
-          pdfUrl: match.pdfUrl,
+          pdfUrl: await documentPdfUrl(match),
         };
       }
     }
@@ -371,7 +371,7 @@ export async function issueCreditNoteForRefund(input: {
         creditNoteId: existing.id,
         creditNoteNumber: existing.creditNoteNumber,
         alreadyExisted: true,
-        pdfUrl: existing.pdfUrl,
+        pdfUrl: await documentPdfUrl(existing),
       };
     }
 

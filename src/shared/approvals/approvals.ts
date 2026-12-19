@@ -14,6 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import { and, eq, inArray, sql } from 'drizzle-orm';
+import { db } from '@/db/client.js';
 import { moneyApprovals } from '@/db/schema/index.js';
 import { readConfigNumber } from '@/shared/config/read.js';
 import { casStatus, tryCasStatus } from '@/shared/db/cas.js';
@@ -163,6 +164,12 @@ export type RequireApprovalInput = {
   approvalId?: string | undefined;
   /** Required below the threshold (a single admin acting alone must say why). */
   reason?: string | undefined;
+  /**
+   * The acting admin. When given and no approval was presented above the threshold, the request
+   * for a second admin's approval is opened right away (on its own connection, so it survives
+   * this transaction rolling back) and its id is returned in the error.
+   */
+  requestedBy?: string | undefined;
 };
 
 export type ApprovalOutcome =
@@ -183,10 +190,26 @@ export async function requireApproval(
   }
 
   if (!input.approvalId) {
+    if (!input.requestedBy) {
+      throw new AppError(
+        403,
+        ErrorCode.ApprovalRequired,
+        `This action needs a second admin's approval (amount is at or above the ${input.kind} threshold)`,
+      );
+    }
+    const opened = await requestApproval(db, {
+      kind: input.kind,
+      subjectId: input.subjectId,
+      payload: input.payload,
+      amountPaise: input.amountPaise,
+      requestedBy: input.requestedBy,
+      reason: input.reason?.trim() || `Needs second-admin approval: ${input.kind}`,
+    });
     throw new AppError(
       403,
       ErrorCode.ApprovalRequired,
-      `This action needs a second admin's approval (amount is at or above the ${input.kind} threshold)`,
+      `This action needs a second admin's approval. Approval ${opened.id} has been requested: once another admin approves it, repeat the action with that approval id.`,
+      { approvalId: opened.id },
     );
   }
   const [row] = await exec

@@ -460,6 +460,7 @@ export const postPayoutRecoveries = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (t) => ({
+    refundUniq: uniqueIndex('post_payout_recoveries_refund_uniq').on(t.refundId),
     storeStatusIdx: index('post_payout_recoveries_store_status_idx').on(t.storeId, t.status),
   }),
 );

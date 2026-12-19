@@ -18,12 +18,22 @@ import {
   refunds,
   returns,
 } from '@/db/schema/index.js';
+import type { db } from '@/db/client.js';
 import type { Executor } from '@/shared/db/executor.js';
 import { newId } from '@/shared/ids.js';
 import { loadSettlementOrders, readSettlementRules } from './load.js';
 import { computeOrderSettlement } from './order-settlement.js';
 
 export async function planRecoveryForRefund(
+  executor: Pick<typeof db, 'transaction'>,
+  refundId: string,
+): Promise<{ recoveryId: string | null; debitPaise: number }> {
+  // Always inside a transaction: the per-order advisory lock below only holds while one is open
+  // (on a bare pooled connection it would be released the moment the statement returned).
+  return executor.transaction((tx) => planInTransaction(tx, refundId));
+}
+
+async function planInTransaction(
   exec: Executor,
   refundId: string,
 ): Promise<{ recoveryId: string | null; debitPaise: number }> {
@@ -53,8 +63,12 @@ export async function planRecoveryForRefund(
     owed = Number(claim.netPaise) - fresh.netPaise;
   } else {
     // A legacy payout paid the whole grand total and its per-order figures are unknown:
-    // everything refunded since comes back.
-    owed = refund.totalRefundPaise;
+    // everything refunded on the order comes back (not only this refund).
+    const [refunded] = await exec
+      .select({ total: sql<string>`coalesce(sum(${refunds.totalRefundPaise}), 0)` })
+      .from(refunds)
+      .where(and(eq(refunds.orderId, orderId), eq(refunds.status, 'succeeded')));
+    owed = Number(refunded?.total ?? 0);
   }
 
   // Money already taken from the store for this order through a dispute decision.
@@ -93,7 +107,9 @@ export async function planRecoveryForRefund(
   if (debit <= 0) return { recoveryId: null, debitPaise: 0 };
 
   const id = newId('prc');
-  await exec.insert(postPayoutRecoveries).values({
+  const [inserted] = await exec
+    .insert(postPayoutRecoveries)
+    .values({
     id,
     refundId,
     orderId,
@@ -102,6 +118,9 @@ export async function planRecoveryForRefund(
     plannedDebitPaise: debit,
     reason: `Refund ${refundId} after the order was paid in payout ${claim.payoutId}`,
     scheduledFor: new Date(),
-  });
-  return { recoveryId: id, debitPaise: debit };
+  })
+    .onConflictDoNothing({ target: postPayoutRecoveries.refundId })
+    .returning({ id: postPayoutRecoveries.id });
+  // `UNIQUE(refund_id)` is the backstop: one refund is recovered at most once.
+  return inserted ? { recoveryId: inserted.id, debitPaise: debit } : { recoveryId: null, debitPaise: 0 };
 }

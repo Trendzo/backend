@@ -18,7 +18,7 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
-import { documentPdfLocation } from '@/shared/invoicing/document-url.js';
+import { documentPdfLocation, documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { composeNumber, currentFiscalYear, resolveNumberingRule, reserveNextSequence } from '@/shared/invoicing/numbering.js';
 import { renderInvoicePdf } from '@/shared/invoicing/pdf.js';
 
@@ -43,7 +43,7 @@ export async function issueCommissionInvoiceForOrder(input: {
         invoiceId: existing.id,
         invoiceNumber: existing.invoiceNumber,
         alreadyExisted: true,
-        pdfUrl: existing.pdfUrl,
+        pdfUrl: await documentPdfUrl(existing),
       };
     }
 
