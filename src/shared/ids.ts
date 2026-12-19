@@ -126,4 +126,7 @@ export const IdPrefix = {
   CmsThemePublication: 'cmstp',
   // Website Contact / Store-partner submissions
   WebsiteInquiry: 'inq',
+  // Finance foundations: transactional outbox + maker-checker approvals
+  MoneyJob: 'mjb',
+  MoneyApproval: 'mapr',
 } as const;

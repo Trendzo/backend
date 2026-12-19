@@ -743,3 +743,17 @@ export const paymentReconDiscrepancyKind = pgEnum('payment_recon_discrepancy_kin
 export const cmsGender = pgEnum('cms_gender', ['her', 'him', 'all']);
 export const cmsMediaKind = pgEnum('cms_media_kind', ['image', 'video']);
 
+
+// Transactional outbox for post-commit money work (shared/jobs/outbox.ts).
+export const moneyJobStatus = pgEnum('money_job_status', ['pending', 'running', 'succeeded', 'dead']);
+
+// Maker-checker approvals (shared/approvals). `consumed` = the approved action ran;
+// `withdrawn` = superseded by a newer request for the same subject.
+export const moneyApprovalStatus = pgEnum('money_approval_status', [
+  'pending',
+  'approved',
+  'rejected',
+  'expired',
+  'consumed',
+  'withdrawn',
+]);

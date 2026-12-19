@@ -1,7 +1,7 @@
 /**
  * Background loops started alongside the HTTP server: order acceptance-window
  * sweep, door-visit window sweep, the lifecycle sweeps (cancellations, refunds,
- * store pauses, notifications) and the bulk-mockup worker.
+ * store pauses, notifications), the money outbox worker and the bulk-mockup worker.
  *
  * They act on real orders and money, so a non-primary deployment (a mirror or
  * standby pointed at a copy of production data) must not run them:
@@ -18,6 +18,7 @@ import { runLifecycleSweeps } from './shared/orders/lifecycle-sweeps.js';
 import { processBulkMockupQueue } from './shared/bulk-mockups/worker.js';
 import { sweepGuestWorkspaces } from './shared/guest/sweep.js';
 import { withLeaderLock } from './shared/jobs/leader-lock.js';
+import { runDueJobs } from './shared/jobs/outbox.js';
 
 const ACCEPTANCE_SWEEP_INTERVAL_MS = 60_000;
 const DOOR_SWEEP_INTERVAL_MS = 60_000;
@@ -26,6 +27,9 @@ const LIFECYCLE_SWEEP_INTERVAL_MS = 60_000;
 // one at a time (re-entrancy-guarded), so an idle tick is cheap.
 const BULK_MOCKUP_INTERVAL_MS = 5_000;
 // Abandoned guest workspaces only age out over days; hourly is plenty.
+// The money outbox is the only executor of post-commit money work; due jobs are
+// near-real-time (a refund leg, an invoice), so poll fast. An idle tick is one cheap query.
+const MONEY_JOBS_INTERVAL_MS = 5_000;
 const GUEST_SWEEP_INTERVAL_MS = 60 * 60_000;
 
 type JobLogger = Pick<FastifyBaseLogger, 'info' | 'error'>;
@@ -79,6 +83,9 @@ export function startBackgroundJobs(
       },
       false,
     ),
+    every('money-jobs', MONEY_JOBS_INTERVAL_MS, () => runDueJobs(), (r) => {
+      if (r.claimed + r.reclaimed + r.dead > 0) log.info(r, 'money-jobs');
+    }),
     every('guest-sweep', GUEST_SWEEP_INTERVAL_MS, () => sweepGuestWorkspaces(db), (r) => {
       if (r.workspaces > 0) log.info(r, 'guest-sweep');
     }),

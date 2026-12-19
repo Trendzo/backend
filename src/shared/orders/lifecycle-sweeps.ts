@@ -40,13 +40,13 @@ import {
   orderTransitions,
   orders,
   payments,
-  platformConfig,
   refundDisbursements,
   refundLines,
   retailerStores,
   returns,
   reversePickups,
 } from '@/db/schema/index.js';
+import { readConfigNumber } from '@/shared/config/read.js';
 import { markExpired } from '@/shared/held-items/dispositions.js';
 import { orderPaidPaise } from '@/shared/payments/payment-truth.js';
 import { advanceOrderAfterCapture } from '@/shared/payments/settle-gateway.js';
@@ -62,18 +62,6 @@ import { notifyOffersChanged } from './offers-bus.js';
 import { logTransitionMarker, transitionOrder } from './transition.js';
 
 const BATCH = 100;
-
-async function readConfigNumber(
-  database: typeof Db,
-  key: string,
-  fallback: number,
-): Promise<number> {
-  const row = await database.query.platformConfig.findFirst({
-    where: eq(platformConfig.key, key),
-  });
-  if (!row) return fallback;
-  return typeof row.value === 'number' ? (row.value as number) : fallback;
-}
 
 /** Latest transition into `toStatus` for an order — the true "time in status" anchor. */
 async function lastEnteredStatusAt(
