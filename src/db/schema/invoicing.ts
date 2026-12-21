@@ -18,7 +18,6 @@ import {
   gstReturnKind,
   gstReturnStatus,
   invoiceKind,
-  invoiceResetCycle,
   invoiceStatus,
   payoutAdjustmentDirection,
   payoutAdjustmentKind,
@@ -49,7 +48,15 @@ export const invoices = pgTable(
     fiscalYear: text('fiscal_year').notNull(), // "2026-27"
     series: text('series').notNull(), // e.g. "TAX-A", "BOS-A"
     sequenceNo: integer('sequence_no').notNull(),
-    invoiceNumber: text('invoice_number').notNull(), // human-readable composed value
+    // {SERIES}/{FY4}/{SEQ6}, e.g. INV/2627/000123. Unique per legal entity.
+    invoiceNumber: text('invoice_number').notNull(),
+    /**
+     * 1 = legacy documents (old numbering pattern, TCS folded into the total).
+     * 2 = issued under the Phase 5 rules: the number format below is enforced.
+     */
+    calcVersion: smallint('calc_version').notNull().default(1),
+    // A supplementary invoice covers exactly one held item; one held item is invoiced once.
+    heldItemId: text('held_item_id'),
 
     // Nullable: an invoice belongs to EITHER a marketplace order OR an offline POS
     // (counter) sale, never both. The check constraint below enforces exactly-one.
@@ -100,6 +107,22 @@ export const invoices = pgTable(
       t.fiscalYear,
       t.series,
       t.sequenceNo,
+    ),
+    // A number is unique per seller: the tax authority's view of "a document".
+    entityNumberUniq: uniqueIndex('invoices_entity_number_uniq').on(t.legalEntityId, t.invoiceNumber),
+    // One tax invoice per order; a supplementary invoice is keyed by its held item instead.
+    taxPerOrderUniq: uniqueIndex('invoices_tax_per_order_uniq')
+      .on(t.orderId)
+      .where(sql`${t.kind} = 'tax_invoice'`),
+    commissionPerOrderUniq: uniqueIndex('invoices_commission_per_order_uniq')
+      .on(t.orderId)
+      .where(sql`${t.kind} = 'commission_invoice'`),
+    heldItemUniq: uniqueIndex('invoices_held_item_uniq')
+      .on(t.heldItemId)
+      .where(sql`${t.heldItemId} IS NOT NULL`),
+    numberFormatGuard: check(
+      'invoices_number_format_guard',
+      sql`${t.calcVersion} < 2 OR ${t.invoiceNumber} ~ '^[A-Z]{3}/[0-9]{4}/[0-9]{6}$'`,
     ),
     orderIdx: index('invoices_order_idx').on(t.orderId),
     posSaleIdx: index('invoices_pos_sale_idx').on(t.posSaleId),
@@ -161,6 +184,8 @@ export const creditNotes = pgTable(
     series: text('series').notNull(),
     sequenceNo: integer('sequence_no').notNull(),
     creditNoteNumber: text('credit_note_number').notNull(),
+    // 1 = legacy numbering; 2 = {SERIES}/{FY4}/{SEQ6} enforced below.
+    calcVersion: smallint('calc_version').notNull().default(1),
 
     // PII LEGAL HOLD
     consumerNameSnap: text('consumer_name_snap').notNull(),
@@ -187,6 +212,15 @@ export const creditNotes = pgTable(
       t.sequenceNo,
     ),
     parentInvoiceIdx: index('credit_notes_parent_invoice_idx').on(t.parentInvoiceId),
+    entityNumberUniq: uniqueIndex('credit_notes_entity_number_uniq').on(t.legalEntityId, t.creditNoteNumber),
+    // A refund is credited once. POS credit notes carry no refund row.
+    refundUniq: uniqueIndex('credit_notes_refund_uniq')
+      .on(t.refundId)
+      .where(sql`${t.refundId} IS NOT NULL`),
+    numberFormatGuard: check(
+      'credit_notes_number_format_guard',
+      sql`${t.calcVersion} < 2 OR ${t.creditNoteNumber} ~ '^[A-Z]{3}/[0-9]{4}/[0-9]{6}$'`,
+    ),
   }),
 );
 
@@ -405,19 +439,6 @@ export const payoutOrders = pgTable(
     ),
   }),
 );
-
-/**
- * Per-legal-entity invoice numbering rules. Stored separately from the sequence counter
- * so prefix/pattern can be edited without resetting sequences.
- */
-export const invoiceNumberingRules = pgTable('invoice_numbering_rules', {
-  legalEntityId: text('legal_entity_id').primaryKey(),
-  legalEntityName: text('legal_entity_name').notNull(),
-  prefix: text('prefix').notNull().default('INV'),
-  pattern: text('pattern').notNull().default('{PREFIX}-{YYYY}-{SEQ}'),
-  resetCycle: invoiceResetCycle('reset_cycle').notNull().default('fiscal_year'),
-  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
-});
 
 /**
  * GST return file records. One row per (period, kind). Admin triggers generation;

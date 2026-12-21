@@ -1,13 +1,5 @@
 import { z } from 'zod';
 
-export const LegalEntityParam = z.object({ legalEntityId: z.string() });
-
-export const UpdateNumberingBody = z.object({
-  prefix: z.string().trim().min(1).max(20).optional(),
-  pattern: z.string().trim().min(1).max(100).optional(),
-  resetCycle: z.enum(['never', 'fiscal_year', 'monthly']).optional(),
-});
-
 export const GenerateGstReturnBody = z.object({
   period: z.string().regex(/^\d{4}-\d{2}$/, 'Period must be YYYY-MM'),
   kind: z.enum(['gstr1', 'gstr3b', 'tcs_reconciliation']),

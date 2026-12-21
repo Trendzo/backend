@@ -19,7 +19,7 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
 import { documentPdfLocation, documentPdfUrl } from '@/shared/invoicing/document-url.js';
-import { composeNumber, currentFiscalYear, resolveNumberingRule, reserveNextSequence } from '@/shared/invoicing/numbering.js';
+import { DocumentSeries, nextDocumentNumber } from '@/shared/invoicing/numbering.js';
 import { renderInvoicePdf } from '@/shared/invoicing/pdf.js';
 
 const COMMISSION_GST_RATE_BP = 1800;
@@ -67,23 +67,12 @@ export async function issueCommissionInvoiceForOrder(input: {
     const igst = split === 'inter_state' ? tax : 0;
     const grandTotal = commissionPaise + tax;
 
-    const fiscalYear = currentFiscalYear();
-    const series = 'COMM-A';
-    const rule = await resolveNumberingRule(
-      tx as unknown as typeof db,
-      store.legalEntityId,
-      store.legalName,
-    );
-    const sequenceNo = await reserveNextSequence(tx as unknown as typeof db, {
+    const issuedAt = new Date();
+    const series = DocumentSeries.commissionInvoice;
+    const { fiscalYear, sequenceNo, number: invoiceNumber } = await nextDocumentNumber(tx, {
       legalEntityId: store.legalEntityId,
-      fiscalYear,
       series,
-    });
-    const invoiceNumber = composeNumber({
-      pattern: rule.pattern,
-      prefix: `COMM-${rule.prefix}`,
-      fiscalYear,
-      sequenceNo,
+      issuedAt,
     });
 
     const billingAddress = store.address;
@@ -96,6 +85,7 @@ export async function issueCommissionInvoiceForOrder(input: {
       series,
       sequenceNo,
       invoiceNumber,
+      calcVersion: 2,
       orderId: order.id,
       storeId: store.id,
       // Commission invoice is ClosetX → retailer. "Consumer" snap fields here repurposed for
@@ -119,7 +109,7 @@ export async function issueCommissionInvoiceForOrder(input: {
       grandTotalPaise: grandTotal,
       pdfUrl: null,
       status: 'issued',
-      issuedAt: new Date(),
+      issuedAt,
     });
 
     const renderSnapshot = {

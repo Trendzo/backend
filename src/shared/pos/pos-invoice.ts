@@ -16,16 +16,9 @@ import { invoices, retailerStores as retailerStoresTable } from '@/db/schema/ind
 import { newId } from '@/shared/ids.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
 import { documentPdfLocation } from '@/shared/invoicing/document-url.js';
-import {
-  composeNumber,
-  currentFiscalYear,
-  resolveNumberingRule,
-  reserveNextSequence,
-} from '@/shared/invoicing/numbering.js';
+import { DocumentSeries, nextDocumentNumber } from '@/shared/invoicing/numbering.js';
 import { renderInvoicePdf, type InvoiceLine } from '@/shared/invoicing/pdf.js';
 import type { PosPricedLine } from './pricing.js';
-
-const POS_SERIES = 'POS-A';
 
 type Store = typeof retailerStoresTable.$inferSelect;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -54,18 +47,12 @@ export async function insertPosInvoice(
   data: PosInvoiceData,
 ): Promise<{ invoiceId: string; invoiceNumber: string }> {
   const store = data.store;
-  const fiscalYear = currentFiscalYear();
-  const rule = await resolveNumberingRule(tx as unknown as typeof db, store.legalEntityId, store.legalName);
-  const sequenceNo = await reserveNextSequence(tx as unknown as typeof db, {
+  const issuedAt = new Date();
+  const series = DocumentSeries.posInvoice;
+  const { fiscalYear, sequenceNo, number: invoiceNumber } = await nextDocumentNumber(tx, {
     legalEntityId: store.legalEntityId,
-    fiscalYear,
-    series: POS_SERIES,
-  });
-  const invoiceNumber = composeNumber({
-    pattern: rule.pattern,
-    prefix: `POS-${rule.prefix}`,
-    fiscalYear,
-    sequenceNo,
+    series,
+    issuedAt,
   });
 
   const grandTotalPaise =
@@ -76,9 +63,10 @@ export async function insertPosInvoice(
     kind: 'pos_tax_invoice',
     legalEntityId: store.legalEntityId,
     fiscalYear,
-    series: POS_SERIES,
+    series,
     sequenceNo,
     invoiceNumber,
+    calcVersion: 2,
     orderId: null,
     posSaleId: data.saleId,
     storeId: store.id,
@@ -101,7 +89,7 @@ export async function insertPosInvoice(
     grandTotalPaise,
     pdfUrl: null,
     status: 'issued',
-    issuedAt: new Date(),
+    issuedAt,
   });
 
   return { invoiceId, invoiceNumber };

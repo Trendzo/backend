@@ -26,7 +26,7 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
-import { composeNumber, currentFiscalYear, resolveNumberingRule, reserveNextSequence } from './numbering.js';
+import { DocumentSeries, nextDocumentNumber } from './numbering.js';
 import { renderInvoicePdf, type InvoiceLine } from './pdf.js';
 
 type Kind = 'tax_invoice' | 'supplementary_invoice';
@@ -39,9 +39,8 @@ export type IssueInvoiceResult = {
 };
 
 const SERIES = {
-  tax_invoice: 'TAX-A',
-  supplementary_invoice: 'SUP-A',
-  credit_note: 'CN-A',
+  tax_invoice: DocumentSeries.taxInvoice,
+  supplementary_invoice: DocumentSeries.supplementaryInvoice,
 } as const;
 
 /** Issue a tax invoice (or supplementary) for an order. */
@@ -69,21 +68,11 @@ export async function issueInvoiceForOrder(input: {
       }
     }
 
-    // For supplementary: idempotent per heldItemId via composite check (orderId + kind + reason hint).
-    // We embed heldItemId into the consumerBillingAddressSnap-adjacent reason in metadata-less schema.
-    // Simplest: short-circuit if any supplementary already exists for this orderId+heldItemId pair.
-    // The schema has no metadata column, so we use the existing invoiceNumber convention to embed
-    // the heldItemId as a suffix when present.
+    // A supplementary invoice covers exactly one held item (UNIQUE(held_item_id) is the backstop).
     if (kind === 'supplementary_invoice' && input.heldItemId) {
-      const supplExisting = await tx.query.invoices.findMany({
-        where: and(
-          eq(invoices.orderId, input.orderId),
-          eq(invoices.kind, 'supplementary_invoice'),
-        ),
+      const match = await tx.query.invoices.findFirst({
+        where: eq(invoices.heldItemId, input.heldItemId),
       });
-      const match = supplExisting.find((row) =>
-        row.invoiceNumber.includes(input.heldItemId!.slice(-8)),
-      );
       if (match) {
         return {
           invoiceId: match.id,
@@ -162,29 +151,15 @@ export async function issueInvoiceForOrder(input: {
     const grandTotalPaise =
       taxableValuePaise + cgstPaise + sgstPaise + igstPaise + tcsPaise;
 
-    // Sequence + numbering.
-    const fiscalYear = currentFiscalYear();
+    // The document is dated by the event it records (delivery), not by when this job happens to run:
+    // a retry after midnight on 31 March must still land in the year the goods were delivered.
+    const issuedAt = kind === 'tax_invoice' && order.deliveredAt ? order.deliveredAt : new Date();
     const series = SERIES[kind];
-    const rule = await resolveNumberingRule(
-      tx as unknown as typeof db,
-      store.legalEntityId,
-      store.legalName,
-    );
-    const sequenceNo = await reserveNextSequence(tx as unknown as typeof db, {
+    const { fiscalYear, sequenceNo, number: invoiceNumber } = await nextDocumentNumber(tx, {
       legalEntityId: store.legalEntityId,
-      fiscalYear,
       series,
+      issuedAt,
     });
-    let invoiceNumber = composeNumber({
-      pattern: rule.pattern,
-      prefix: rule.prefix,
-      fiscalYear,
-      sequenceNo,
-    });
-    if (kind === 'supplementary_invoice' && input.heldItemId) {
-      // Embed last 8 of heldItemId as a suffix tag for idempotency lookups.
-      invoiceNumber = `${invoiceNumber}-${input.heldItemId.slice(-8)}`;
-    }
 
     const billingAddress = buildBillingAddress(order);
 
@@ -197,6 +172,8 @@ export async function issueInvoiceForOrder(input: {
       series,
       sequenceNo,
       invoiceNumber,
+      calcVersion: 2,
+      heldItemId: kind === 'supplementary_invoice' ? (input.heldItemId ?? null) : null,
       orderId: order.id,
       storeId: store.id,
       consumerNameSnap: order.consumerNameSnap,
@@ -218,7 +195,7 @@ export async function issueInvoiceForOrder(input: {
       grandTotalPaise,
       pdfUrl: null,
       status: 'issued',
-      issuedAt: new Date(),
+      issuedAt,
     });
 
     // Snapshot for post-commit pdf render.
@@ -406,23 +383,13 @@ export async function issueCreditNoteForRefund(input: {
         : 0;
     const grandTotalReversedPaise = refund.totalRefundPaise;
 
-    const fiscalYear = currentFiscalYear();
-    const series = SERIES.credit_note;
-    const rule = await resolveNumberingRule(
-      tx as unknown as typeof db,
-      parent.legalEntityId,
-      parent.storeLegalNameSnap,
-    );
-    const sequenceNo = await reserveNextSequence(tx as unknown as typeof db, {
+    // Dated when the return/refund was accepted, not when this job runs (Q13).
+    const issuedAt = refund.createdAt;
+    const series = DocumentSeries.creditNote;
+    const { fiscalYear, sequenceNo, number: creditNoteNumber } = await nextDocumentNumber(tx, {
       legalEntityId: parent.legalEntityId,
-      fiscalYear,
       series,
-    });
-    const creditNoteNumber = composeNumber({
-      pattern: rule.pattern,
-      prefix: `CN-${rule.prefix}`,
-      fiscalYear,
-      sequenceNo,
+      issuedAt,
     });
 
     const creditNoteId = newId('cn');
@@ -435,6 +402,7 @@ export async function issueCreditNoteForRefund(input: {
       series,
       sequenceNo,
       creditNoteNumber,
+      calcVersion: 2,
       consumerNameSnap: parent.consumerNameSnap,
       consumerBillingAddressSnap: parent.consumerBillingAddressSnap,
       consumerGstinSnap: parent.consumerGstinSnap,
@@ -444,7 +412,7 @@ export async function issueCreditNoteForRefund(input: {
       tcsReversedPaise,
       grandTotalReversedPaise,
       pdfUrl: null,
-      issuedAt: new Date(),
+      issuedAt,
     });
 
     const snapshot = {

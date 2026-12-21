@@ -7,31 +7,10 @@ import {
   IssueCommissionInvoiceBody,
   IssueCreditNoteBody,
   IssueInvoiceBody,
-  LegalEntityParam,
-  UpdateNumberingBody,
 } from './invoicing.validators.js';
 
 const adminInvoicingRoutes: FastifyPluginAsyncZod = async (app) => {
   app.addHook('preHandler', requireAuth('admin'));
-
-  app.get(
-    '/invoice-numbering',
-    { preHandler: requirePermission('invoicing.numbering.edit') },
-    async () => ctrl.listInvoiceNumbering(),
-  );
-
-  app.put(
-    '/invoice-numbering/:legalEntityId',
-    {
-      preHandler: requirePermission('invoicing.numbering.edit'),
-      schema: { params: LegalEntityParam, body: UpdateNumberingBody },
-    },
-    async (req) =>
-      ctrl.updateInvoiceNumbering({
-        legalEntityId: req.params.legalEntityId,
-        body: req.body,
-      }),
-  );
 
   app.get(
     '/gst-returns',

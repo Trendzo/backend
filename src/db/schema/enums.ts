@@ -590,13 +590,6 @@ export const gstReturnStatus = pgEnum('gst_return_status', [
   'failed',
 ]);
 
-// ===== §17 Invoice Numbering =====
-export const invoiceResetCycle = pgEnum('invoice_reset_cycle', [
-  'never',
-  'fiscal_year',
-  'monthly',
-]);
-
 // ===== §16/§18 Post-Payout Recovery =====
 export const postPayoutRecoveryStatus = pgEnum('post_payout_recovery_status', [
   'planned',

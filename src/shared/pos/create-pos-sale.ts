@@ -28,12 +28,7 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
-import {
-  composeNumber,
-  currentFiscalYear,
-  resolveNumberingRule,
-  reserveNextSequence,
-} from '@/shared/invoicing/numbering.js';
+import { DocumentSeries, nextDocumentNumber } from '@/shared/invoicing/numbering.js';
 import {
   gstRateBpForLine,
   posTaxSplitFor,
@@ -1202,7 +1197,7 @@ async function upsertCustomer(
   return id;
 }
 
-/** Insert a credit note (series CN-A) against a POS invoice. Used for voids + returns. */
+/** Insert a credit note (series PCN) against a POS invoice. Used for voids + returns. */
 async function insertPosCreditNote(
   tx: Tx,
   input: {
@@ -1215,22 +1210,12 @@ async function insertPosCreditNote(
 ): Promise<string> {
   const parent = await tx.query.invoices.findFirst({ where: eq(invoices.id, input.invoiceId) });
   if (!parent) throw new AppError(404, ErrorCode.NotFound, 'Parent invoice not found');
-  const fiscalYear = currentFiscalYear();
-  const rule = await resolveNumberingRule(
-    tx as unknown as typeof Db,
-    parent.legalEntityId,
-    parent.storeLegalNameSnap,
-  );
-  const sequenceNo = await reserveNextSequence(tx as unknown as typeof Db, {
+  const issuedAt = new Date();
+  const series = DocumentSeries.posCreditNote;
+  const { fiscalYear, sequenceNo, number: creditNoteNumber } = await nextDocumentNumber(tx, {
     legalEntityId: parent.legalEntityId,
-    fiscalYear,
-    series: 'CN-A',
-  });
-  const creditNoteNumber = composeNumber({
-    pattern: rule.pattern,
-    prefix: `CN-${rule.prefix}`,
-    fiscalYear,
-    sequenceNo,
+    series,
+    issuedAt,
   });
   const creditNoteId = newId('cn');
   await tx.insert(creditNotes).values({
@@ -1239,9 +1224,10 @@ async function insertPosCreditNote(
     refundId: null,
     legalEntityId: parent.legalEntityId,
     fiscalYear,
-    series: 'CN-A',
+    series,
     sequenceNo,
     creditNoteNumber,
+    calcVersion: 2,
     consumerNameSnap: parent.consumerNameSnap,
     consumerBillingAddressSnap: parent.consumerBillingAddressSnap,
     consumerGstinSnap: parent.consumerGstinSnap,
@@ -1251,6 +1237,7 @@ async function insertPosCreditNote(
     tcsReversedPaise: 0,
     grandTotalReversedPaise: input.grandTotalReversedPaise,
     pdfUrl: null,
+    issuedAt,
   });
   return creditNoteId;
 }

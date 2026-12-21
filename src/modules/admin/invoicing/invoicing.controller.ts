@@ -1,11 +1,7 @@
 import { desc, eq } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
-import {
-  gstReturnFiles,
-  invoiceNumberingRules,
-  invoiceSequenceCounters,
-} from '@/db/schema/index.js';
+import { gstReturnFiles } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { newId } from '@/shared/ids.js';
@@ -22,61 +18,7 @@ import type {
   IssueCommissionInvoiceBody,
   IssueCreditNoteBody,
   IssueInvoiceBody,
-  UpdateNumberingBody,
 } from './invoicing.validators.js';
-
-export async function listInvoiceNumbering() {
-  const rules = await db.query.invoiceNumberingRules.findMany({
-    orderBy: (t, { asc }) => [asc(t.legalEntityId)],
-  });
-
-  // For each rule, find the latest sequence counter
-  const withSeq = await Promise.all(
-    rules.map(async (r) => {
-      const latestCounter = await db.query.invoiceSequenceCounters.findFirst({
-        where: eq(invoiceSequenceCounters.legalEntityId, r.legalEntityId),
-        orderBy: (t, { desc: d }) => [d(t.lastSeq)],
-      });
-      return {
-        legalEntityId: r.legalEntityId,
-        legalEntityName: r.legalEntityName,
-        prefix: r.prefix,
-        pattern: r.pattern,
-        nextSequence: (latestCounter?.lastSeq ?? 0) + 1,
-        resetCycle: r.resetCycle,
-      };
-    }),
-  );
-
-  return ok(withSeq);
-}
-
-export async function updateInvoiceNumbering(input: {
-  legalEntityId: string;
-  body: z.infer<typeof UpdateNumberingBody>;
-}) {
-  const { legalEntityId, body } = input;
-  const existing = await db.query.invoiceNumberingRules.findFirst({
-    where: eq(invoiceNumberingRules.legalEntityId, legalEntityId),
-  });
-  if (!existing) {
-    throw new AppError(404, ErrorCode.NotFound, 'Invoice numbering rule not found');
-  }
-
-  const updates: Partial<typeof invoiceNumberingRules.$inferInsert> = {
-    updatedAt: new Date(),
-  };
-  if (body.prefix !== undefined) updates.prefix = body.prefix;
-  if (body.pattern !== undefined) updates.pattern = body.pattern;
-  if (body.resetCycle !== undefined) updates.resetCycle = body.resetCycle;
-
-  await db
-    .update(invoiceNumberingRules)
-    .set(updates)
-    .where(eq(invoiceNumberingRules.legalEntityId, legalEntityId));
-
-  return ok({ legalEntityId, updated: true });
-}
 
 export async function listGstReturns() {
   const files = await db.query.gstReturnFiles.findMany({
