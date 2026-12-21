@@ -20,6 +20,7 @@ import { sweepGuestWorkspaces } from './shared/guest/sweep.js';
 import { withLeaderLock } from './shared/jobs/leader-lock.js';
 import { registerMoneyJobHandlers } from './shared/jobs/handlers.js';
 import { runDueJobs } from './shared/jobs/outbox.js';
+import { reconcileRecentDays } from './shared/payments/reconcile-window.js';
 
 const ACCEPTANCE_SWEEP_INTERVAL_MS = 60_000;
 const DOOR_SWEEP_INTERVAL_MS = 60_000;
@@ -32,6 +33,9 @@ const BULK_MOCKUP_INTERVAL_MS = 5_000;
 // near-real-time (a refund leg, an invoice), so poll fast. An idle tick is one cheap query.
 const MONEY_JOBS_INTERVAL_MS = 5_000;
 const GUEST_SWEEP_INTERVAL_MS = 60 * 60_000;
+// Reconciliation looks at COMPLETED IST days and is idempotent per day, so hourly just means a
+// day that failed (gateway down) is retried soon after, and a finished day costs one cheap query.
+const PAYMENT_RECON_INTERVAL_MS = 60 * 60_000;
 
 type JobLogger = Pick<FastifyBaseLogger, 'info' | 'error'>;
 
@@ -90,6 +94,9 @@ export function startBackgroundJobs(
     ),
     every('money-jobs', MONEY_JOBS_INTERVAL_MS, () => runDueJobs(), (r) => {
       if (r.claimed + r.reclaimed + r.dead > 0) log.info(r, 'money-jobs');
+    }),
+    every('payment-reconciliation', PAYMENT_RECON_INTERVAL_MS, () => reconcileRecentDays(db), (r) => {
+      if (r.created + r.failed > 0) log.info(r, 'payment-reconciliation');
     }),
     every('guest-sweep', GUEST_SWEEP_INTERVAL_MS, () => sweepGuestWorkspaces(db), (r) => {
       if (r.workspaces > 0) log.info(r, 'guest-sweep');

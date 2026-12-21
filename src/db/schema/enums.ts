@@ -749,8 +749,24 @@ export const paymentSettlementStatus = pgEnum('payment_settlement_status', [
 
 export const paymentSettlementEntryMatchStatus = pgEnum(
   'payment_settlement_entry_match_status',
-  ['pending', 'matched', 'amount_mismatch', 'missing_in_capture', 'status_mismatch', 'duplicate'],
+  [
+    'pending',
+    'matched',
+    'amount_mismatch',
+    'missing_in_capture',
+    'status_mismatch',
+    'duplicate',
+    'currency_mismatch',
+    'chargeback',
+  ],
 );
+
+/** What a settlement line is: money in (payment), money back (refund) or money taken (chargeback). */
+export const paymentSettlementEntryKind = pgEnum('payment_settlement_entry_kind', [
+  'payment',
+  'refund',
+  'chargeback',
+]);
 
 export const paymentReconDiscrepancyKind = pgEnum('payment_recon_discrepancy_kind', [
   'amount_mismatch',

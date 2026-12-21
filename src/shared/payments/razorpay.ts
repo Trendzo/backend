@@ -127,6 +127,29 @@ type RzpRefund = {
   created_at: number;
 };
 
+type RzpDispute = {
+  id: string;
+  payment_id: string;
+  amount: number;
+  currency?: string;
+  status: string;
+  phase?: string | null;
+  created_at: number;
+};
+
+/** Page through a Razorpay collection (`count` ≤ 100, `skip`) until a short page. */
+async function pageAll<T>(path: string): Promise<T[]> {
+  const out: T[] = [];
+  const sep = path.includes('?') ? '&' : '?';
+  for (let page = 0; page < 500; page += 1) {
+    const r = await rzp<{ items?: T[] }>(`${path}${sep}count=100&skip=${page * 100}`);
+    const items = r.items ?? [];
+    out.push(...items);
+    if (items.length < 100) return out;
+  }
+  throw new RazorpayIndeterminate('Razorpay collection exceeds 50,000 rows for one window');
+}
+
 const PAYMENT_STATUSES = new Set<string>(['created', 'authorized', 'captured', 'refunded', 'failed']);
 
 /** Map Razorpay's payment entity (API response or webhook payload — same shape) to ours. */
@@ -335,6 +358,55 @@ export class RazorpayGateway implements PaymentGateway {
       return new AppError(502, ErrorCode.PaymentFailed, err.message);
     }
     return err;
+  }
+
+  async fetchSettlementEntries(window: { from: Date; to: Date }): Promise<SettlementEntry[]> {
+    const from = Math.floor(window.from.getTime() / 1000);
+    const to = Math.floor(window.to.getTime() / 1000) - 1; // Razorpay's `to` is inclusive
+    try {
+      const entries: SettlementEntry[] = [];
+
+      for (const p of await pageAll<RzpPayment>(`/payments?from=${from}&to=${to}`)) {
+        // `refunded` is a payment that WAS captured; it is still a line on the day it was taken.
+        if (p.status !== 'captured' && p.status !== 'refunded') continue;
+        entries.push({
+          gatewayRef: p.id,
+          kind: 'payment',
+          amountPaise: p.amount,
+          currency: p.currency,
+          feePaise: p.fee ?? 0,
+          taxPaise: p.tax ?? 0,
+          txAt: new Date(p.created_at * 1000),
+        });
+      }
+
+      for (const r of await pageAll<RzpRefund & { currency?: string }>(`/refunds?from=${from}&to=${to}`)) {
+        if (r.status !== 'processed') continue; // pending money has not moved; failed never will
+        entries.push({
+          gatewayRef: r.id,
+          kind: 'refund',
+          amountPaise: r.amount,
+          currency: r.currency ?? 'INR',
+          txAt: new Date(r.created_at * 1000),
+          raw: { paymentId: r.payment_id },
+        });
+      }
+
+      for (const d of await pageAll<RzpDispute>('/disputes')) {
+        if (d.created_at < from || d.created_at > to) continue;
+        entries.push({
+          gatewayRef: d.id,
+          kind: 'chargeback',
+          amountPaise: d.amount,
+          currency: d.currency ?? 'INR',
+          txAt: new Date(d.created_at * 1000),
+          raw: { paymentId: d.payment_id, status: d.status, phase: d.phase ?? null },
+        });
+      }
+      return entries;
+    } catch (err) {
+      throw this.asAppError(err);
+    }
   }
 
   parseSettlement(payload: string): SettlementEntry[] {

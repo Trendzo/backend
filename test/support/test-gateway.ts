@@ -60,6 +60,7 @@ export class TestGateway implements PaymentGateway {
     this.payments.clear();
     this.refunds.clear();
     this.refundRequests = [];
+    this.chargebacks = [];
     this.script = { refund: [], fetchOrderPayments: [] };
   }
 
@@ -147,6 +148,46 @@ export class TestGateway implements PaymentGateway {
 
   async fetchRefund(id: string): Promise<GatewayRefund | null> {
     return this.refunds.get(id) ?? null;
+  }
+
+  /** Disputes a test has raised; `fetchSettlementEntries` reports them as chargebacks. */
+  chargebacks: Array<{ id: string; paymentId: string; amountPaise: number; createdAt: Date }> = [];
+
+  async fetchSettlementEntries(window: { from: Date; to: Date }): Promise<SettlementEntry[]> {
+    const within = (d: Date) => d >= window.from && d < window.to;
+    return [
+      ...[...this.payments.values()]
+        .filter((p) => (p.status === 'captured' || p.status === 'refunded') && within(p.createdAt))
+        .map((p) => ({
+          gatewayRef: p.id,
+          kind: 'payment' as const,
+          amountPaise: p.amountPaise,
+          currency: p.currency,
+          feePaise: p.feePaise ?? 0,
+          taxPaise: p.taxPaise ?? 0,
+          txAt: p.createdAt,
+        })),
+      ...[...this.refunds.values()]
+        .filter((r) => r.status === 'processed' && within(r.createdAt))
+        .map((r) => ({
+          gatewayRef: r.id,
+          kind: 'refund' as const,
+          amountPaise: r.amountPaise,
+          currency: 'INR',
+          txAt: r.createdAt,
+          raw: { paymentId: r.paymentId },
+        })),
+      ...this.chargebacks
+        .filter((c) => within(c.createdAt))
+        .map((c) => ({
+          gatewayRef: c.id,
+          kind: 'chargeback' as const,
+          amountPaise: c.amountPaise,
+          currency: 'INR',
+          txAt: c.createdAt,
+          raw: { paymentId: c.paymentId },
+        })),
+    ];
   }
 
   parseSettlement(payload: string): SettlementEntry[] {
