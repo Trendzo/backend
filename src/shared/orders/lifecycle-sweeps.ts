@@ -60,7 +60,7 @@ import { verifyReturn } from '@/shared/returns/verify-return.js';
 import { cancelOrder } from './cancel.js';
 import { OPEN_ISSUE_STATUSES } from './finalize-return.js';
 import { notifyOffersChanged } from './offers-bus.js';
-import { logTransitionMarker, transitionOrder } from './transition.js';
+import { applyTransition, logTransitionMarker } from './transition.js';
 
 const BATCH = 100;
 
@@ -104,41 +104,55 @@ export async function sweepAutoCloseDelivered(database: typeof Db): Promise<numb
   let closed = 0;
   for (const o of candidates) {
     try {
-      const items = await database.query.orderItems.findMany({
-        where: eq(orderItems.orderId, o.id),
-        columns: { id: true },
+      // Decide and close under ONE lock on the order. `openReturn` takes the same lock and only
+      // opens a return on a `delivered` order, so a return opened this very moment either lands
+      // first (we see it pending and leave the order open) or finds the order closed and is
+      // refused — never a closed order carrying a return nobody can decide.
+      const didClose = await database.transaction(async (tx) => {
+        const [locked] = await tx
+          .select({ status: orders.status })
+          .from(orders)
+          .where(eq(orders.id, o.id))
+          .for('update');
+        if (locked?.status !== 'delivered') return false;
+
+        const items = await tx
+          .select({ id: orderItems.id })
+          .from(orderItems)
+          .where(eq(orderItems.orderId, o.id));
+        const itemIds = items.map((i) => i.id);
+        const rets = itemIds.length
+          ? await tx
+              .select({ id: returns.id, storeDecision: returns.storeDecision })
+              .from(returns)
+              .where(inArray(returns.orderItemId, itemIds))
+          : [];
+        if (rets.some((r) => r.storeDecision === 'pending')) return false;
+        const returnIds = rets.map((r) => r.id);
+        // Only this order's issues (directly, or through one of its returns).
+        const [openIssue] = await tx
+          .select({ id: customerIssues.id })
+          .from(customerIssues)
+          .where(
+            and(
+              inArray(customerIssues.status, [...OPEN_ISSUE_STATUSES]),
+              returnIds.length > 0
+                ? or(eq(customerIssues.orderId, o.id), inArray(customerIssues.returnId, returnIds))
+                : eq(customerIssues.orderId, o.id),
+            ),
+          )
+          .limit(1);
+        if (openIssue) return false;
+        await applyTransition(tx, {
+          orderId: o.id,
+          toStatus: 'closed',
+          actorType: 'system',
+          actorId: 'system',
+          reason: 'auto_close_after_return_window',
+        });
+        return true;
       });
-      const itemIds = items.map((i) => i.id);
-      const rets = itemIds.length
-        ? await database.query.returns.findMany({
-            where: inArray(returns.orderItemId, itemIds),
-            columns: { id: true, storeDecision: true },
-          })
-        : [];
-      if (rets.some((r) => r.storeDecision === 'pending')) continue;
-      const returnIds = rets.map((r) => r.id);
-      // Only this order's issues (directly, or through one of its returns).
-      const [openIssue] = await database
-        .select({ id: customerIssues.id })
-        .from(customerIssues)
-        .where(
-          and(
-            inArray(customerIssues.status, [...OPEN_ISSUE_STATUSES]),
-            returnIds.length > 0
-              ? or(eq(customerIssues.orderId, o.id), inArray(customerIssues.returnId, returnIds))
-              : eq(customerIssues.orderId, o.id),
-          ),
-        )
-        .limit(1);
-      if (openIssue) continue;
-      await transitionOrder(database, {
-        orderId: o.id,
-        toStatus: 'closed',
-        actorType: 'system',
-        actorId: 'system',
-        reason: 'auto_close_after_return_window',
-      });
-      closed += 1;
+      if (didClose) closed += 1;
     } catch (e) {
       console.error(`[lifecycle-sweep] auto-close ${o.id}: ${(e as Error).message}`);
     }

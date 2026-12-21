@@ -74,6 +74,7 @@ import retailerMediaRoutes from '@/modules/retailer/media/media.routes.js';
 import retailerInvoicingRoutes from '@/modules/retailer/invoicing/invoicing.routes.js';
 import retailerSettlementRoutes from '@/modules/retailer/settlement/settlement.routes.js';
 import adminSettlementRoutes from '@/modules/admin/settlement/settlement.routes.js';
+import adminOrderMoneyRepairRoutes from '@/modules/admin/order-money-repair/order-money-repair.routes.js';
 import adminFeesRoutes from '@/modules/admin/fees/fees.routes.js';
 import retailerFeesRoutes from '@/modules/retailer/fees/fees.routes.js';
 import retailerEarlyDisbursementRoutes from '@/modules/retailer/early-disbursement/early-disbursement.routes.js';
@@ -347,6 +348,7 @@ export function buildApp() {
       // §18 Settlement
       await api.register(retailerSettlementRoutes, { prefix: '/retailer' });
       await api.register(adminSettlementRoutes, { prefix: '/admin' });
+      await api.register(adminOrderMoneyRepairRoutes, { prefix: '/admin' });
       // §12 Fees
       await api.register(adminFeesRoutes, { prefix: '/admin' });
       await api.register(retailerFeesRoutes, { prefix: '/retailer' });

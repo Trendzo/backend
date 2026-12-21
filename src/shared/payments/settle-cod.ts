@@ -39,6 +39,12 @@ export type CodSettlement = {
 
 const MIN_REASON_LENGTH = 3;
 
+/** Synthesised gateway reference for cash: `COUNTER-…` at a pickup counter, `COD-…` at the door. */
+export function codGatewayRef(paymentId: string, deliveryMethod: string): string {
+  const prefix = deliveryMethod === 'pickup' ? 'COUNTER' : 'COD';
+  return `${prefix}-${paymentId.slice(4, 16)}`;
+}
+
 const invalid = (message: string) => new AppError(422, ErrorCode.CodCollectionInvalid, message);
 
 /**
@@ -117,8 +123,7 @@ export async function settleCodOnDelivery(
     }
   }
 
-  const prefix = order.deliveryMethod === 'pickup' ? 'COUNTER' : 'COD';
-  const gatewayRef = `${prefix}-${pending.id.slice(4, 16)}`;
+  const gatewayRef = codGatewayRef(pending.id, order.deliveryMethod);
 
   const [flipped] = await tx
     .update(payments)

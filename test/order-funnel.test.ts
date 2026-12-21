@@ -9,8 +9,20 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
-import { invoices, moneyJobs, orderGroups, orderTransitions, orders, payments, refunds } from '@/db/schema/index.js';
+import {
+  invoices,
+  moneyJobs,
+  orderGroups,
+  orderItems,
+  orderTransitions,
+  orders,
+  payments,
+  refunds,
+  returns,
+} from '@/db/schema/index.js';
+import { IdPrefix, newId } from '@/shared/ids.js';
 import { MoneyJobKind } from '@/shared/jobs/kinds.js';
+import { sweepAutoCloseDelivered } from '@/shared/orders/lifecycle-sweeps.js';
 import { transitionOrder } from '@/shared/orders/transition.js';
 import {
   captureGatewayPayment,
@@ -201,6 +213,37 @@ describe('3.3: post-delivery work is queued atomically and run by the outbox', (
     const replay = await retailerPost(world, orderId, 'mark-delivered', { otp });
     expect(replay.statusCode).toBe(409);
     expect(await jobsFor(orderId)).toHaveLength(3);
+  });
+});
+
+describe('delivered → closed racing a return being opened', () => {
+  it('the sweep waits for the order lock, sees the return and leaves the order open', async () => {
+    const { orderId } = await placeOrder(world, {});
+    await driveToDelivered(world, orderId);
+    // Past the close cutoff, as the sweep would see it in production.
+    const at = new Date(Date.now() - 10 * 86_400_000);
+    await db.update(orders).set({ deliveredAt: at }).where(eq(orders.id, orderId));
+    const [item] = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId));
+
+    // A return being opened holds the order lock and has not committed when the sweep looks.
+    const opening = db.transaction(async (tx) => {
+      await tx.select({ id: orders.id }).from(orders).where(eq(orders.id, orderId)).for('update');
+      await tx.insert(returns).values({
+        id: newId(IdPrefix.Return),
+        orderItemId: item!.id,
+        kind: 'standard_return',
+        photos: [],
+        consumerPhotos: [],
+        storeDecision: 'pending',
+      });
+      await new Promise((r) => setTimeout(r, 400));
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    const closed = await sweepAutoCloseDelivered(db);
+    await opening;
+
+    expect(closed).toBe(0);
+    expect((await orderRow(orderId)).status).toBe('delivered');
   });
 });
 
