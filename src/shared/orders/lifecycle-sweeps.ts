@@ -22,14 +22,15 @@
  *                               moves zero money and zero stock)
  *   9. return-leg rot    ALERTS order stuck in returning_to_store; arrival is a refund
  *                               trigger, so only a human may assert it
- *  10. refund integrity  MIXED  alert on accepted-but-unrefunded, retry stalled tender legs
+ *  10. refund integrity  ALERTS accepted-but-unrefunded (the outbox is the only refund executor)
  *  11. paid-not-routed   ACTS   finish an advance a captured payment already earned
  *
  * Ordering note (sweep 2): the wallet portion is debited inside the placement tx
- * even when the gateway remainder never succeeds — cancelOrder restores it. A
- * late gateway success after a sweep-cancel surfaces via payments-recon as a
- * discrepancy; `payment_abandon_minutes` (default 30) comfortably exceeds real
- * gateway pending windows.
+ * even when the gateway remainder never succeeds — cancelOrder restores it.
+ * Stale payments ASK THE GATEWAY before cancelling (`checkOrderAgainstGateway`): a customer who
+ * paid while the webhook was lost keeps their order, and an unreachable gateway means "skip",
+ * never "cancel". A capture that still lands after a cancel becomes an orphan and is refunded.
+ * `payment_abandon_minutes` (default 30) comfortably exceeds real gateway pending windows.
  */
 import { and, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
@@ -47,6 +48,7 @@ import {
 } from '@/db/schema/index.js';
 import { readConfigNumber } from '@/shared/config/read.js';
 import { markExpired } from '@/shared/held-items/dispositions.js';
+import { checkOrderAgainstGateway } from '@/shared/payments/gateway-check.js';
 import { orderPaidPaise } from '@/shared/payments/payment-truth.js';
 import { advanceOrderAfterCapture } from '@/shared/payments/settle-gateway.js';
 import { sweepKycDeadlines } from '@/shared/kyc/sweep.js';
@@ -229,6 +231,9 @@ export async function sweepStalePayments(
         columns: { id: true },
       });
       if (paid) continue; // capture landed — the normal flow owns it now
+      // Our rows are not the whole truth: the customer may have paid while the webhook was lost.
+      // Ask the gateway; cancel only when it positively reports no capture (never on an error).
+      if ((await checkOrderAgainstGateway(database, o.id)) !== 'unpaid') continue;
       await cancelOrder(database, {
         orderId: o.id,
         actorType: 'system',
@@ -262,6 +267,8 @@ export async function sweepStalePayments(
     try {
       const entered = await lastEnteredStatusAt(database, o.id, 'payment_failed');
       if (entered && entered.getTime() > failedCutoff.getTime()) continue;
+      // A failed first attempt can be followed by a successful one whose webhook never arrived.
+      if ((await checkOrderAgainstGateway(database, o.id)) !== 'unpaid') continue;
       await cancelOrder(database, {
         orderId: o.id,
         actorType: 'system',

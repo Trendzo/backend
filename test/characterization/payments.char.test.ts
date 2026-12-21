@@ -1,17 +1,14 @@
 /**
- * CHARACTERIZATION TESTS: payments, refunds and the Razorpay webhook (audit PAY-F1). The webhook
- * acknowledgement findings (PAY-F1, PAY-F8) moved to test/webhook-events.test.ts and the refund-leg
- * findings (PAY-F2..F5) to test/refund-legs.test.ts.
+ * CHARACTERIZATION TESTS: payments, refunds and the Razorpay webhook (audit PAY-F11). The acknowledgement
+ * findings (PAY-F1, PAY-F8) moved to test/webhook-events.test.ts, the refund-leg findings (PAY-F2..F5)
+ * to test/refund-legs.test.ts and the abandonment-sweep finding to test/stale-payment-sweep.test.ts.
  * Pin today's behaviour, defects included; rewrite deliberately when a phase fixes one.
  */
-import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { buildApp } from '@/app.js';
-import { db, pool } from '@/db/client.js';
-import { orders, payments } from '@/db/schema/index.js';
-import { sweepStalePayments } from '@/shared/orders/lifecycle-sweeps.js';
-import { createMoneyWorld, orderRow, placeOrder, signedWebhook } from '../helpers/money-kit.js';
+import { pool } from '@/db/client.js';
+import { signedWebhook } from '../helpers/money-kit.js';
 
 let app: ReturnType<typeof buildApp>;
 beforeAll(async () => {
@@ -41,21 +38,3 @@ describe('webhook signature (PAY-F11: no unsigned path in any environment)', () 
     expect((await post(ok.headers, ok.payload.replace('pay_x', 'pay_y'))).statusCode).toBe(400);
   });
 });
-
-describe('PAY-F1: abandonment sweep decides from OUR database only', () => {
-  it('a pending UPI order past the abandon window is cancelled with no gateway lookup', async () => {
-    const world = await createMoneyWorld(app);
-    const { orderId } = await placeOrder(world, { awaitingPayment: true });
-    expect((await orderRow(orderId)).status).toBe('pending');
-    await db
-      .update(orders)
-      .set({ placedAt: new Date(Date.now() - 2 * 3_600_000) })
-      .where(eq(orders.id, orderId));
-
-    const counts = await sweepStalePayments(db);
-
-    expect(counts.pendingCancelled).toBeGreaterThanOrEqual(1);
-    expect((await orderRow(orderId)).status).toBe('cancelled');
-  });
-});
-
