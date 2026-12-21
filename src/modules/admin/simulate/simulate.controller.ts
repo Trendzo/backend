@@ -37,6 +37,7 @@ async function loadEngineConfig(body: z.infer<typeof SimulateSchema>): Promise<E
     'base_delivery_fee_table',
     'surge_multiplier',
     'tcs_rate_bp',
+    'coupon_gst_mode',
   ];
   const rows = await db.query.platformConfig.findMany({
     where: inArray(platformConfig.key, keys),
@@ -58,6 +59,7 @@ async function loadEngineConfig(body: z.infer<typeof SimulateSchema>): Promise<E
       },
     surgeMultiplier: (map.get('surge_multiplier') as number) ?? 1.0,
     tcsRateBp: (map.get('tcs_rate_bp') as number) ?? 100,
+    couponGstMode: map.get('coupon_gst_mode') === 'customer' ? 'customer' : 'platform',
     ...(body.deliveryOverridePaise !== undefined && {
       deliveryOverridePaise: body.deliveryOverridePaise,
     }),

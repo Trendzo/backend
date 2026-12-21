@@ -26,6 +26,7 @@ const FEE_CONFIG_KEYS = [
   'base_delivery_fee_table',
   'surge_multiplier',
   'tcs_rate_bp',
+  'coupon_gst_mode',
 ] as const;
 
 async function getConfigValue<T>(key: string, defaultValue: T): Promise<T> {
@@ -40,7 +41,7 @@ const DEFAULT_GST_RATE_BP = 1800; // 18%
 const DEFAULT_SURGE_MULTIPLIER = 1.0;
 
 export async function getFees() {
-  const [baseDelivery, surgeMultiplierRaw, tcsRateBp, gstRateBp, defaultPlatformFeeBp] =
+  const [baseDelivery, surgeMultiplierRaw, tcsRateBp, gstRateBp, defaultPlatformFeeBp, couponGstMode] =
     await Promise.all([
       getConfigValue<Record<string, number>>('base_delivery_fee_table', {
         express: 9900,
@@ -52,6 +53,7 @@ export async function getFees() {
       getConfigValue<number>('tcs_rate_bp', 100),
       getConfigValue<number>('gst_rate_bp', DEFAULT_GST_RATE_BP),
       getConfigValue<number>('default_platform_fee_bp', DEFAULT_PLATFORM_FEE_BP),
+      getConfigValue<'customer' | 'platform'>('coupon_gst_mode', 'platform'),
     ]);
 
   const perKmDelivery = await getConfigValue<Record<string, number>>(
@@ -116,6 +118,7 @@ export async function getFees() {
     surgeMultiplier: surgeMultiplierRaw,
     gstRateBp,
     tcsRateBp,
+    couponGstMode,
     intraStateSplit: { cgstBp: gstRateBp / 2, sgstBp: gstRateBp / 2 },
     interStateSplit: { igstBp: gstRateBp },
     delivery,
@@ -140,6 +143,7 @@ export async function updateFees(input: {
     ...(body.baseDeliveryFee && { baseDeliveryFee: body.baseDeliveryFee }),
     ...(body.surgeMultiplier !== undefined && { surgeMultiplier: body.surgeMultiplier }),
     ...(body.tcsRateBp !== undefined && { tcsRateBp: body.tcsRateBp }),
+    ...(body.couponGstMode !== undefined && { couponGstMode: body.couponGstMode }),
   };
 
   await db.transaction(async (tx) => {
@@ -188,6 +192,9 @@ export async function updateFees(input: {
     }
     if (body.tcsRateBp !== undefined) {
       await updateKey('tcs_rate_bp', body.tcsRateBp);
+    }
+    if (body.couponGstMode !== undefined) {
+      await updateKey('coupon_gst_mode', body.couponGstMode);
     }
     if (updated.length === 0) throw AppError.validation('Nothing to update');
 

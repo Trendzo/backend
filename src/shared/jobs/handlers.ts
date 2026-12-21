@@ -25,6 +25,12 @@ export function registerMoneyJobHandlers(): void {
     await issueInvoiceForOrder({ orderId: job.subjectId, kind: 'tax_invoice' });
   });
 
+  registerJobHandler(MoneyJobKind.DocumentRender, async (job) => {
+    // The subject is the document's id; its prefix says which kind of document to draw.
+    const { renderInvoiceDocument } = await import('@/shared/invoicing/render.js');
+    if (job.subjectId.startsWith('inv_')) await renderInvoiceDocument(job.subjectId);
+  });
+
   registerJobHandler(MoneyJobKind.OrderCodShortfall, async (job) => {
     const { notifyAllAdmins } = await import('@/shared/notify-admins.js');
     const p = (job.payload ?? {}) as { shortfallPaise?: number; duePaise?: number };

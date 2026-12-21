@@ -337,6 +337,8 @@ export const orderItemOutcome = pgEnum('order_item_outcome', [
 export const doorCustomerChoice = pgEnum('door_customer_choice', ['keep', 'return']);
 export const doorAgentDecision = pgEnum('door_agent_decision', ['accept_return', 'reject_return']);
 export const taxSplitKind = pgEnum('tax_split_kind', ['intra_state', 'inter_state']);
+// Who bears the GST on a platform-funded discount (one global switch, snapshotted per order).
+export const couponGstMode = pgEnum('coupon_gst_mode', ['customer', 'platform']);
 export const paymentStatus = pgEnum('payment_status', [
   'pending',
   'succeeded',

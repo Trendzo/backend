@@ -37,7 +37,7 @@ import {
   type PosPricingMode,
   type PricingVariant,
 } from './pricing.js';
-import { insertPosInvoice, schedulePosInvoicePdf, type PosInvoiceData } from './pos-invoice.js';
+import { insertPosInvoice, type PosInvoiceData } from './pos-invoice.js';
 
 type Tx = Parameters<Parameters<typeof Db.transaction>[0]>[0];
 type Store = typeof retailerStores.$inferSelect;
@@ -370,12 +370,6 @@ export async function completePosSale(
     await tx.update(posSales).set({ invoiceId }).where(eq(posSales.id, saleId));
 
     return { saleId, invoiceId, invoiceNumber, invoiceData };
-  });
-
-  schedulePosInvoicePdf({
-    invoiceId: result.invoiceId,
-    invoiceNumber: result.invoiceNumber,
-    data: result.invoiceData,
   });
 
   return {
@@ -1132,12 +1126,6 @@ export async function createPosExchange(
   });
 
   if ('replay' in result) return result.replay;
-
-  schedulePosInvoicePdf({
-    invoiceId: result.invoiceId,
-    invoiceNumber: result.invoiceNumber,
-    data: result.invoiceData,
-  });
 
   return {
     exchangeSaleId,

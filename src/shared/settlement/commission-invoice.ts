@@ -1,26 +1,16 @@
 /**
- * §18 — per-order commission invoice (ClosetX → retailer; ITC for the store).
+ * §18 — commission invoice (ClosetX → retailer; input tax credit for the store).
  *
- * Reuses §17 numbering + sequence infrastructure. Series 'COMM-A'. Idempotent on
- * (orderId, kind='commission_invoice'). One line:
- *   commission = floor(itemsSubtotal × platformFeeBpSnap / 10_000)
- *   GST on commission = 18% (intra-state CGST 9 + SGST 9, inter-state IGST 18)
- *   grandTotal = commission + GST
- * No TCS on commission (TCS is on the consumer sale, not the platform fee).
+ * Interim per-order form, replaced by the per-payout invoice (one per store per payout cycle).
+ * Numbered in the platform's own series, never under the retailer's entity.
  */
 import { and, eq } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import {
-  invoices,
-  orders as ordersTable,
-  retailerStores as retailerStoresTable,
-} from '@/db/schema/index.js';
+import { invoices, orders as ordersTable, retailerStores as retailerStoresTable } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
-import { newId } from '@/shared/ids.js';
-import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
-import { documentPdfLocation, documentPdfUrl } from '@/shared/invoicing/document-url.js';
-import { DocumentSeries, nextDocumentNumber } from '@/shared/invoicing/numbering.js';
-import { renderInvoicePdf } from '@/shared/invoicing/pdf.js';
+import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
+import { insertInvoice } from '@/shared/invoicing/insert-invoice.js';
+import { DocumentSeries } from '@/shared/invoicing/numbering.js';
 
 const COMMISSION_GST_RATE_BP = 1800;
 
@@ -46,154 +36,43 @@ export async function issueCommissionInvoiceForOrder(input: {
         pdfUrl: await documentPdfUrl(existing),
       };
     }
-
-    const order = await tx.query.orders.findFirst({
-      where: eq(ordersTable.id, input.orderId),
-    });
+    const order = await tx.query.orders.findFirst({ where: eq(ordersTable.id, input.orderId) });
     if (!order) throw new AppError(404, ErrorCode.OrderNotFound, 'Order not found');
-    const store = await tx.query.retailerStores.findFirst({
-      where: eq(retailerStoresTable.id, order.storeId),
-    });
+    const store = await tx.query.retailerStores.findFirst({ where: eq(retailerStoresTable.id, order.storeId) });
     if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
 
     const commissionPaise = Math.floor((order.itemsSubtotalPaise * order.platformFeeBpSnap) / 10_000);
-    if (commissionPaise === 0) {
-      throw new AppError(409, ErrorCode.InvalidState, 'Commission is zero — no invoice needed');
-    }
+    if (commissionPaise === 0) throw new AppError(409, ErrorCode.InvalidState, 'Commission is zero — no invoice needed');
     const tax = Math.floor((commissionPaise * COMMISSION_GST_RATE_BP) / 10_000);
-    const split = order.taxSplitKind;
-    const cgst = split === 'intra_state' ? Math.floor(tax / 2) : 0;
-    const sgst = split === 'intra_state' ? tax - cgst : 0;
-    const igst = split === 'inter_state' ? tax : 0;
-    const grandTotal = commissionPaise + tax;
+    const intra = order.taxSplitKind === 'intra_state';
+    const cgst = intra ? Math.floor(tax / 2) : 0;
 
-    const issuedAt = new Date();
-    const series = DocumentSeries.commissionInvoice;
-    const { fiscalYear, sequenceNo, number: invoiceNumber } = await nextDocumentNumber(tx, {
-      legalEntityId: store.legalEntityId,
-      series,
-      issuedAt,
-    });
-
-    const billingAddress = store.address;
-    const invoiceId = newId('inv');
-    await tx.insert(invoices).values({
-      id: invoiceId,
+    const { invoiceId, invoiceNumber } = await insertInvoice(tx, {
       kind: 'commission_invoice',
+      series: DocumentSeries.commissionInvoice,
+      issuedAt: new Date(),
       legalEntityId: store.legalEntityId,
-      fiscalYear,
-      series,
-      sequenceNo,
-      invoiceNumber,
-      calcVersion: 2,
-      orderId: order.id,
       storeId: store.id,
-      // Commission invoice is ClosetX → retailer. "Consumer" snap fields here repurposed for
-      // the retailer (recipient of the bill). Schema keeps the column names neutral.
-      consumerNameSnap: store.legalName,
-      consumerBillingAddressSnap: billingAddress,
-      consumerGstinSnap: store.gstin,
-      storeLegalNameSnap: 'ClosetX',
-      storeAddressSnap: 'ClosetX Platform Services',
-      storeGstinSnap: 'PLATFORM-GSTIN',
-      storeStateCodeSnap: store.stateCode,
-      subtotalPaise: commissionPaise,
-      discountPaise: 0,
-      taxableValuePaise: commissionPaise,
-      taxSplitKind: split,
-      cgstPaise: cgst,
-      sgstPaise: sgst,
-      igstPaise: igst,
-      tcsPaise: 0,
-      tcsRateBpSnap: 0,
-      grandTotalPaise: grandTotal,
-      pdfUrl: null,
-      status: 'issued',
-      issuedAt,
+      source: { orderId: order.id },
+      // Placeholder platform identity: replaced by the configured ClosetX entity in the per-payout invoice.
+      seller: { name: 'ClosetX', address: 'ClosetX Platform Services', gstin: 'PLATFORM-GSTIN', stateCode: store.stateCode },
+      recipient: { name: store.legalName, address: store.address, gstin: store.gstin },
+      taxSplitKind: order.taxSplitKind,
+      lines: [
+        {
+          description: `Platform commission for order ${order.id}`,
+          hsn: '9985',
+          qty: 1,
+          unitPricePaise: commissionPaise,
+          grossPaise: commissionPaise,
+          discountPaise: 0,
+          gstRateBp: COMMISSION_GST_RATE_BP,
+          cgstPaise: cgst,
+          sgstPaise: intra ? tax - cgst : 0,
+          igstPaise: intra ? 0 : tax,
+        },
+      ],
     });
-
-    const renderSnapshot = {
-      invoiceId,
-      invoiceNumber,
-      commissionPaise,
-      cgst,
-      sgst,
-      igst,
-      grandTotal,
-      store,
-      orderId: order.id,
-    };
-
-    setImmediate(() => {
-      void renderAndUploadCommissionPdf(renderSnapshot).catch((err) => {
-        console.error(
-          `[settlement] commission PDF render failed for ${invoiceId}: ${(err as Error).message}`,
-        );
-      });
-    });
-
     return { invoiceId, invoiceNumber, alreadyExisted: false, pdfUrl: null };
   });
-}
-
-async function renderAndUploadCommissionPdf(input: {
-  invoiceId: string;
-  invoiceNumber: string;
-  commissionPaise: number;
-  cgst: number;
-  sgst: number;
-  igst: number;
-  grandTotal: number;
-  store: typeof retailerStoresTable.$inferSelect;
-  orderId: string;
-}): Promise<void> {
-  if (!isStorageConfigured()) return;
-  const buffer = await renderInvoicePdf({
-    title: 'COMMISSION INVOICE',
-    number: input.invoiceNumber,
-    issuedAt: new Date(),
-    store: {
-      legalName: 'ClosetX',
-      address: 'ClosetX Platform Services',
-      gstin: 'PLATFORM-GSTIN',
-      stateCode: input.store.stateCode,
-    },
-    consumer: {
-      name: input.store.legalName,
-      billingAddress: input.store.address,
-      gstin: input.store.gstin,
-    },
-    lines: [
-      {
-        description: `Platform commission for order ${input.orderId}`,
-        hsn: '9985',
-        qty: 1,
-        unitPricePaise: input.commissionPaise,
-        gstRateBp: 1800,
-        taxableValuePaise: input.commissionPaise,
-        cgstPaise: input.cgst,
-        sgstPaise: input.sgst,
-        igstPaise: input.igst,
-        totalPaise: input.commissionPaise + input.cgst + input.sgst + input.igst,
-      },
-    ],
-    totals: {
-      subtotalPaise: input.commissionPaise,
-      discountPaise: 0,
-      taxableValuePaise: input.commissionPaise,
-      cgstPaise: input.cgst,
-      sgstPaise: input.sgst,
-      igstPaise: input.igst,
-      tcsPaise: 0,
-      grandTotalPaise: input.grandTotal,
-    },
-    footer: `Commission invoice issued by ClosetX to ${input.store.legalName} (${input.store.gstin}). Eligible for input tax credit.`,
-  });
-  const up = await uploadObject(buffer, {
-    ...documentPdfLocation(input.store.legalEntityId, input.invoiceId),
-    resourceType: 'raw',
-    contentType: 'application/pdf',
-    visibility: 'private',
-  });
-  await db.update(invoices).set({ pdfKey: up.publicId }).where(eq(invoices.id, input.invoiceId));
 }

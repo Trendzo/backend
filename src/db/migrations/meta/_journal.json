@@ -778,6 +778,13 @@
       "when": 1794650428000,
       "tag": "0109_document_numbering",
       "breakpoints": true
+    },
+    {
+      "idx": 111,
+      "version": "7",
+      "when": 1794650429000,
+      "tag": "0110_money_rules_3",
+      "breakpoints": true
     }
   ]
 }

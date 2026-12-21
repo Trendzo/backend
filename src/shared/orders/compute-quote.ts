@@ -33,14 +33,12 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { isAcceptingOrders } from '@/shared/store/order-acceptance.js';
 import { toEnginePromotion } from '@/shared/discounts/engine-promotion.js';
 import { compute } from '@/shared/discounts/compute.js';
-import { allocateProportional } from '@/shared/money/allocate.js';
 import { resolveGstRateBp } from '@/shared/pos/gst-rates.js';
 import type {
   Cart,
   CartLine,
   EngineConfig,
   EnginePromotion,
-  PricingBreakdown,
 } from '@/shared/discounts/types.js';
 import type {
   AppliedTo,
@@ -574,8 +572,8 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
     });
   }
 
-  // ── Per-item allocations (proportional to line subtotal) ──
-  const lineAllocations = allocateDiscountsToLines(cartLines, breakdown);
+  // ── Per-item allocations and GST: priced once, per line, by the engine ──
+  const lineAllocations = breakdown.lines;
 
   // ── Per-line priced output (zero math on the client) ──
   const lines: PricedLine[] = cartLines.map((l) => {
@@ -656,53 +654,6 @@ export type QuoteContext = Awaited<ReturnType<typeof computeQuote>>;
 
 // ─────────────── helpers (moved from place-order.ts; shared by quote + placement) ───────────────
 
-export type LineAllocation = {
-  retailerPromo: number;
-  platformPromo: number;
-  coupon: number;
-  points: number;
-  gst: number;
-};
-
-/**
- * Allocate aggregate discounts + tax to individual lines in proportion to line subtotal, by
- * largest remainder (`allocateProportional`): every share is whole paise, the shares add up to the
- * aggregate EXACTLY, and no line is more than one paisa from its exact share. (It used to floor each
- * line and dump the crumbs on the last one, which skewed the last line and, on a tiny last line,
- * could allocate it more discount than it costs.)
- */
-export function allocateDiscountsToLines(
-  lines: CartLine[],
-  breakdown: PricingBreakdown,
-): Map<string, LineAllocation> {
-  const weights = lines.map((l) => l.unitPricePaise * l.qty);
-  const weighted = weights.some((w) => w > 0);
-  const totalGst = breakdown.cgstPaise + breakdown.sgstPaise + breakdown.igstPaise;
-  // Nothing to apportion by on an all-free cart: whatever there is rides on the last line.
-  const split = (total: number): number[] =>
-    weighted
-      ? allocateProportional(total, weights)
-      : weights.map((_, i) => (i === weights.length - 1 ? total : 0));
-
-  const retailerPromo = split(breakdown.retailerPromoDiscountPaise);
-  const platformPromo = split(breakdown.platformPromoDiscountPaise);
-  const coupon = split(breakdown.couponDiscountPaise);
-  const points = split(breakdown.loyaltyDiscountPaise);
-  const gst = split(totalGst);
-
-  const out = new Map<string, LineAllocation>();
-  lines.forEach((l, i) => {
-    out.set(l.lineId, {
-      retailerPromo: retailerPromo[i]!,
-      platformPromo: platformPromo[i]!,
-      coupon: coupon[i]!,
-      points: points[i]!,
-      gst: gst[i]!,
-    });
-  });
-  return out;
-}
-
 export async function loadEngineConfig(
   database: typeof Db,
   store: typeof retailerStores.$inferSelect,
@@ -715,6 +666,7 @@ export async function loadEngineConfig(
     'base_delivery_fee_table',
     'surge_multiplier',
     'tcs_rate_bp',
+    'coupon_gst_mode',
   ];
   const rows = await database.query.platformConfig.findMany({
     where: inArray(platformConfig.key, keys),
@@ -736,6 +688,7 @@ export async function loadEngineConfig(
       },
     surgeMultiplier: (map.get('surge_multiplier') as number) ?? 1.0,
     tcsRateBp: (map.get('tcs_rate_bp') as number) ?? 100,
+    couponGstMode: map.get('coupon_gst_mode') === 'customer' ? 'customer' : 'platform',
   };
   if (store.deliveryOverridePaise !== null) {
     cfg.deliveryOverridePaise = store.deliveryOverridePaise;

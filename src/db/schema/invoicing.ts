@@ -81,6 +81,11 @@ export const invoices = pgTable(
     subtotalPaise: integer('subtotal_paise').notNull(),
     discountPaise: integer('discount_paise').notNull().default(0),
     taxableValuePaise: integer('taxable_value_paise').notNull(),
+    // Rules 2 documents: the part of the total ClosetX pays the seller ("paid by ClosetX": a platform-funded
+    // discount and the GST on it). The customer's own payment is total - this.
+    platformFundedPaise: integer('platform_funded_paise').notNull().default(0),
+    // Rounding to the whole rupee (counter bills). 0 for online orders, which are exact to the paisa.
+    roundOffPaise: integer('round_off_paise').notNull().default(0),
     taxSplitKind: taxSplitKind('tax_split_kind').notNull(),
     cgstPaise: integer('cgst_paise').notNull().default(0),
     sgstPaise: integer('sgst_paise').notNull().default(0),
@@ -132,17 +137,30 @@ export const invoices = pgTable(
       'invoices_source_guard',
       sql`(${t.orderId} IS NOT NULL) <> (${t.posSaleId} IS NOT NULL)`,
     ),
-    // GST split must match jurisdiction — same invariant as orders.
+    // GST split must match jurisdiction — same invariant as orders. Legacy documents folded TCS into
+    // the total; documents issued under rules 2 do not (TCS is a memo: it is withheld from the seller's
+    // payout, never charged to the buyer), and their total is exactly taxable + tax + round-off.
     gstSplitGuard: check(
       'invoices_gst_split_guard',
-      sql`(${t.taxSplitKind} = 'intra_state'
+      sql`${t.calcVersion} < 2 AND (
+          (${t.taxSplitKind} = 'intra_state'
             AND ${t.igstPaise} = 0
             AND ${t.cgstPaise} + ${t.sgstPaise} + ${t.taxableValuePaise} >= 0
             AND ${t.cgstPaise} + ${t.sgstPaise} = ${t.grandTotalPaise} - ${t.subtotalPaise} + ${t.discountPaise} - ${t.tcsPaise})
-        OR (${t.taxSplitKind} = 'inter_state'
+          OR (${t.taxSplitKind} = 'inter_state'
             AND ${t.cgstPaise} = 0
             AND ${t.sgstPaise} = 0
-            AND ${t.igstPaise} = ${t.grandTotalPaise} - ${t.subtotalPaise} + ${t.discountPaise} - ${t.tcsPaise})`,
+            AND ${t.igstPaise} = ${t.grandTotalPaise} - ${t.subtotalPaise} + ${t.discountPaise} - ${t.tcsPaise})
+        ) OR ${t.calcVersion} >= 2 AND (
+          ${t.taxableValuePaise} = ${t.subtotalPaise} - ${t.discountPaise}
+          AND ${t.grandTotalPaise} = ${t.taxableValuePaise} + ${t.cgstPaise} + ${t.sgstPaise} + ${t.igstPaise} + ${t.roundOffPaise}
+          AND ((${t.taxSplitKind} = 'intra_state' AND ${t.igstPaise} = 0)
+            OR (${t.taxSplitKind} = 'inter_state' AND ${t.cgstPaise} = 0 AND ${t.sgstPaise} = 0))
+        )`,
+    ),
+    platformFundedGuard: check(
+      'invoices_platform_funded_guard',
+      sql`${t.platformFundedPaise} >= 0 AND ${t.platformFundedPaise} <= ${t.grandTotalPaise}`,
     ),
   }),
 );
@@ -220,6 +238,49 @@ export const creditNotes = pgTable(
     numberFormatGuard: check(
       'credit_notes_number_format_guard',
       sql`${t.calcVersion} < 2 OR ${t.creditNoteNumber} ~ '^[A-Z]{3}/[0-9]{4}/[0-9]{6}$'`,
+    ),
+  }),
+);
+
+/**
+ * The lines of an invoice, as issued. The PDF, the GST reports and every credit note read THESE rows,
+ * never the order they came from, so a document always reproduces exactly as it was issued.
+ * `taxable = gross - discount` (discount = what the SELLER gave up; a ClosetX-funded discount is not
+ * one) and `line_total = taxable + cgst + sgst + igst`, per line.
+ */
+export const invoiceLines = pgTable(
+  'invoice_lines',
+  {
+    id: text('id').primaryKey(),
+    invoiceId: text('invoice_id')
+      .notNull()
+      .references(() => invoices.id),
+    lineNo: smallint('line_no').notNull(),
+    // What the line came from: an order item or a counter-sale item (commission lines have neither).
+    orderItemId: text('order_item_id'),
+    posSaleItemId: text('pos_sale_item_id'),
+    description: text('description').notNull(),
+    hsn: text('hsn'),
+    qty: integer('qty').notNull(),
+    unitPricePaise: integer('unit_price_paise').notNull(),
+    grossPaise: integer('gross_paise').notNull(),
+    discountPaise: integer('discount_paise').notNull().default(0),
+    taxableValuePaise: integer('taxable_value_paise').notNull(),
+    gstRateBp: integer('gst_rate_bp').notNull(),
+    cgstPaise: integer('cgst_paise').notNull().default(0),
+    sgstPaise: integer('sgst_paise').notNull().default(0),
+    igstPaise: integer('igst_paise').notNull().default(0),
+    lineTotalPaise: integer('line_total_paise').notNull(),
+  },
+  (t) => ({
+    invoiceLineUniq: uniqueIndex('invoice_lines_invoice_line_uniq').on(t.invoiceId, t.lineNo),
+    orderItemIdx: index('invoice_lines_order_item_idx').on(t.orderItemId),
+    posSaleItemIdx: index('invoice_lines_pos_sale_item_idx').on(t.posSaleItemId),
+    mathGuard: check(
+      'invoice_lines_math_guard',
+      sql`${t.qty} > 0
+        AND ${t.taxableValuePaise} = ${t.grossPaise} - ${t.discountPaise}
+        AND ${t.lineTotalPaise} = ${t.taxableValuePaise} + ${t.cgstPaise} + ${t.sgstPaise} + ${t.igstPaise}`,
     ),
   }),
 );

@@ -465,6 +465,8 @@ export async function placeOrder(
       itemsSubtotalPaise: breakdown.lineSubtotalPaise,
       retailerPromoPaise: breakdown.retailerPromoDiscountPaise,
       retailerFundedDiscountPaise: breakdown.retailerFundedDiscountPaise,
+      couponGstMode: breakdown.couponGstMode,
+      gstTopUpPaise: breakdown.gstTopUpPaise,
       platformPromoPaise: breakdown.platformPromoDiscountPaise,
       couponPaise: breakdown.couponDiscountPaise,
       pointsRedeemedPaise: breakdown.loyaltyDiscountPaise,
@@ -537,6 +539,8 @@ export async function placeOrder(
           unitMrpPaise: v.pricePaise,
         }),
         gstAllocPaise: allocs.gst,
+        retailerFundedAllocPaise: allocs.retailerFunded,
+        gstTopUpAllocPaise: allocs.gstTopUp,
         netLinePaise: netLine,
       });
     }
@@ -750,6 +754,10 @@ function pricingFromOrderRow(o: typeof orders.$inferSelect): PricingBreakdown {
     shippingSubsidyPaise: 0,
     postPromoSubtotalPaise:
       o.itemsSubtotalPaise - o.retailerPromoPaise - o.platformPromoPaise,
+    supplyValuePaise: Math.max(0, o.itemsSubtotalPaise - o.retailerFundedDiscountPaise),
+    gstTopUpPaise: o.gstTopUpPaise,
+    couponGstMode: o.couponGstMode,
+    lines: new Map(),
     taxBasePaise:
       o.itemsSubtotalPaise -
       o.retailerPromoPaise -

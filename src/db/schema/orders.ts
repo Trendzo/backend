@@ -25,6 +25,7 @@ import {
   orderStatus,
   paymentMethod,
   paymentStatus,
+  couponGstMode,
   taxSplitKind,
 } from './enums.js';
 import { consumers, deliveryAgents } from './identity.js';
@@ -163,9 +164,16 @@ export const orders = pgTable(
     /**
      * Which money rules this order was placed under. 1 = before promotion funding existed:
      * every discount is reimbursed to the retailer. 2 = `retailerFundedDiscountPaise` says how
-     * much of the discount the retailer bears. One column, so grandfathering is one condition.
+     * much of the discount the retailer bears. 3 = per-line GST, and the GST invoice is written on the
+     * value of supply (a ClosetX-funded discount is a payment to the retailer, not a price cut).
+     * One column, so grandfathering is one condition.
      */
-    moneyRulesVersion: smallint('money_rules_version').notNull().default(2),
+    moneyRulesVersion: smallint('money_rules_version').notNull().default(3),
+    // Rules 3: who bears the GST on a platform-funded discount, as set when the order was placed.
+    couponGstMode: couponGstMode('coupon_gst_mode').notNull().default('platform'),
+    // Rules 3, 'platform' mode: GST ClosetX pays on its own discounts so the invoice can carry the tax
+    // on the full supply value. Added to the reimbursement; 0 in 'customer' mode.
+    gstTopUpPaise: integer('gst_topup_paise').notNull().default(0),
     // Part of retailerPromo + platformPromo + coupon that the retailer funds (promotion.funded_by).
     // Loyalty points are always platform-funded.
     retailerFundedDiscountPaise: integer('retailer_funded_discount_paise').notNull().default(0),
@@ -381,6 +389,10 @@ export const orderItems = pgTable(
     pointsAllocPaise: integer('points_alloc_paise').notNull().default(0),
     gstRateBp: integer('gst_rate_bp').notNull(), // 500 = 5%, 1200 = 12%, 1800 = 18%
     gstAllocPaise: integer('gst_alloc_paise').notNull(),
+    // Rules 3: the part of this line's discount the retailer funds (so supply value = subtotal - this),
+    // and the GST top-up ClosetX pays on the line.
+    retailerFundedAllocPaise: integer('retailer_funded_alloc_paise').notNull().default(0),
+    gstTopUpAllocPaise: integer('gst_topup_alloc_paise').notNull().default(0),
     netLinePaise: integer('net_line_paise').notNull(), // after discounts + tax
 
     outcome: orderItemOutcome('outcome').notNull().default('pending_delivery'),

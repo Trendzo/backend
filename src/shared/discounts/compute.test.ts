@@ -7,6 +7,7 @@ const CONFIG: EngineConfig = {
   baseDeliveryFee: { express: 9900, standard: 4900, pickup: 0, try_and_buy: 9900 },
   surgeMultiplier: 1.0,
   tcsRateBp: 100,
+  couponGstMode: 'platform',
 };
 
 // Two lines: ₹1000 + ₹2000, GST 5%.

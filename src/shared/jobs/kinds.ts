@@ -20,6 +20,8 @@ export const MoneyJobKind = {
   RefundLoyaltyCreditBack: 'refund.loyalty_credit_back',
   /** Issue the credit note for a refund. Subject: refund id. */
   RefundCreditNote: 'refund.credit_note',
+  /** Draw the PDF of an issued document (invoice or credit note) from its stored rows. Subject: document id. */
+  DocumentRender: 'document.render',
   /** Tell the customer a refund is on its way. Subject: refund id. */
   RefundConsumerNotify: 'refund.consumer_notify',
 } as const;

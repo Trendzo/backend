@@ -1,8 +1,19 @@
 /**
- * PDF render for consumer tax invoices, supplementary invoices, and credit notes.
- * Sync render via pdfkit → returns a Buffer. Caller uploads to Cloudinary.
+ * PDF layout for every GST document (tax invoice, supplementary, counter bill, commission invoice,
+ * credit note) and the billing statement. Pure: it draws what it is given and reads no database.
+ * Callers build the input from the STORED document rows (see render.ts), never from the order.
+ *
+ * Text is set in an embedded Noto Sans (SIL OFL, assets/fonts) because the built-in PDF fonts have no
+ * rupee sign. The font files ship with the repo; the Docker image copies the whole tree, and the path
+ * below resolves to the same `assets/` directory from both `src/` and the compiled `dist/`.
  */
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import PDFDocument from 'pdfkit';
+
+const FONT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../assets/fonts');
+export const BODY_FONT_FILE = path.join(FONT_DIR, 'NotoSans-Regular.ttf');
+export const BOLD_FONT_FILE = path.join(FONT_DIR, 'NotoSans-Bold.ttf');
 
 export type InvoiceLine = {
   description: string;
@@ -40,8 +51,12 @@ export type InvoiceRenderInput = {
     cgstPaise: number;
     sgstPaise: number;
     igstPaise: number;
-    tcsPaise: number;
+    /** Shown only when given (a billing statement). GST documents leave it out: TCS is never charged to the buyer. */
+    tcsPaise?: number;
+    roundOffPaise?: number;
     grandTotalPaise: number;
+    /** Part of the total ClosetX pays the seller (a ClosetX-funded discount and the GST on it). */
+    paidByPlatformPaise?: number;
   };
   footer?: string;
   /** Reference to parent invoice number — only for credit notes. */
@@ -52,9 +67,18 @@ export type InvoiceRenderInput = {
 
 const rupees = (paise: number) => `₹${(paise / 100).toFixed(2)}`;
 
+/** The date in India, as printed on the document: 21 Dec 2026. */
+export function formatIstDate(at: Date): string {
+  return new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' })
+    .format(at)
+    .replace(/,/g, '');
+}
+
 export function renderInvoicePdf(input: InvoiceRenderInput): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: 'A4', margin: 40 });
+    const doc = new PDFDocument({ size: 'A4', margin: 40, font: BODY_FONT_FILE });
+    doc.registerFont('Body', BODY_FONT_FILE);
+    doc.registerFont('Bold', BOLD_FONT_FILE);
     const chunks: Buffer[] = [];
     doc.on('data', (c: Buffer) => chunks.push(c));
     doc.on('end', () => resolve(Buffer.concat(chunks)));
@@ -64,9 +88,7 @@ export function renderInvoicePdf(input: InvoiceRenderInput): Promise<Buffer> {
     doc.fontSize(18).text(input.title, { align: 'center' });
     doc.moveDown(0.3);
     doc.fontSize(10).text(`Number: ${input.number}`, { align: 'center' });
-    doc.text(`Issued: ${input.issuedAt.toISOString().slice(0, 19).replace('T', ' ')} UTC`, {
-      align: 'center',
-    });
+    doc.text(`Date: ${formatIstDate(input.issuedAt)}`, { align: 'center' });
     if (input.parentInvoiceNumber) {
       doc.text(`Against invoice: ${input.parentInvoiceNumber}`, { align: 'center' });
     }
@@ -74,15 +96,15 @@ export function renderInvoicePdf(input: InvoiceRenderInput): Promise<Buffer> {
 
     // Store + consumer block
     const colY = doc.y;
-    doc.fontSize(10).font('Helvetica-Bold').text('Issued by (Seller)', 40, colY);
-    doc.font('Helvetica').text(input.store.legalName, 40, colY + 14);
+    doc.fontSize(10).font('Bold').text('Issued by (Seller)', 40, colY);
+    doc.font('Body').text(input.store.legalName, 40, colY + 14);
     doc.text(input.store.address, 40, colY + 28, { width: 240 });
     doc.text(`GSTIN: ${input.store.gstin}`, 40, doc.y + 4);
     doc.text(`State code: ${input.store.stateCode}`);
 
     const consumerY = colY;
-    doc.font('Helvetica-Bold').text('Billed to (Consumer)', 320, consumerY);
-    doc.font('Helvetica').text(input.consumer.name, 320, consumerY + 14);
+    doc.font('Bold').text('Billed to (Consumer)', 320, consumerY);
+    doc.font('Body').text(input.consumer.name, 320, consumerY + 14);
     doc.text(input.consumer.billingAddress, 320, consumerY + 28, { width: 230 });
     if (input.consumer.gstin) {
       doc.text(`GSTIN: ${input.consumer.gstin}`, 320, doc.y + 4);
@@ -90,8 +112,7 @@ export function renderInvoicePdf(input: InvoiceRenderInput): Promise<Buffer> {
 
     doc.moveDown(2);
     if (input.reason) {
-      doc.font('Helvetica-Oblique').text(`Reason: ${input.reason}`);
-      doc.font('Helvetica');
+      doc.font('Body').text(`Reason: ${input.reason}`);
       doc.moveDown(0.5);
     }
 
@@ -106,12 +127,12 @@ export function renderInvoicePdf(input: InvoiceRenderInput): Promise<Buffer> {
       runX += w;
     }
 
-    doc.fontSize(8).font('Helvetica-Bold');
+    doc.fontSize(8).font('Bold');
     cols.forEach((c, i) => doc.text(c, colX[i]!, tableTop, { width: colWidths[i]!, align: 'left' }));
     doc.moveTo(40, tableTop + 12).lineTo(555, tableTop + 12).stroke();
 
     let rowY = tableTop + 16;
-    doc.font('Helvetica');
+    doc.font('Body');
     for (const ln of input.lines) {
       const row = [
         ln.description,
@@ -139,25 +160,33 @@ export function renderInvoicePdf(input: InvoiceRenderInput): Promise<Buffer> {
     rowY += 10;
 
     // Totals
+    const t = input.totals;
     const labels: Array<[string, number]> = [
-      ['Subtotal', input.totals.subtotalPaise],
-      ['Discount', -input.totals.discountPaise],
-      ['Taxable value', input.totals.taxableValuePaise],
-      ['CGST', input.totals.cgstPaise],
-      ['SGST', input.totals.sgstPaise],
-      ['IGST', input.totals.igstPaise],
-      ['TCS', input.totals.tcsPaise],
-      ['Grand total', input.totals.grandTotalPaise],
+      ['Subtotal', t.subtotalPaise],
+      ['Discount', -t.discountPaise],
+      ['Taxable value', t.taxableValuePaise],
+      ['CGST', t.cgstPaise],
+      ['SGST', t.sgstPaise],
+      ['IGST', t.igstPaise],
+      ...(t.roundOffPaise ? ([['Round off', t.roundOffPaise]] as Array<[string, number]>) : []),
+      ...(t.tcsPaise ? ([['TCS', t.tcsPaise]] as Array<[string, number]>) : []),
+      ['Total value of supply', t.grandTotalPaise],
+      ...(t.paidByPlatformPaise
+        ? ([
+            ['Paid by ClosetX', -t.paidByPlatformPaise],
+            ['Paid by customer', t.grandTotalPaise - t.paidByPlatformPaise],
+          ] as Array<[string, number]>)
+        : []),
     ];
     doc.fontSize(10);
     for (const [label, amount] of labels) {
-      doc.text(label, 350, rowY, { width: 100, align: 'right' });
+      doc.text(label, 330, rowY, { width: 120, align: 'right' });
       doc.text(rupees(amount), 460, rowY, { width: 95, align: 'right' });
       rowY += 14;
     }
 
     rowY += 20;
-    doc.fontSize(8).font('Helvetica-Oblique');
+    doc.fontSize(8).font('Body');
     doc.text(
       input.footer ??
         `Issued by ClosetX on behalf of ${input.store.legalName} under GSTIN ${input.store.gstin}.`,

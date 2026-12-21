@@ -125,6 +125,8 @@ export async function loadSettlementOrders(
       couponAllocPaise: orderItems.couponAllocPaise,
       pointsAllocPaise: orderItems.pointsAllocPaise,
       gstAllocPaise: orderItems.gstAllocPaise,
+      retailerFundedAllocPaise: orderItems.retailerFundedAllocPaise,
+      gstTopUpAllocPaise: orderItems.gstTopUpAllocPaise,
     })
     .from(orderItems)
     .where(inArray(orderItems.orderId, ids))
@@ -172,6 +174,8 @@ export async function loadSettlementOrders(
       discountAllocPaise:
         it.retailerPromoAllocPaise + it.platformPromoAllocPaise + it.couponAllocPaise + it.pointsAllocPaise,
       gstAllocPaise: it.gstAllocPaise,
+      retailerFundedAllocPaise: it.retailerFundedAllocPaise,
+      gstTopUpAllocPaise: it.gstTopUpAllocPaise,
       sold: !refundedItems.has(it.id) && !NOT_SOLD_OUTCOMES.has(it.outcome),
     });
     linesByOrder.set(it.orderId, list);

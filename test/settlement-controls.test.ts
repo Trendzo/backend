@@ -445,13 +445,15 @@ describe('promotion funding: only platform-funded discounts are reimbursed', () 
     const platform = await closedOrderWithCoupon('platform');
     expect(platform.order.couponPaise).toBe(5000);
     expect(platform.order.retailerFundedDiscountPaise).toBe(0);
-    expect(platform.line.reimbursementPaise).toBe(5000);
+    // ClosetX reimburses its coupon plus (default 'platform' mode) the GST it pays on it.
+    expect(platform.line.reimbursementPaise).toBe(5000 + platform.order.gstTopUpPaise);
+    expect(platform.order.gstTopUpPaise).toBeGreaterThan(0);
 
     const retailer = await closedOrderWithCoupon('retailer');
     expect(retailer.order.couponPaise).toBe(5000);
     expect(retailer.order.retailerFundedDiscountPaise).toBe(5000);
     expect(retailer.line.reimbursementPaise).toBe(0);
-    expect(retailer.order.moneyRulesVersion).toBe(2);
+    expect(retailer.order.moneyRulesVersion).toBe(3);
   });
 
   it('a retailer-issued promotion cannot be platform-funded', async () => {

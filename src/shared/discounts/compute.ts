@@ -37,7 +37,8 @@ import type {
 import { eligibleLines, ineligibilityReason } from './eligibility.js';
 import { resolveClubbing } from './clubbing.js';
 import { applyLoyaltyRedemption, loyaltyEarned } from './loyalty.js';
-import { gstSplit, tcsWithheld } from './tax.js';
+import { tcsWithheld } from './tax.js';
+import { priceLines } from './line-pricing.js';
 import { applyDiscountCap } from './cap.js';
 import { computeTaxBase } from './tax-base.js';
 import type {
@@ -220,12 +221,24 @@ export function compute(input: ComputeInput): PricingBreakdown {
     loyaltyPaise: loyaltyDiscountPaise,
   });
 
-  const { cgstPaise, sgstPaise, igstPaise } = gstSplit(
-    taxBasePaise,
-    cart.lines,
-    cart.consumerStateCode,
-    cart.storeStateCode,
-  );
+  // GST per line (see line-pricing.ts): the customer's tax, the value of supply the invoice is
+  // written on, and ClosetX's top-up when it pays the GST on a platform-funded discount.
+  const pricing = priceLines({
+    lines: cart.lines,
+    discounts: {
+      retailerPromoPaise: retailerPromoDiscountPaise,
+      platformPromoPaise: platformPromoDiscountPaise,
+      couponPaise: cappedCouponDiscountPaise,
+      pointsPaise: loyaltyDiscountPaise,
+      retailerFundedPaise: Math.min(
+        retailerFundedPromoPaise + retailerFundedCouponPaise,
+        retailerPromoDiscountPaise + platformPromoDiscountPaise + cappedCouponDiscountPaise + loyaltyDiscountPaise,
+      ),
+    },
+    mode: config.couponGstMode,
+    split: cart.consumerStateCode === cart.storeStateCode ? 'intra_state' : 'inter_state',
+  });
+  const { cgstPaise, sgstPaise, igstPaise } = pricing;
 
   // 7. Delivery + fees.
   const baseDelivery =
@@ -235,7 +248,7 @@ export function compute(input: ComputeInput): PricingBreakdown {
   const handlingFeePaise = config.handlingFeePaise ?? 0;
   const convenienceFeePaise = config.convenienceFeePaise ?? 0;
 
-  const tcsPaise = tcsWithheld(taxBasePaise, config.tcsRateBp);
+  const tcsPaise = tcsWithheld(pricing.supplyValuePaise, config.tcsRateBp);
 
   // 8. Total. (TCS is informational — not added to consumer's bill; held from retailer payout.)
   const totalPaise =
@@ -270,6 +283,10 @@ export function compute(input: ComputeInput): PricingBreakdown {
     shippingSubsidyPaise,
     postPromoSubtotalPaise,
     taxBasePaise,
+    supplyValuePaise: pricing.supplyValuePaise,
+    gstTopUpPaise: pricing.gstTopUpPaise,
+    couponGstMode: config.couponGstMode,
+    lines: pricing.lines,
     cgstPaise,
     sgstPaise,
     igstPaise,

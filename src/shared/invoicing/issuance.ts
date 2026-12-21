@@ -1,15 +1,11 @@
 /**
  * Consumer-facing invoice + credit-note issuance.
  *
- * Tax invoice: issued once per order on delivery. Idempotent.
- * Supplementary: issued per held-item resolved to consumer-kept (redelivered or collected).
+ * Tax invoice: issued once per order on delivery, dated by the delivery. Idempotent.
+ * Supplementary: issued per held item resolved to consumer-kept (redelivered or collected).
  * Credit note: issued per refund that succeeds.
  *
- * All numbering goes through reserveNextSequence() so series stay gap-free per
- * (legal_entity, fiscal_year, series).
- *
- * PDF render happens AFTER the issuance txn commits — render failures only leave pdfUrl=null
- * and never block the invoice row itself. A retry job can backfill.
+ * Invoices are written by `insertInvoice` (number + header + lines + the PDF job, in one transaction).
  */
 import { documentPdfLocation, documentPdfUrl } from './document-url.js';
 import { and, eq } from 'drizzle-orm';
@@ -26,8 +22,10 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
+import { insertInvoice } from './insert-invoice.js';
 import { DocumentSeries, nextDocumentNumber } from './numbering.js';
-import { renderInvoicePdf, type InvoiceLine } from './pdf.js';
+import { orderItemInvoiceLine, orderItemPlatformFundedPaise } from './order-lines.js';
+import { renderInvoicePdf } from './pdf.js';
 
 type Kind = 'tax_invoice' | 'supplementary_invoice';
 
@@ -38,12 +36,11 @@ export type IssueInvoiceResult = {
   pdfUrl: string | null;
 };
 
-const SERIES = {
-  tax_invoice: DocumentSeries.taxInvoice,
-  supplementary_invoice: DocumentSeries.supplementaryInvoice,
-} as const;
-
-/** Issue a tax invoice (or supplementary) for an order. */
+/**
+ * Issue a tax invoice (or a supplementary one for a held item) for an order. Idempotent: the database
+ * allows one tax invoice per order and one invoice per held item. The invoice is dated by the delivery,
+ * not by when this job runs, and its PDF is drawn later by the outbox from the rows written here.
+ */
 export async function issueInvoiceForOrder(input: {
   orderId: string;
   kind?: Kind;
@@ -51,279 +48,65 @@ export async function issueInvoiceForOrder(input: {
   heldItemId?: string;
 }): Promise<IssueInvoiceResult> {
   const kind: Kind = input.kind ?? 'tax_invoice';
+  if (kind === 'supplementary_invoice' && !input.heldItemId) {
+    throw new AppError(422, ErrorCode.ValidationError, 'heldItemId required for supplementary invoice');
+  }
 
   return await db.transaction(async (tx) => {
-    // Idempotency for tax invoices: one per (orderId, tax_invoice).
-    if (kind === 'tax_invoice') {
-      const existing = await tx.query.invoices.findFirst({
-        where: and(eq(invoices.orderId, input.orderId), eq(invoices.kind, 'tax_invoice')),
-      });
-      if (existing) {
-        return {
-          invoiceId: existing.id,
-          invoiceNumber: existing.invoiceNumber,
-          alreadyExisted: true,
-          pdfUrl: await documentPdfUrl(existing),
-        };
-      }
+    const existing =
+      kind === 'tax_invoice'
+        ? await tx.query.invoices.findFirst({
+            where: and(eq(invoices.orderId, input.orderId), eq(invoices.kind, 'tax_invoice')),
+          })
+        : await tx.query.invoices.findFirst({ where: eq(invoices.heldItemId, input.heldItemId!) });
+    if (existing) {
+      return {
+        invoiceId: existing.id,
+        invoiceNumber: existing.invoiceNumber,
+        alreadyExisted: true,
+        pdfUrl: await documentPdfUrl(existing),
+      };
     }
 
-    // A supplementary invoice covers exactly one held item (UNIQUE(held_item_id) is the backstop).
-    if (kind === 'supplementary_invoice' && input.heldItemId) {
-      const match = await tx.query.invoices.findFirst({
-        where: eq(invoices.heldItemId, input.heldItemId),
-      });
-      if (match) {
-        return {
-          invoiceId: match.id,
-          invoiceNumber: match.invoiceNumber,
-          alreadyExisted: true,
-          pdfUrl: await documentPdfUrl(match),
-        };
-      }
-    }
-
-    // Load order + store + items (and heldItem for supplementary).
-    const order = await tx.query.orders.findFirst({
-      where: eq(ordersTable.id, input.orderId),
-    });
+    const order = await tx.query.orders.findFirst({ where: eq(ordersTable.id, input.orderId) });
     if (!order) throw new AppError(404, ErrorCode.OrderNotFound, 'Order not found');
-
-    const store = await tx.query.retailerStores.findFirst({
-      where: eq(retailerStoresTable.id, order.storeId),
-    });
+    const store = await tx.query.retailerStores.findFirst({ where: eq(retailerStoresTable.id, order.storeId) });
     if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
 
-    let lineRows: typeof orderItemsTable.$inferSelect[] = [];
+    let lineRows: (typeof orderItemsTable.$inferSelect)[];
     if (kind === 'tax_invoice') {
       lineRows = await tx
         .select()
         .from(orderItemsTable)
-        .where(eq(orderItemsTable.orderId, input.orderId));
+        .where(eq(orderItemsTable.orderId, input.orderId))
+        .orderBy(orderItemsTable.id);
     } else {
-      // supplementary: only the orderItem linked via the held item.
-      if (!input.heldItemId) {
-        throw new AppError(
-          422,
-          ErrorCode.ValidationError,
-          'heldItemId required for supplementary invoice',
-        );
-      }
       const heldRow = await tx.query.heldItems.findFirst({
-        where: eq(heldItemsTable.id, input.heldItemId),
+        where: eq(heldItemsTable.id, input.heldItemId!),
         with: { return: { with: { orderItem: true } } },
       });
       if (!heldRow) throw new AppError(404, ErrorCode.HeldItemNotFound, 'Held item not found');
       lineRows = [heldRow.return.orderItem];
     }
+    if (lineRows.length === 0) throw new AppError(409, ErrorCode.InvalidState, 'No items to invoice');
 
-    if (lineRows.length === 0) {
-      throw new AppError(409, ErrorCode.InvalidState, 'No items to invoice');
-    }
-
-    // Totals.
-    let subtotalPaise = 0;
-    let discountPaise = 0;
-    let cgstPaise = 0;
-    let sgstPaise = 0;
-    let igstPaise = 0;
-
-    const split = order.taxSplitKind;
-    for (const li of lineRows) {
-      subtotalPaise += li.lineSubtotalPaise;
-      discountPaise +=
-        li.retailerPromoAllocPaise +
-        li.platformPromoAllocPaise +
-        li.couponAllocPaise +
-        li.pointsAllocPaise;
-      const tax = li.gstAllocPaise;
-      if (split === 'intra_state') {
-        const half = Math.floor(tax / 2);
-        cgstPaise += half;
-        sgstPaise += tax - half;
-      } else {
-        igstPaise += tax;
-      }
-    }
-    const taxableValuePaise = subtotalPaise - discountPaise;
-    // TCS: rate snap × taxableValue.
-    const tcsPaise = Math.floor((taxableValuePaise * order.tcsRateBpSnap) / 10_000);
-    const grandTotalPaise =
-      taxableValuePaise + cgstPaise + sgstPaise + igstPaise + tcsPaise;
-
-    // The document is dated by the event it records (delivery), not by when this job happens to run:
-    // a retry after midnight on 31 March must still land in the year the goods were delivered.
-    const issuedAt = kind === 'tax_invoice' && order.deliveredAt ? order.deliveredAt : new Date();
-    const series = SERIES[kind];
-    const { fiscalYear, sequenceNo, number: invoiceNumber } = await nextDocumentNumber(tx, {
-      legalEntityId: store.legalEntityId,
-      series,
-      issuedAt,
-    });
-
-    const billingAddress = buildBillingAddress(order);
-
-    const invoiceId = newId('inv');
-    await tx.insert(invoices).values({
-      id: invoiceId,
+    const { invoiceId, invoiceNumber } = await insertInvoice(tx, {
       kind,
+      series: kind === 'tax_invoice' ? DocumentSeries.taxInvoice : DocumentSeries.supplementaryInvoice,
+      issuedAt: kind === 'tax_invoice' && order.deliveredAt ? order.deliveredAt : new Date(),
       legalEntityId: store.legalEntityId,
-      fiscalYear,
-      series,
-      sequenceNo,
-      invoiceNumber,
-      calcVersion: 2,
-      heldItemId: kind === 'supplementary_invoice' ? (input.heldItemId ?? null) : null,
-      orderId: order.id,
       storeId: store.id,
-      consumerNameSnap: order.consumerNameSnap,
-      consumerBillingAddressSnap: billingAddress,
-      consumerGstinSnap: null,
-      storeLegalNameSnap: store.legalName,
-      storeAddressSnap: store.address,
-      storeGstinSnap: store.gstin,
-      storeStateCodeSnap: store.stateCode,
-      subtotalPaise,
-      discountPaise,
-      taxableValuePaise,
-      taxSplitKind: split,
-      cgstPaise,
-      sgstPaise,
-      igstPaise,
-      tcsPaise,
+      source: { orderId: order.id },
+      heldItemId: kind === 'supplementary_invoice' ? input.heldItemId! : null,
+      seller: { name: store.legalName, address: store.address, gstin: store.gstin, stateCode: store.stateCode },
+      recipient: { name: order.consumerNameSnap, address: buildBillingAddress(order), gstin: null },
+      taxSplitKind: order.taxSplitKind,
+      lines: lineRows.map((li) => orderItemInvoiceLine(order, li)),
+      platformFundedPaise: lineRows.reduce((s, li) => s + orderItemPlatformFundedPaise(order, li), 0),
       tcsRateBpSnap: order.tcsRateBpSnap,
-      grandTotalPaise,
-      pdfUrl: null,
-      status: 'issued',
-      issuedAt,
     });
-
-    // Snapshot for post-commit pdf render.
-    const renderInput = {
-      invoiceId,
-      invoiceNumber,
-      kind,
-      lineRows,
-      order,
-      store,
-      taxSplit: split,
-      cgstPaise,
-      sgstPaise,
-      igstPaise,
-      tcsPaise,
-      grandTotalPaise,
-      subtotalPaise,
-      discountPaise,
-      taxableValuePaise,
-      consumerName: order.consumerNameSnap,
-      billingAddress,
-    };
-
-    // Schedule render after the txn commits (don't block, but settle within request).
-    setImmediate(() => {
-      void renderAndUploadInvoicePdf(renderInput).catch((err) => {
-        console.error(
-          `[invoicing] PDF render failed for invoice ${invoiceId}: ${(err as Error).message}`,
-        );
-      });
-    });
-
-    return {
-      invoiceId,
-      invoiceNumber,
-      alreadyExisted: false,
-      pdfUrl: null,
-    };
+    return { invoiceId, invoiceNumber, alreadyExisted: false, pdfUrl: null };
   });
-}
-
-async function renderAndUploadInvoicePdf(input: {
-  invoiceId: string;
-  invoiceNumber: string;
-  kind: Kind;
-  lineRows: typeof orderItemsTable.$inferSelect[];
-  order: typeof ordersTable.$inferSelect;
-  store: typeof retailerStoresTable.$inferSelect;
-  taxSplit: 'intra_state' | 'inter_state';
-  cgstPaise: number;
-  sgstPaise: number;
-  igstPaise: number;
-  tcsPaise: number;
-  grandTotalPaise: number;
-  subtotalPaise: number;
-  discountPaise: number;
-  taxableValuePaise: number;
-  consumerName: string;
-  billingAddress: string;
-}): Promise<void> {
-  if (!isStorageConfigured()) {
-    return; // skip in environments without media uploads
-  }
-  const lines: InvoiceLine[] = input.lineRows.map((li) => {
-    const tax = li.gstAllocPaise;
-    const cgst = input.taxSplit === 'intra_state' ? Math.floor(tax / 2) : 0;
-    const sgst = input.taxSplit === 'intra_state' ? tax - cgst : 0;
-    const igst = input.taxSplit === 'inter_state' ? tax : 0;
-    const taxable =
-      li.lineSubtotalPaise -
-      (li.retailerPromoAllocPaise +
-        li.platformPromoAllocPaise +
-        li.couponAllocPaise +
-        li.pointsAllocPaise);
-    return {
-      description: `${li.listingNameSnap} (${li.attributesLabelSnap})`,
-      hsn: li.hsnSnap,
-      qty: li.qty,
-      unitPricePaise: li.unitPricePaise,
-      gstRateBp: li.gstRateBp,
-      taxableValuePaise: taxable,
-      cgstPaise: cgst,
-      sgstPaise: sgst,
-      igstPaise: igst,
-      totalPaise: taxable + tax,
-    };
-  });
-
-  const titleMap: Record<Kind, string> = {
-    tax_invoice: 'TAX INVOICE',
-    supplementary_invoice: 'SUPPLEMENTARY TAX INVOICE',
-  };
-
-  const buffer = await renderInvoicePdf({
-    title: titleMap[input.kind],
-    number: input.invoiceNumber,
-    issuedAt: new Date(),
-    store: {
-      legalName: input.store.legalName,
-      address: input.store.address,
-      gstin: input.store.gstin,
-      stateCode: input.store.stateCode,
-    },
-    consumer: {
-      name: input.consumerName,
-      billingAddress: input.billingAddress,
-      gstin: null,
-    },
-    lines,
-    totals: {
-      subtotalPaise: input.subtotalPaise,
-      discountPaise: input.discountPaise,
-      taxableValuePaise: input.taxableValuePaise,
-      cgstPaise: input.cgstPaise,
-      sgstPaise: input.sgstPaise,
-      igstPaise: input.igstPaise,
-      tcsPaise: input.tcsPaise,
-      grandTotalPaise: input.grandTotalPaise,
-    },
-  });
-
-  const up = await uploadObject(buffer, {
-    ...documentPdfLocation(input.store.legalEntityId, input.invoiceId),
-    resourceType: 'raw',
-    contentType: 'application/pdf',
-    visibility: 'private',
-  });
-  await db.update(invoices).set({ pdfKey: up.publicId }).where(eq(invoices.id, input.invoiceId));
 }
 
 export type IssueCreditNoteResult = {
