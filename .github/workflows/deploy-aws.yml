@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       migrate:
-        description: "Run drizzle migrations before starting the new version"
+        description: "Back up the database, then apply pending migrations before starting the new version (on by default; push deploys always migrate)"
         type: boolean
-        default: false
+        default: true
 permissions:
   id-token: write
   contents: read
@@ -41,7 +41,9 @@ jobs:
       - name: Deploy via SSM (server verifies image, health, logs; rolls itself back on failure)
         id: deploy
         run: |
-          MIG=no; [ "${{ inputs.migrate }}" = "true" ] && MIG=migrate
+          # Pushes have no inputs, so they migrate too: code must never run ahead of its schema.
+          # deploy.sh backs the database up first and checks the result; a failed migration aborts before the swap.
+          MIG=migrate; [ "${{ inputs.migrate }}" = "false" ] && MIG=no
           bash .github/scripts/ssm-run.sh "$INSTANCE_ID" "/srv/app/deploy.sh backend ${{ github.sha }} $MIG"
       - name: Public smoke test (https://api.trendzonow.com/health)
         id: smoke
