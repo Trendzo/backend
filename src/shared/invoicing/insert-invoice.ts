@@ -9,6 +9,7 @@
 import { invoiceLines, invoices } from '@/db/schema/index.js';
 import type { Executor } from '@/shared/db/executor.js';
 import { newId } from '@/shared/ids.js';
+import { computeTcs } from '@/shared/money/tcs.js';
 import { enqueueJob } from '@/shared/jobs/outbox.js';
 import { MoneyJobKind } from '@/shared/jobs/kinds.js';
 import { nextDocumentNumber, type DocumentSeries } from './numbering.js';
@@ -106,7 +107,7 @@ export async function insertInvoice(
     cgstPaise,
     sgstPaise,
     igstPaise,
-    tcsPaise: Math.floor((taxableValuePaise * tcsRateBpSnap) / 10_000),
+    tcsPaise: computeTcs(taxableValuePaise, tcsRateBpSnap),
     tcsRateBpSnap,
     grandTotalPaise: taxableValuePaise + cgstPaise + sgstPaise + igstPaise + roundOffPaise,
     pdfUrl: null,

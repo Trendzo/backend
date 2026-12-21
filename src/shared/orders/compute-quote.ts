@@ -14,6 +14,7 @@
  * (a snapshot read); the authoritative guard is the atomic reserve inside the
  * placement transaction.
  */
+import { readTcsRateBp } from '@/shared/money/tcs.js';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
@@ -665,7 +666,6 @@ export async function loadEngineConfig(
     'max_redeem_fraction_bp',
     'base_delivery_fee_table',
     'surge_multiplier',
-    'tcs_rate_bp',
     'coupon_gst_mode',
   ];
   const rows = await database.query.platformConfig.findMany({
@@ -687,7 +687,7 @@ export async function loadEngineConfig(
         try_and_buy: 9900,
       },
     surgeMultiplier: (map.get('surge_multiplier') as number) ?? 1.0,
-    tcsRateBp: (map.get('tcs_rate_bp') as number) ?? 100,
+    tcsRateBp: await readTcsRateBp(database),
     couponGstMode: map.get('coupon_gst_mode') === 'customer' ? 'customer' : 'platform',
   };
   if (store.deliveryOverridePaise !== null) {

@@ -37,7 +37,7 @@ import type {
 import { eligibleLines, ineligibilityReason } from './eligibility.js';
 import { resolveClubbing } from './clubbing.js';
 import { applyLoyaltyRedemption, loyaltyEarned } from './loyalty.js';
-import { tcsWithheld } from './tax.js';
+import { computeTcs } from '@/shared/money/tcs.js';
 import { priceLines } from './line-pricing.js';
 import { applyDiscountCap } from './cap.js';
 import { computeTaxBase } from './tax-base.js';
@@ -248,7 +248,7 @@ export function compute(input: ComputeInput): PricingBreakdown {
   const handlingFeePaise = config.handlingFeePaise ?? 0;
   const convenienceFeePaise = config.convenienceFeePaise ?? 0;
 
-  const tcsPaise = tcsWithheld(pricing.supplyValuePaise, config.tcsRateBp);
+  const tcsPaise = computeTcs(pricing.supplyValuePaise, config.tcsRateBp);
 
   // 8. Total. (TCS is informational — not added to consumer's bill; held from retailer payout.)
   const totalPaise =

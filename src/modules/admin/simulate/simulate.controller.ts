@@ -1,4 +1,5 @@
 import { toEnginePromotion } from '@/shared/discounts/engine-promotion.js';
+import { readTcsRateBp } from '@/shared/money/tcs.js';
 import { eq, inArray } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -36,7 +37,6 @@ async function loadEngineConfig(body: z.infer<typeof SimulateSchema>): Promise<E
     'max_redeem_fraction_bp',
     'base_delivery_fee_table',
     'surge_multiplier',
-    'tcs_rate_bp',
     'coupon_gst_mode',
   ];
   const rows = await db.query.platformConfig.findMany({
@@ -58,7 +58,7 @@ async function loadEngineConfig(body: z.infer<typeof SimulateSchema>): Promise<E
         try_and_buy: 9900,
       },
     surgeMultiplier: (map.get('surge_multiplier') as number) ?? 1.0,
-    tcsRateBp: (map.get('tcs_rate_bp') as number) ?? 100,
+    tcsRateBp: await readTcsRateBp(db),
     couponGstMode: map.get('coupon_gst_mode') === 'customer' ? 'customer' : 'platform',
     ...(body.deliveryOverridePaise !== undefined && {
       deliveryOverridePaise: body.deliveryOverridePaise,

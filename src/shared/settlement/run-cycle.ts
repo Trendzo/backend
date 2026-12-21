@@ -235,6 +235,7 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
           commissionPaise: BigInt(s.commissionPaise),
           commissionTaxPaise: BigInt(s.commissionTaxPaise),
           tcsPaise: BigInt(s.tcsPaise),
+          tcsRateBpSnap: s.tcsRateBpSnap,
           refundsPaise: BigInt(s.refundsPaise),
           netPaise: BigInt(s.netPaise),
         })),

@@ -536,6 +536,8 @@ export const payoutOrders = pgTable(
     commissionPaise: bigint('commission_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     commissionTaxPaise: bigint('commission_tax_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     tcsPaise: bigint('tcs_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // The rate the TCS above was taken at (the order's snapshot): a later rate change never rewrites a payout.
+    tcsRateBpSnap: integer('tcs_rate_bp_snap').notNull().default(0),
     refundsPaise: bigint('refunds_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     netPaise: bigint('net_paise', { mode: 'bigint' }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),

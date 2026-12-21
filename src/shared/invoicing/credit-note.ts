@@ -11,6 +11,7 @@ import { creditNoteLines, creditNotes, invoices } from '@/db/schema/index.js';
 import type { Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
+import { computeTcs } from '@/shared/money/tcs.js';
 import { MoneyJobKind } from '@/shared/jobs/kinds.js';
 import { enqueueJob } from '@/shared/jobs/outbox.js';
 import { ensureInvoiceLines } from './ensure-lines.js';
@@ -121,7 +122,7 @@ export async function insertCreditNote(
     cgstReversedPaise: cgst,
     sgstReversedPaise: sgst,
     igstReversedPaise: igst,
-    tcsReversedPaise: Math.floor((taxable * parent.tcsRateBpSnap) / 10_000),
+    tcsReversedPaise: computeTcs(taxable, parent.tcsRateBpSnap),
     grandTotalReversedPaise: taxable + cgst + sgst + igst,
     pdfUrl: null,
     issuedAt: input.issuedAt,

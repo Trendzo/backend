@@ -799,6 +799,13 @@
       "when": 1794650431000,
       "tag": "0112_commission_per_payout",
       "breakpoints": true
+    },
+    {
+      "idx": 114,
+      "version": "7",
+      "when": 1794650432000,
+      "tag": "0113_tcs_rate_schedule",
+      "breakpoints": true
     }
   ]
 }

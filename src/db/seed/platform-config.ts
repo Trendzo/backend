@@ -5,7 +5,6 @@
  * Run via the seed orchestrator (`src/db/seed/run.ts`) — NEVER auto-executed.
  */
 
-import { env } from '@/config/env.js';
 import type { db as Db } from '@/db/client.js';
 import { platformConfig } from '@/db/schema/index.js';
 
@@ -59,11 +58,6 @@ export const PLATFORM_CONFIG_DEFAULTS: readonly ConfigRow[] = [
     description: 'Driver base payout per delivery method, in paise',
   },
   { key: 'surge_multiplier', value: 1.0, description: 'Hook for future dynamic pricing' },
-  {
-    key: 'tcs_rate_bp',
-    value: env.TCS_RATE_BP,
-    description: 'TCS withheld per transaction (sourced from env at seed time)',
-  },
 
   // Windows / timers
   {

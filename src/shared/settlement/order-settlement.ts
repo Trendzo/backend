@@ -27,6 +27,7 @@
  * caller supplies a fully loaded `SettlementOrder`.
  */
 import { allocateProportional } from '@/shared/money/allocate.js';
+import { computeTcs } from '@/shared/money/tcs.js';
 
 export type SettlementLine = {
   lineSubtotalPaise: number;
@@ -79,6 +80,8 @@ export type OrderSettlement = {
   commissionPaise: number;
   commissionTaxPaise: number;
   tcsPaise: number;
+  /** The rate the TCS was taken at (the order's snapshot). */
+  tcsRateBpSnap: number;
   refundsPaise: number;
   netPaise: number;
 };
@@ -148,7 +151,7 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
   // price after every discount.
   const tcsBase = Math.max(0, itemsKept - (order.moneyRulesVersion >= 3 ? retailerFundedKept : discountKept));
   const reimbursement = platformFundedKept + gstTopUpKept;
-  const tcs = bpOf(tcsBase, order.tcsRateBpSnap);
+  const tcs = computeTcs(tcsBase, order.tcsRateBpSnap);
 
   const gross = order.grandTotalPaise;
   const net =
@@ -171,6 +174,7 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
     commissionPaise: commission,
     commissionTaxPaise: commissionTax,
     tcsPaise: tcs,
+    tcsRateBpSnap: order.tcsRateBpSnap,
     refundsPaise: order.nonReturnRefundsPaise,
     netPaise: net,
   };
@@ -185,6 +189,7 @@ export const ZERO_SETTLEMENT: OrderSettlement = {
   commissionPaise: 0,
   commissionTaxPaise: 0,
   tcsPaise: 0,
+  tcsRateBpSnap: 0,
   refundsPaise: 0,
   netPaise: 0,
 };

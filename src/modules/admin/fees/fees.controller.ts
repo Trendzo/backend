@@ -1,4 +1,4 @@
-import { eq, inArray, ne } from 'drizzle-orm';
+import { asc, desc, eq, gt, inArray, ne } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
@@ -6,10 +6,13 @@ import {
   platformConfig,
   retailerAccounts,
   retailerStores,
+  tcsRates,
 } from '@/db/schema/index.js';
 import { ok } from '@/shared/http/envelope.js';
 import { gateMoneyAction } from '@/shared/approvals/gate.js';
-import { AppError } from '@/shared/errors/app-error.js';
+import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { newId } from '@/shared/ids.js';
+import { readTcsRateBp } from '@/shared/money/tcs.js';
 import { notifyStoreAccounts } from '@/shared/notify-store.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
@@ -25,7 +28,6 @@ const DELIVERY_METHODS = ['express', 'standard', 'pickup', 'try_and_buy'] as con
 const FEE_CONFIG_KEYS = [
   'base_delivery_fee_table',
   'surge_multiplier',
-  'tcs_rate_bp',
   'coupon_gst_mode',
 ] as const;
 
@@ -50,7 +52,7 @@ export async function getFees() {
         try_and_buy: 9900,
       }),
       getConfigValue<number>('surge_multiplier', DEFAULT_SURGE_MULTIPLIER),
-      getConfigValue<number>('tcs_rate_bp', 100),
+      readTcsRateBp(db),
       getConfigValue<number>('gst_rate_bp', DEFAULT_GST_RATE_BP),
       getConfigValue<number>('default_platform_fee_bp', DEFAULT_PLATFORM_FEE_BP),
       getConfigValue<'customer' | 'platform'>('coupon_gst_mode', 'platform'),
@@ -94,6 +96,16 @@ export async function getFees() {
     };
   }
 
+  // The TCS schedule: when it last changed, and the rates still to start.
+  const tcsRows = await db.select().from(tcsRates).orderBy(desc(tcsRates.createdAt)).limit(1);
+  const tcsAdmin = tcsRows[0]?.createdByAdminId
+    ? await db.query.adminAccounts.findFirst({ where: eq(adminAccounts.id, tcsRows[0].createdByAdminId) })
+    : undefined;
+  const tcsLatest = tcsRows[0] ? { at: tcsRows[0].createdAt.toISOString(), by: tcsAdmin?.email ?? null } : null;
+  const tcsUpcoming = (await db.select().from(tcsRates).where(gt(tcsRates.effectiveFrom, new Date())).orderBy(asc(tcsRates.effectiveFrom))).map(
+    (r) => ({ rateBp: r.rateBp, effectiveFrom: r.effectiveFrom.toISOString() }),
+  );
+
   // Per-retailer overrides: stores with platformFeeBp different from default
   const overrideStores = await db.query.retailerStores.findMany({
     where: ne(retailerStores.platformFeeBp, defaultPlatformFeeBp),
@@ -123,7 +135,8 @@ export async function getFees() {
     interStateSplit: { igstBp: gstRateBp },
     delivery,
     platformFeeOverrides: overrides,
-    lastChanged,
+    lastChanged: { ...lastChanged, ...(tcsLatest ? { tcs_rate_bp: tcsLatest } : {}) },
+    tcsUpcoming,
   });
 }
 
@@ -142,7 +155,7 @@ export async function updateFees(input: {
   const change = {
     ...(body.baseDeliveryFee && { baseDeliveryFee: body.baseDeliveryFee }),
     ...(body.surgeMultiplier !== undefined && { surgeMultiplier: body.surgeMultiplier }),
-    ...(body.tcsRateBp !== undefined && { tcsRateBp: body.tcsRateBp }),
+    ...(body.tcsRateBp !== undefined && { tcsRateBp: body.tcsRateBp, tcsEffectiveFrom: body.tcsEffectiveFrom }),
     ...(body.couponGstMode !== undefined && { couponGstMode: body.couponGstMode }),
   };
 
@@ -191,7 +204,24 @@ export async function updateFees(input: {
       await updateKey('surge_multiplier', body.surgeMultiplier);
     }
     if (body.tcsRateBp !== undefined) {
-      await updateKey('tcs_rate_bp', body.tcsRateBp);
+      if (!body.tcsEffectiveFrom) throw AppError.validation('tcsEffectiveFrom is required with tcsRateBp');
+      const effectiveFrom = new Date(body.tcsEffectiveFrom);
+      before.tcs_rate_bp = await readTcsRateBp(tx);
+      try {
+        await tx.insert(tcsRates).values({
+          id: newId('tcsr'),
+          rateBp: body.tcsRateBp,
+          effectiveFrom,
+          createdByAdminId: auth.sub,
+          reason: body.reason ?? null,
+        });
+      } catch (err) {
+        if ((err as { code?: string }).code === '23505') {
+          throw new AppError(409, ErrorCode.InvalidState, 'A TCS rate already starts at that moment');
+        }
+        throw err;
+      }
+      updated.push('tcs_rate_bp');
     }
     if (body.couponGstMode !== undefined) {
       await updateKey('coupon_gst_mode', body.couponGstMode);

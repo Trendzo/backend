@@ -107,8 +107,6 @@ const EnvSchema = z
     // rather than inventing one.
     PUBLIC_SUPPORT_HOURS: z.string().optional(),
 
-    TCS_RATE_BP: z.coerce.number().int().nonnegative().default(100),
-
     // ClosetX's own legal identity: the seller on the commission invoices it issues to retailers.
     // Required in production (config/production-readiness.ts); there is no placeholder to fall back on.
     PLATFORM_LEGAL_NAME: z.string().trim().optional(),
