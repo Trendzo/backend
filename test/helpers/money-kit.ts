@@ -7,6 +7,7 @@
  *   createMoneyWorld(app)       admin + store(+owner, bank account) + consumer + variant
  *   placeOrder(world, opts)     consumer checkout; UPI orders are captured like Razorpay would
  *   driveToDelivered(world, id) accept → pack → handover → depart → mark-delivered (real OTP)
+ *   drainJobs()                 run the outbox worker until idle (invoices, loyalty, ...)
  *   closeOrder(world, id)       age the delivery past the return window and run the sweep
  *   raceAll / expectSingleWinner  fire N identical calls at once and assert on the outcome
  *   freezeClock / unfreezeClock   pin `new Date()` (DB `now()` is NOT affected)
@@ -33,6 +34,8 @@ import {
 } from '@/db/schema/index.js';
 import { signAccessToken } from '@/shared/auth/jwt.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import { registerMoneyJobHandlers } from '@/shared/jobs/handlers.js';
+import { runDueJobs } from '@/shared/jobs/outbox.js';
 import { enableMoneySimulation } from '@/shared/payments/simulation-guard.js';
 import { sweepAutoCloseDelivered } from '@/shared/orders/lifecycle-sweeps.js';
 import { settleGatewayCapture } from '@/shared/payments/settle-gateway.js';
@@ -263,10 +266,36 @@ export const retailerPost = (world: MoneyWorld, orderId: string, action: string,
   });
 
 /**
- * Walk an order through the store-delivered path with the REAL delivery OTP (read from the
- * order row, never a magic value). COD settles inside the delivery transition itself.
+ * Run the money outbox until nothing is due, exactly what the worker does in production every
+ * few seconds. Post-delivery work (tax invoice, commission invoice, loyalty) is queued in the
+ * delivery transaction and executed here.
  */
-export async function driveToDelivered(world: MoneyWorld, orderId: string) {
+export async function drainJobs(maxTicks = 20) {
+  // Registered here, not in the global test setup: that would load the real outbox before a test
+  // file's own `vi.mock`s (the outbox unit tests mock the admin notifier) could apply.
+  registerMoneyJobHandlers();
+  const total = { claimed: 0, succeeded: 0, retried: 0, dead: 0 };
+  for (let i = 0; i < maxTicks; i += 1) {
+    const r = await runDueJobs({ limit: 100 });
+    total.claimed += r.claimed;
+    total.succeeded += r.succeeded;
+    total.retried += r.retried;
+    total.dead += r.dead;
+    if (r.claimed === 0) break;
+  }
+  return total;
+}
+
+/**
+ * Walk an order through the store-delivered path with the REAL delivery OTP (read from the
+ * order row, never a magic value). COD settles inside the delivery transition itself. The
+ * post-delivery outbox jobs are drained afterwards (pass `drain: false` to inspect them queued).
+ */
+export async function driveToDelivered(
+  world: MoneyWorld,
+  orderId: string,
+  opts: { drain?: boolean } = {},
+) {
   if ((await orderRow(orderId)).status === 'routing') {
     expect((await retailerPost(world, orderId, 'accept')).statusCode).toBe(200);
   }
@@ -280,6 +309,7 @@ export async function driveToDelivered(world: MoneyWorld, orderId: string) {
   expect(otp, 'order has no delivery OTP').toBeTruthy();
   const res = await retailerPost(world, orderId, 'mark-delivered', { otp });
   expect(res.statusCode, res.body).toBe(200);
+  if (opts.drain ?? true) await drainJobs();
   return orderRow(orderId);
 }
 

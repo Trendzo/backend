@@ -92,7 +92,9 @@ export async function grantLoyaltyOnDelivery(orderId: string): Promise<number> {
   });
   if (!order) throw new AppError(404, ErrorCode.OrderNotFound, `Order ${orderId} not found`);
   if (order.loyaltyEarnedPoints > 0) return 0; // already credited
-  if (order.status !== 'delivered') return 0; // gate — only delivered earns
+  // Only an order that was delivered earns. It runs from the outbox shortly after delivery, so the
+  // order may already have been closed by the time it runs; a cancelled or returned-whole order earns nothing.
+  if (order.status !== 'delivered' && order.status !== 'closed') return 0;
 
   const cfg = await loadLoyaltyConfig();
   const basis =

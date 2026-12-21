@@ -16,6 +16,7 @@ vi.mock('./shared/jobs/leader-lock.js', () => ({
 vi.mock('./shared/jobs/outbox.js', () => ({
   runDueJobs: vi.fn(async () => ({ claimed: 0, succeeded: 0, retried: 0, dead: 0, reclaimed: 0 })),
 }));
+vi.mock('./shared/jobs/handlers.js', () => ({ registerMoneyJobHandlers: vi.fn() }));
 vi.mock('./shared/bulk-mockups/worker.js', () => ({ processBulkMockupQueue: vi.fn(async () => null) }));
 
 import { startBackgroundJobs } from './background-jobs.js';

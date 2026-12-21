@@ -14,11 +14,11 @@
  */
 import { planRecoveryForRefund } from '@/shared/settlement/recovery.js';
 import { eq } from 'drizzle-orm';
-import type { db as Db } from '@/db/client.js';
 import { refundDisbursements, refunds } from '@/db/schema/index.js';
 
-type Tx = Parameters<Parameters<typeof Db.transaction>[0]>[0];
-export type DbOrTx = typeof Db | Tx;
+import type { DbOrTx } from '@/shared/db/executor.js';
+
+export type { DbOrTx };
 
 export type RefundStatus =
   | 'pending'

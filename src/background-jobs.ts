@@ -18,6 +18,7 @@ import { runLifecycleSweeps } from './shared/orders/lifecycle-sweeps.js';
 import { processBulkMockupQueue } from './shared/bulk-mockups/worker.js';
 import { sweepGuestWorkspaces } from './shared/guest/sweep.js';
 import { withLeaderLock } from './shared/jobs/leader-lock.js';
+import { registerMoneyJobHandlers } from './shared/jobs/handlers.js';
 import { runDueJobs } from './shared/jobs/outbox.js';
 
 const ACCEPTANCE_SWEEP_INTERVAL_MS = 60_000;
@@ -43,6 +44,10 @@ export function startBackgroundJobs(
     log.info('background jobs disabled (BACKGROUND_JOBS_ENABLED=false)');
     return () => {};
   }
+
+  // The outbox worker below is the only thing that can run a queued job, so the handlers
+  // must exist in exactly the processes that run it.
+  registerMoneyJobHandlers();
 
   /**
    * One loop. `exclusive` loops run under a cluster-wide leader lock so two instances (a

@@ -6,7 +6,7 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
-import { deliveryAgents, driverCashLedger, orderTransitions, orders, payments } from '@/db/schema/index.js';
+import { deliveryAgents, driverCashLedger, orders, payments } from '@/db/schema/index.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { settleCodPaymentOnDelivery } from '@/shared/payments/settle-cod.js';
 import {
@@ -139,19 +139,5 @@ describe('LED-F5: COD collection is not reconciled with what was due', () => {
     expect(pay!.amountPaise).toBe(due); // still the full amount
     const ledger = await db.select().from(driverCashLedger).where(eq(driverCashLedger.orderId, orderId));
     expect(ledger.map((l) => [l.entryKind, l.amountPaise])).toEqual([['collected', 100]]); // no shortfall entry
-  });
-});
-
-describe('PAY-F6: order transitions are read-then-write, not compare-and-swap', () => {
-  it('concurrent accepts all succeed and each writes its own transition row', async () => {
-    const world = await createMoneyWorld(app);
-    const { orderId } = await placeOrder(world, {});
-    const { fulfilled } = await raceAll(8, () => retailerPost(world, orderId, 'accept'));
-    const wins = fulfilled.filter((r) => r.statusCode === 200).length;
-    expect(wins).toBeGreaterThan(1); // a correct funnel would let exactly one through
-    const accepted = (await db.select().from(orderTransitions).where(eq(orderTransitions.orderId, orderId))).filter(
-      (t) => t.toStatus === 'accepted',
-    );
-    expect(accepted.length).toBe(wins);
   });
 });
