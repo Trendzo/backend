@@ -8,8 +8,11 @@ import { getOtpConfig } from '@/shared/otp/config.js';
 import { OtpConfigQuery } from '@/shared/otp/body.js';
 import { LoginBody, SignupBody } from './auth.validators.js';
 
-// Password endpoints are the only ones a person can guess at (OTP logins verify a provider token).
+// Password endpoints can be guessed at; OTP logins verify a provider token, but each one calls the
+// provider, which costs money and can be used to probe numbers — so both are bounded per address.
+// (OTP is looser: many phones can share one carrier-grade NAT address.)
 const passwordLimit = rateLimit({ name: 'auth.password', max: 20, windowMs: 60_000, by: 'ip' });
+const otpLimit = rateLimit({ name: 'auth.otp', max: 60, windowMs: 60_000, by: 'ip' });
 
 const authRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post('/admin/login', { preHandler: passwordLimit, schema: { body: LoginBody } }, async (req) =>
@@ -28,7 +31,7 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
   // Phone-OTP logins. `/otp/login` is the provider-neutral path; `/otp/msg91` is kept
   // because shipped app builds only know that one (they send untagged MSG91 tokens).
   for (const path of ['/consumer/otp/login', '/consumer/otp/msg91']) {
-    app.post(path, { schema: { body: OtpLoginBody } }, async (req) =>
+    app.post(path, { preHandler: otpLimit, schema: { body: OtpLoginBody } }, async (req) =>
       ctrl.consumerOtpLogin({ body: req.body }),
     );
   }
@@ -42,7 +45,7 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
   );
 
   for (const path of ['/retailer/otp/login', '/retailer/otp/msg91']) {
-    app.post(path, { schema: { body: OtpLoginBody } }, async (req) =>
+    app.post(path, { preHandler: otpLimit, schema: { body: OtpLoginBody } }, async (req) =>
       ctrl.retailerOtpLogin({ body: req.body }),
     );
   }
@@ -54,12 +57,12 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
     guest.refresh({ body: req.body }),
   );
 
-  app.post('/retailer/onboarding-session', { schema: { body: OtpLoginBody } }, async (req) =>
+  app.post('/retailer/onboarding-session', { preHandler: otpLimit, schema: { body: OtpLoginBody } }, async (req) =>
     ctrl.retailerOnboardingSession({ body: req.body }),
   );
 
   for (const path of ['/driver/otp/login', '/driver/otp/msg91']) {
-    app.post(path, { schema: { body: OtpLoginBody } }, async (req) =>
+    app.post(path, { preHandler: otpLimit, schema: { body: OtpLoginBody } }, async (req) =>
       ctrl.driverOtpLogin({ body: req.body }),
     );
   }

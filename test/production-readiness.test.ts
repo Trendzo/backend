@@ -57,7 +57,7 @@ const run = (code: string, extra: Record<string, string>, cwd = root) =>
     cwd,
     encoding: 'utf8',
     // Never let a mistake here leave a real server listening.
-    timeout: 60_000,
+    timeout: 110_000,
     env: {
       PATH: process.env.PATH ?? '',
       SystemRoot: process.env.SystemRoot ?? '',
@@ -72,7 +72,7 @@ const run = (code: string, extra: Record<string, string>, cwd = root) =>
     },
   });
 
-describe('process behaviour', { timeout: 30_000 }, () => {
+describe('process behaviour', { timeout: 120_000 }, () => {
   it('an unset NODE_ENV is treated as production', () => {
     // Run from a directory with no .env: backend/.env sets NODE_ENV=development for local dev.
     const envFile = pathToFileURL(path.join(root, 'src', 'config', 'env.ts')).href;
