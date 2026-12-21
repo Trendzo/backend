@@ -33,6 +33,7 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { isAcceptingOrders } from '@/shared/store/order-acceptance.js';
 import { toEnginePromotion } from '@/shared/discounts/engine-promotion.js';
 import { compute } from '@/shared/discounts/compute.js';
+import { allocateProportional } from '@/shared/money/allocate.js';
 import { resolveGstRateBp } from '@/shared/pos/gst-rates.js';
 import type {
   Cart,
@@ -405,9 +406,12 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
 
   let address: typeof addresses.$inferSelect | undefined;
   if (input.addressId) {
-    address = await database.query.addresses.findFirst({
-      where: eq(addresses.id, input.addressId),
-    });
+    // Scoped to the caller: an address id is not a capability. A guest has no addresses.
+    address = input.consumerId
+      ? await database.query.addresses.findFirst({
+          where: and(eq(addresses.id, input.addressId), eq(addresses.consumerId, input.consumerId)),
+        })
+      : undefined;
     if (!address) throw new AppError(404, ErrorCode.NotFound, 'Address not found');
   } else if (input.deliveryMethod !== 'pickup' && consumer) {
     // Fall back to the consumer's default address when caller omits addressId.
@@ -661,47 +665,40 @@ export type LineAllocation = {
 };
 
 /**
- * Allocate aggregate discounts + tax to individual lines proportionally to line subtotal.
- * Last line picks up rounding crumbs so totals reconcile.
+ * Allocate aggregate discounts + tax to individual lines in proportion to line subtotal, by
+ * largest remainder (`allocateProportional`): every share is whole paise, the shares add up to the
+ * aggregate EXACTLY, and no line is more than one paisa from its exact share. (It used to floor each
+ * line and dump the crumbs on the last one, which skewed the last line and, on a tiny last line,
+ * could allocate it more discount than it costs.)
  */
 export function allocateDiscountsToLines(
   lines: CartLine[],
   breakdown: PricingBreakdown,
 ): Map<string, LineAllocation> {
-  const totalSubtotal = lines.reduce((s, l) => s + l.unitPricePaise * l.qty, 0);
+  const weights = lines.map((l) => l.unitPricePaise * l.qty);
+  const weighted = weights.some((w) => w > 0);
   const totalGst = breakdown.cgstPaise + breakdown.sgstPaise + breakdown.igstPaise;
-  const out = new Map<string, LineAllocation>();
-  let usedRetailer = 0;
-  let usedPlatform = 0;
-  let usedCoupon = 0;
-  let usedPoints = 0;
-  let usedGst = 0;
+  // Nothing to apportion by on an all-free cart: whatever there is rides on the last line.
+  const split = (total: number): number[] =>
+    weighted
+      ? allocateProportional(total, weights)
+      : weights.map((_, i) => (i === weights.length - 1 ? total : 0));
 
-  lines.forEach((l, idx) => {
-    const lineSubtotal = l.unitPricePaise * l.qty;
-    const isLast = idx === lines.length - 1;
-    const share = totalSubtotal === 0 ? 0 : lineSubtotal / totalSubtotal;
-    const alloc: LineAllocation = {
-      retailerPromo: isLast
-        ? breakdown.retailerPromoDiscountPaise - usedRetailer
-        : Math.floor(breakdown.retailerPromoDiscountPaise * share),
-      platformPromo: isLast
-        ? breakdown.platformPromoDiscountPaise - usedPlatform
-        : Math.floor(breakdown.platformPromoDiscountPaise * share),
-      coupon: isLast
-        ? breakdown.couponDiscountPaise - usedCoupon
-        : Math.floor(breakdown.couponDiscountPaise * share),
-      points: isLast
-        ? breakdown.loyaltyDiscountPaise - usedPoints
-        : Math.floor(breakdown.loyaltyDiscountPaise * share),
-      gst: isLast ? totalGst - usedGst : Math.floor(totalGst * share),
-    };
-    usedRetailer += alloc.retailerPromo;
-    usedPlatform += alloc.platformPromo;
-    usedCoupon += alloc.coupon;
-    usedPoints += alloc.points;
-    usedGst += alloc.gst;
-    out.set(l.lineId, alloc);
+  const retailerPromo = split(breakdown.retailerPromoDiscountPaise);
+  const platformPromo = split(breakdown.platformPromoDiscountPaise);
+  const coupon = split(breakdown.couponDiscountPaise);
+  const points = split(breakdown.loyaltyDiscountPaise);
+  const gst = split(totalGst);
+
+  const out = new Map<string, LineAllocation>();
+  lines.forEach((l, i) => {
+    out.set(l.lineId, {
+      retailerPromo: retailerPromo[i]!,
+      platformPromo: platformPromo[i]!,
+      coupon: coupon[i]!,
+      points: points[i]!,
+      gst: gst[i]!,
+    });
   });
   return out;
 }

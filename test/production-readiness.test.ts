@@ -72,7 +72,7 @@ const run = (code: string, extra: Record<string, string>, cwd = root) =>
     },
   });
 
-describe('process behaviour', () => {
+describe('process behaviour', { timeout: 30_000 }, () => {
   it('an unset NODE_ENV is treated as production', () => {
     // Run from a directory with no .env: backend/.env sets NODE_ENV=development for local dev.
     const envFile = pathToFileURL(path.join(root, 'src', 'config', 'env.ts')).href;

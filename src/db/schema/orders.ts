@@ -479,6 +479,11 @@ export const payments = pgTable(
   (t) => ({
     orderStatusIdx: index('payments_order_status_idx').on(t.orderId, t.status),
     idempotencyIdx: uniqueIndex('payments_idempotency_idx').on(t.idempotencyKey),
+    // A gateway reference names ONE payment row: refund matching, reconciliation and the webhook all
+    // look a payment up by it.
+    gatewayRefUniq: uniqueIndex('payments_gateway_ref_uniq')
+      .on(t.gatewayRef)
+      .where(sql`${t.gatewayRef} IS NOT NULL`),
     gatewayOrderIdx: index('payments_gateway_order_idx')
       .on(t.gatewayOrderId)
       .where(sql`${t.gatewayOrderId} IS NOT NULL`),

@@ -1,5 +1,6 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { ok } from '@/shared/http/envelope.js';
+import { rateLimit } from '@/shared/http/rate-limit.js';
 import * as ctrl from './auth.controller.js';
 import * as guest from '@/modules/retailer/guest/guest.controller.js';
 import { OtpLoginBody } from '@/shared/otp/body.js';
@@ -7,8 +8,11 @@ import { getOtpConfig } from '@/shared/otp/config.js';
 import { OtpConfigQuery } from '@/shared/otp/body.js';
 import { LoginBody, SignupBody } from './auth.validators.js';
 
+// Password endpoints are the only ones a person can guess at (OTP logins verify a provider token).
+const passwordLimit = rateLimit({ name: 'auth.password', max: 20, windowMs: 60_000, by: 'ip' });
+
 const authRoutes: FastifyPluginAsyncZod = async (app) => {
-  app.post('/admin/login', { schema: { body: LoginBody } }, async (req) =>
+  app.post('/admin/login', { preHandler: passwordLimit, schema: { body: LoginBody } }, async (req) =>
     ctrl.adminLogin({ body: req.body }),
   );
 
@@ -29,11 +33,11 @@ const authRoutes: FastifyPluginAsyncZod = async (app) => {
     );
   }
 
-  app.post('/retailer/signup', { schema: { body: SignupBody } }, async (req) =>
+  app.post('/retailer/signup', { preHandler: passwordLimit, schema: { body: SignupBody } }, async (req) =>
     ctrl.retailerSignup({ body: req.body }),
   );
 
-  app.post('/retailer/login', { schema: { body: LoginBody } }, async (req) =>
+  app.post('/retailer/login', { preHandler: passwordLimit, schema: { body: LoginBody } }, async (req) =>
     ctrl.retailerLogin({ body: req.body }),
   );
 

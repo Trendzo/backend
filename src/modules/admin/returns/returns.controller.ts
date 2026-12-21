@@ -171,15 +171,23 @@ export async function forceFail(input: {
 }
 
 export async function retryDisb(input: { dId: string; auth: AccessTokenPayload; requestId?: string }) {
-  await recordAudit({
-    actor: input.auth,
-    action: 'refund.retry_disbursement',
-    resourceKind: 'refund_disbursement',
-    resourceId: input.dId,
-    before: null,
-    after: null,
-    ...(input.requestId ? { requestId: input.requestId } : {}),
-  });
+  // The attempt is audited BEFORE it is made, in its own committed transaction: a retry that fails
+  // at the gateway is still on record, and a record is never left saying it happened if it did not
+  // get that far.
+  await db.transaction((tx) =>
+    recordAudit(
+      {
+        actor: input.auth,
+        action: 'refund.retry_disbursement',
+        resourceKind: 'refund_disbursement',
+        resourceId: input.dId,
+        before: null,
+        after: null,
+        ...(input.requestId ? { requestId: input.requestId } : {}),
+      },
+      { tx },
+    ),
+  );
   const r = await retryDisbursement(db, {
     disbursementId: input.dId,
     actor: { type: 'admin', id: input.auth.sub },

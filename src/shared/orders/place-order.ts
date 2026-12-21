@@ -31,6 +31,7 @@ import {
   variants,
   walletTransactions,
 } from '@/db/schema/index.js';
+import type { DbOrTx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { resolveGstRateBp } from '@/shared/pos/gst-rates.js';
 import type { PricingBreakdown } from '@/shared/discounts/types.js';
@@ -121,14 +122,30 @@ export type PlaceOrderResult = {
   payment?: GatewayCheckoutBlock;
 };
 
+/**
+ * The order already placed under `key` — but only ever the CALLER's. The key is globally unique, so
+ * a key that belongs to someone else must not replay THEIR order (their totals, their address) back
+ * to a different customer; it is a conflict the client resolves by choosing a new key.
+ */
+export async function findOrderByIdempotencyKey(
+  database: DbOrTx,
+  key: string,
+  consumerId: string,
+): Promise<typeof orders.$inferSelect | null> {
+  const row = await database.query.orders.findFirst({ where: eq(orders.idempotencyKey, key) });
+  if (!row) return null;
+  if (row.consumerId !== consumerId) {
+    throw new AppError(409, ErrorCode.IdempotencyConflict, 'This idempotency key is already in use');
+  }
+  return row;
+}
+
 export async function placeOrder(
   database: typeof Db,
   input: PlaceOrderInput,
 ): Promise<PlaceOrderResult> {
   // ── Idempotency check (outside the transaction; only short-circuit on success) ──
-  const existing = await database.query.orders.findFirst({
-    where: eq(orders.idempotencyKey, input.idempotencyKey),
-  });
+  const existing = await findOrderByIdempotencyKey(database, input.idempotencyKey, input.consumerId);
   if (existing) {
     // Re-load the breakdown from the snapshot columns so callers always see a consistent shape.
     return {
@@ -240,9 +257,7 @@ export async function placeOrder(
     const code = (err as { code?: string; cause?: { code?: string } })?.code
       ?? (err as { cause?: { code?: string } })?.cause?.code;
     if (code === '23505') {
-      const winner = await database.query.orders.findFirst({
-        where: eq(orders.idempotencyKey, input.idempotencyKey),
-      });
+      const winner = await findOrderByIdempotencyKey(database, input.idempotencyKey, input.consumerId);
       // A row under this exact (unique) key means a concurrent placement won — replay it.
       if (winner) {
         return {

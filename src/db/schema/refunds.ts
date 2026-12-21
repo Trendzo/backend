@@ -44,6 +44,7 @@ export const refunds = pgTable(
   (t) => ({
     orderIdx: index('refunds_order_idx').on(t.orderId),
     statusIdx: index('refunds_status_idx').on(t.status),
+    amountPositive: check('refunds_amount_positive', sql`${t.totalRefundPaise} > 0`),
   }),
 );
 
@@ -147,9 +148,7 @@ export const refundDisbursements = pgTable(
     processingIdx: index('refund_disbursements_processing_idx')
       .on(t.claimedAt)
       .where(sql`${t.status} = 'processing'`),
-    pendingSweepIdx: index('refund_disbursements_pending_sweep_idx')
-      .on(t.initiatedAt)
-      .where(sql`${t.status} = 'pending'`),
+    amountPositive: check('refund_disbursements_amount_positive', sql`${t.amountPaise} > 0`),
     cashHandoverIdx: index('refund_disbursements_cash_handover_idx')
       .on(t.cashHandoverId)
       .where(sql`${t.cashHandoverId} IS NOT NULL`),

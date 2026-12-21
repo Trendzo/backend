@@ -34,7 +34,6 @@ import type { db as Db } from '@/db/client.js';
 import {
   loyaltyTransactions,
   orderGroups,
-  orders,
   payments,
   promotionConsumerUsage,
   promotionRedemptions,
@@ -52,6 +51,7 @@ import { cancelOrder } from './cancel.js';
 import { computeCartQuote } from './compute-cart-quote.js';
 import type { RejectedCode } from './compute-quote.js';
 import {
+  findOrderByIdempotencyKey,
   placeOrder,
   type PlaceOrderInput,
   type PlaceOrderResult,
@@ -269,10 +269,11 @@ export async function placeGroupOrder(
 
   // ── Replay detection: the first bucket's child key marks a prior attempt.
   //    Reuse ITS group so a crash-resume fills the missing siblings in place. ──
-  const firstChild = await database.query.orders.findFirst({
-    where: eq(orders.idempotencyKey, childKey(input.idempotencyKey, storeIds[0]!)),
-    columns: { groupId: true },
-  });
+  const firstChild = await findOrderByIdempotencyKey(
+    database,
+    childKey(input.idempotencyKey, storeIds[0]!),
+    input.consumerId,
+  );
   let groupId: string;
   let freshGroup = false;
   if (firstChild) {
