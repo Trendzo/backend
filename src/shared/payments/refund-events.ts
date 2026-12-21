@@ -44,7 +44,18 @@ export async function handleRefundEvent(event: RefundEvent): Promise<void> {
 
   if (leg) {
     if (event.outcome === 'processed') {
-      await markLegSucceeded(db, leg.id, event.refundId, new Date());
+      const done = await markLegSucceeded(db, leg.id, event.refundId, new Date());
+      // The gateway paid a refund we had already failed: a successor leg exists (or was paid), so the
+      // customer may now be refunded twice. This is the double-pay signal — a human must look.
+      if (!done && leg.status === 'failed') {
+        await notifyAllAdmins({
+          kind: 'system',
+          title: 'Refund paid on a leg we had failed — possible double refund',
+          body: `Refund ${leg.refundId}: Razorpay processed ${event.refundId}, but its leg ${leg.id} was already failed and re-queued. Check the successor before it is sent.`,
+          deepLink: '/admin/refunds',
+          payload: { refundId: leg.refundId, disbursementId: leg.id, gatewayRefundId: event.refundId },
+        }).catch(() => undefined);
+      }
       return;
     }
     try {
@@ -72,7 +83,12 @@ export async function handleRefundEvent(event: RefundEvent): Promise<void> {
   }
 
   const [orphan] = await db
-    .select({ id: gatewayCaptureOrphans.id, amountPaise: gatewayCaptureOrphans.amountPaise, gatewayPaymentId: gatewayCaptureOrphans.gatewayPaymentId })
+    .select({
+      id: gatewayCaptureOrphans.id,
+      status: gatewayCaptureOrphans.status,
+      amountPaise: gatewayCaptureOrphans.amountPaise,
+      gatewayPaymentId: gatewayCaptureOrphans.gatewayPaymentId,
+    })
     .from(gatewayCaptureOrphans)
     .where(
       or(
@@ -84,10 +100,22 @@ export async function handleRefundEvent(event: RefundEvent): Promise<void> {
 
   if (orphan) {
     if (event.outcome === 'processed') {
-      await db
+      const [done] = await db
         .update(gatewayCaptureOrphans)
         .set({ status: 'refunded', gatewayRefundRef: event.refundId, resolvedAt: new Date(), failureMessage: null })
-        .where(and(eq(gatewayCaptureOrphans.id, orphan.id), eq(gatewayCaptureOrphans.status, 'refund_initiated')));
+        .where(and(eq(gatewayCaptureOrphans.id, orphan.id), inArray(gatewayCaptureOrphans.status, ['open', 'refund_initiated', 'refund_failed'])))
+        .returning({ id: gatewayCaptureOrphans.id });
+      // An admin closed it by hand, then the gateway paid it anyway: the customer is refunded and a
+      // manual resolution may have refunded them again elsewhere.
+      if (!done && orphan.status === 'resolved_manually') {
+        await notifyAllAdmins({
+          kind: 'system',
+          title: 'Orphan refund paid after it was resolved by hand',
+          body: `Razorpay processed refund ${event.refundId} for ${orphan.gatewayPaymentId}, which an admin had already resolved manually. Check it was not refunded twice.`,
+          deepLink: '/admin/payment-reconciliation',
+          payload: { orphanId: orphan.id, gatewayRefundId: event.refundId },
+        }).catch(() => undefined);
+      }
       return;
     }
     // Failed (including one we had marked refunded, then bounced): back on the desk. A row an admin

@@ -25,7 +25,7 @@ import { IdPrefix, newId } from '@/shared/ids.js';
 import { enqueueJob } from '@/shared/jobs/outbox.js';
 import { MoneyJobKind } from '@/shared/jobs/kinds.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
-import { sendGatewayRefund } from '@/shared/payments/gateway-refund.js';
+import { probeGatewayRefund, sendGatewayRefund } from '@/shared/payments/gateway-refund.js';
 
 export type OrphanReason =
   | 'already_paid'
@@ -140,7 +140,16 @@ export async function attemptOrphanRefund(database: typeof Db, orphanId: string)
       ),
     )
     .returning();
-  if (!row) return 'skipped';
+  if (!row) {
+    // Not claimable. If the gateway already accepted it and we are only waiting for it to finish,
+    // ask how it ended instead of trusting the webhook to arrive.
+    const held = await database.query.gatewayCaptureOrphans.findFirst({
+      where: eq(gatewayCaptureOrphans.id, orphanId),
+      columns: { id: true, status: true, gatewayRefundRef: true, amountPaise: true, gatewayPaymentId: true },
+    });
+    if (held?.status === 'refund_initiated' && held.gatewayRefundRef) return syncInFlightOrphan(database, held);
+    return 'skipped';
+  }
 
   const outcome = await sendGatewayRefund({
     key: row.id,
@@ -171,4 +180,71 @@ export async function attemptOrphanRefund(database: typeof Db, orphanId: string)
     .set({ status: 'open', failureMessage: outcome.message })
     .where(and(eq(gatewayCaptureOrphans.id, row.id), eq(gatewayCaptureOrphans.status, 'refund_initiated')));
   return 'indeterminate';
+}
+
+type HeldOrphan = { id: string; gatewayRefundRef: string | null; amountPaise: number; gatewayPaymentId: string };
+
+/**
+ * An orphan refund the gateway accepted but had not finished: ask how it ended. Never sends.
+ * `processed` → refunded; `failed` → back on the desk as `refund_failed`; otherwise left as it is.
+ */
+export async function syncInFlightOrphan(
+  database: typeof Db,
+  orphan: HeldOrphan,
+): Promise<'refunded' | 'in_flight' | 'refund_failed'> {
+  const probe = await probeGatewayRefund({ key: orphan.id, sourceGatewayRef: null, gatewayRef: orphan.gatewayRefundRef });
+  if (probe.kind !== 'found') return 'in_flight';
+  if (probe.refund.status === 'processed') {
+    await database
+      .update(gatewayCaptureOrphans)
+      .set({ status: 'refunded', resolvedAt: new Date(), failureMessage: null })
+      .where(and(eq(gatewayCaptureOrphans.id, orphan.id), eq(gatewayCaptureOrphans.status, 'refund_initiated')));
+    return 'refunded';
+  }
+  if (probe.refund.status !== 'failed') return 'in_flight';
+  const [moved] = await database
+    .update(gatewayCaptureOrphans)
+    .set({ status: 'refund_failed', failureMessage: `gateway reports refund ${orphan.gatewayRefundRef} failed` })
+    .where(and(eq(gatewayCaptureOrphans.id, orphan.id), eq(gatewayCaptureOrphans.status, 'refund_initiated')))
+    .returning({ id: gatewayCaptureOrphans.id });
+  if (moved) {
+    await notifyAllAdmins({
+      kind: 'system',
+      title: 'Orphan refund failed — needs retry',
+      body: `The refund of ₹${(orphan.amountPaise / 100).toFixed(2)} for ${orphan.gatewayPaymentId} bounced.`,
+      deepLink: '/admin/payment-reconciliation',
+      payload: { orphanId: orphan.id, gatewayRefundId: orphan.gatewayRefundRef },
+    }).catch(() => undefined);
+  }
+  return 'refund_failed';
+}
+
+/** The net under a lost webhook: settle every orphan refund that has been in flight for a while. */
+export async function syncInFlightOrphans(
+  database: typeof Db,
+  opts: { olderThanMs?: number; limit?: number } = {},
+): Promise<{ checked: number; finished: number }> {
+  const cutoff = new Date(Date.now() - (opts.olderThanMs ?? 15 * 60_000));
+  const rows = await database
+    .select({
+      id: gatewayCaptureOrphans.id,
+      gatewayRefundRef: gatewayCaptureOrphans.gatewayRefundRef,
+      amountPaise: gatewayCaptureOrphans.amountPaise,
+      gatewayPaymentId: gatewayCaptureOrphans.gatewayPaymentId,
+    })
+    .from(gatewayCaptureOrphans)
+    .where(
+      and(
+        eq(gatewayCaptureOrphans.status, 'refund_initiated'),
+        sql`${gatewayCaptureOrphans.gatewayRefundRef} IS NOT NULL`,
+        lt(gatewayCaptureOrphans.lastAttemptAt, cutoff),
+      ),
+    )
+    .limit(opts.limit ?? 100);
+  let finished = 0;
+  for (const row of rows) {
+    const outcome = await syncInFlightOrphan(database, row);
+    if (outcome !== 'in_flight') finished += 1;
+  }
+  return { checked: rows.length, finished };
 }

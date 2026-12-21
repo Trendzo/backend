@@ -334,8 +334,12 @@ export async function reconcileSettlement(exec: DbOrTx, settlementId: string): P
       cycleSucceeded.filter((p) => isRazorpayPaymentRef(p.gatewayRef)),
       (p) => baseRef(p.gatewayRef!),
     );
+    // A capture is "missing" only if NO settlement from this gateway lists it. The API window follows the
+    // gateway's creation time while this pass follows our settlement time, so a capture at 23:59 that
+    // settles at 00:01 is listed on day N and falls in day N+1's window here; that is not a gap.
+    const listedElsewhere = await listedByAnySettlement(tx, settlement.gatewayName, 'payment', [...expectedCaptures.keys()]);
     for (const [base, rows] of expectedCaptures) {
-      if (listedPayments.has(base)) continue;
+      if (listedPayments.has(base) || listedElsewhere.has(base)) continue;
       summary.missingInSettlement += 1;
       flag({
         entryId: null,
@@ -365,8 +369,14 @@ export async function reconcileSettlement(exec: DbOrTx, settlementId: string): P
             lt(refundDisbursements.settledAt, settlement.cycleEnd),
           ),
         );
+      const refundsElsewhere = await listedByAnySettlement(
+        tx,
+        settlement.gatewayName,
+        'refund',
+        cycleLegs.map((l) => l.gatewayRef!),
+      );
       for (const leg of cycleLegs) {
-        if (listedRefunds.has(leg.gatewayRef!)) continue;
+        if (listedRefunds.has(leg.gatewayRef!) || refundsElsewhere.has(leg.gatewayRef!)) continue;
         summary.missingInSettlement += 1;
         flag({
           entryId: null,
@@ -397,4 +407,26 @@ export async function reconcileSettlement(exec: DbOrTx, settlementId: string): P
 
     return summary;
   });
+}
+
+/** Which of `refs` does ANY settlement from this gateway list as an entry of `kind`? */
+async function listedByAnySettlement(
+  tx: DbOrTx,
+  gatewayName: string,
+  kind: 'payment' | 'refund',
+  refs: string[],
+): Promise<Set<string>> {
+  if (refs.length === 0) return new Set();
+  const rows = await tx
+    .selectDistinct({ ref: paymentSettlementEntries.gatewayRef })
+    .from(paymentSettlementEntries)
+    .innerJoin(paymentSettlements, eq(paymentSettlements.id, paymentSettlementEntries.settlementId))
+    .where(
+      and(
+        eq(paymentSettlements.gatewayName, gatewayName),
+        eq(paymentSettlementEntries.kind, kind),
+        inArray(paymentSettlementEntries.gatewayRef, refs),
+      ),
+    );
+  return new Set(rows.map((r) => r.ref));
 }

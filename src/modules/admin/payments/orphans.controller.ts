@@ -13,6 +13,7 @@ import { recordAudit } from '@/shared/audit.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { probeGatewayRefund } from '@/shared/payments/gateway-refund.js';
 import { attemptOrphanRefund } from '@/shared/payments/orphan-capture.js';
 import type { ListOrphansQuery, ResolveOrphanBody } from './orphans.validators.js';
 
@@ -62,6 +63,27 @@ export async function resolveOrphan(input: {
   body: z.infer<typeof ResolveOrphanBody>;
   requestId: string;
 }) {
+  const orphan = await db.query.gatewayCaptureOrphans.findFirst({ where: eq(gatewayCaptureOrphans.id, input.id) });
+  if (!orphan) throw AppError.notFound('Orphaned capture not found');
+  // An orphan we ever tried to refund may already be refunded at the gateway; closing it by hand then
+  // would leave an admin free to refund the customer again elsewhere. Ask the gateway first.
+  if (orphan.attempts > 0 || orphan.gatewayRefundRef) {
+    const probe = await probeGatewayRefund({
+      key: orphan.id,
+      sourceGatewayRef: orphan.gatewayPaymentId,
+      gatewayRef: orphan.gatewayRefundRef,
+    });
+    if (probe.kind === 'unreachable') {
+      throw new AppError(502, ErrorCode.PaymentFailed, `Could not confirm with the gateway (${probe.message}) — nothing was changed`);
+    }
+    if (probe.kind === 'found' && probe.refund.status !== 'failed') {
+      throw new AppError(
+        409,
+        ErrorCode.InvalidState,
+        `The gateway already has a refund for this capture (${probe.refund.status}). Use Retry to sync it instead of resolving by hand.`,
+      );
+    }
+  }
   const resolved = await db.transaction(async (tx) => {
     // Only a refund that is not moving may be closed by hand; one in flight would be paid twice.
     const [row] = await tx
@@ -76,6 +98,8 @@ export async function resolveOrphan(input: {
         and(
           eq(gatewayCaptureOrphans.id, input.id),
           inArray(gatewayCaptureOrphans.status, ['open', 'refund_failed']),
+          // A send that began after the gateway check above changes this and voids the decision.
+          eq(gatewayCaptureOrphans.attempts, orphan.attempts),
           isNull(gatewayCaptureOrphans.resolvedAt),
         ),
       )

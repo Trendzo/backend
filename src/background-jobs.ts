@@ -21,6 +21,7 @@ import { withLeaderLock } from './shared/jobs/leader-lock.js';
 import { registerMoneyJobHandlers } from './shared/jobs/handlers.js';
 import { runDueJobs } from './shared/jobs/outbox.js';
 import { reconcileRecentDays } from './shared/payments/reconcile-window.js';
+import { syncInFlightRefunds } from './shared/refunds/sync-in-flight.js';
 
 const ACCEPTANCE_SWEEP_INTERVAL_MS = 60_000;
 const DOOR_SWEEP_INTERVAL_MS = 60_000;
@@ -94,6 +95,10 @@ export function startBackgroundJobs(
     ),
     every('money-jobs', MONEY_JOBS_INTERVAL_MS, () => runDueJobs(), (r) => {
       if (r.claimed + r.reclaimed + r.dead > 0) log.info(r, 'money-jobs');
+    }),
+    // The net under a lost or disabled refund webhook: ask the gateway how long-pending refunds ended.
+    every('refund-sync', PAYMENT_RECON_INTERVAL_MS, () => syncInFlightRefunds(db), (r) => {
+      if (r.finished > 0) log.info(r, 'refund-sync');
     }),
     every('payment-reconciliation', PAYMENT_RECON_INTERVAL_MS, () => reconcileRecentDays(db), (r) => {
       if (r.created + r.failed > 0) log.info(r, 'payment-reconciliation');

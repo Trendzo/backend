@@ -163,6 +163,16 @@ describe('payments', () => {
     expect((await discrepanciesFor(id, ref))[0]).toMatchObject({ kind: 'missing_in_settlement' });
   });
 
+  it('a capture listed by an earlier window is not "missing" from the next one (the IST-midnight straddle)', async () => {
+    // Captured at 23:59 (the API's day N lists it) but settled by us at 00:01 (day N+1's window).
+    const { pay, ref } = await paidOrder();
+    const first = await reconcile([entry(ref, pay.amountPaise)], 'api');
+    expect((await entryFor(first.id, ref)).matchStatus).toBe('matched');
+
+    const next = await reconcile([entry('pay_listed_in_the_next_window', 100)], 'api');
+    expect(await discrepanciesFor(next.id, ref), 'no false alarm for a capture already reconciled').toEqual([]);
+  });
+
   it('cash at the door, the counter and the wallet are NEVER expected from the gateway', async () => {
     const world = await createMoneyWorld(app);
     const { orderId } = await placeOrder(world, { paymentMethod: 'cod' });

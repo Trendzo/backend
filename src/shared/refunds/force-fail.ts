@@ -14,8 +14,8 @@ import { eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { refundDisbursements } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
-import { getGateway } from '@/shared/payments/gateway.js';
-import { failTenderLeg } from '@/shared/refunds/tender-leg.js';
+import { probeGatewayRefund } from '@/shared/payments/gateway-refund.js';
+import { failTenderLeg, legClaimIsFresh, legMayHaveReachedGateway } from '@/shared/refunds/tender-leg.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
 import type { Tx } from '@/shared/db/executor.js';
 
@@ -33,16 +33,6 @@ export type ForceFailResult = {
   retryDisbursementId: string;
 };
 
-/**
- * Does the gateway itself say this leg's refund failed? Asked BEFORE the transaction (network out
- * of the transaction). Returns true only on a positive confirmation.
- */
-async function gatewayConfirmsBounce(gatewayRef: string | null): Promise<boolean> {
-  if (!gatewayRef) return false;
-  const refund = await getGateway().fetchRefund(gatewayRef);
-  return refund?.status === 'failed';
-}
-
 /** Run inside the caller's transaction (so an audit row can commit with it). */
 export async function forceFailDisbursementTx(
   tx: Tx,
@@ -57,18 +47,35 @@ export async function forceFailDisbursementTx(
   return { disbursementId: input.disbursementId, refundId: r.refundId, retryDisbursementId: r.retryDisbursementId };
 }
 
-/** Resolve whether this force-fail has the gateway's backing. Network call; run before the tx. */
+/**
+ * Resolve whether this force-fail has the gateway's backing. Network call; run before the tx.
+ *
+ * A leg the gateway may be holding (succeeded, in flight, or ever sent) is failed only if the gateway
+ * says its refund FAILED or does not exist. A refund that exists and has not failed is not ours to
+ * fail — the answer is `false` and `failTenderLeg` refuses with a 409. A leg whose send is happening
+ * right now is refused outright. If the gateway cannot be asked, nothing is decided.
+ */
 export async function resolveGatewayConfirmation(database: typeof Db, input: ForceFailInput): Promise<boolean> {
   if (input.gatewayConfirmed) return true;
   const d = await database.query.refundDisbursements.findFirst({
     where: eq(refundDisbursements.id, input.disbursementId),
-    columns: { status: true, destination: true, gatewayRef: true },
+    with: { sourcePayment: { columns: { gatewayRef: true } } },
   });
   if (!d) throw new AppError(404, ErrorCode.DisbursementNotFound, 'Disbursement not found');
-  if (d.status === 'succeeded' && d.destination === 'original_tender') {
-    return gatewayConfirmsBounce(d.gatewayRef);
+  if (!legMayHaveReachedGateway(d)) return false;
+  if (legClaimIsFresh(d)) {
+    throw new AppError(409, ErrorCode.InvalidState, 'This refund is being sent to the gateway right now — try again in a few minutes');
   }
-  return false;
+  const probe = await probeGatewayRefund({
+    key: d.id,
+    sourceGatewayRef: d.sourcePayment?.gatewayRef ?? null,
+    gatewayRef: d.gatewayRef,
+  });
+  if (probe.kind === 'unreachable') {
+    throw new AppError(502, ErrorCode.PaymentFailed, `Could not confirm with the gateway (${probe.message}) — nothing was changed`);
+  }
+  if (probe.kind === 'absent') return true;
+  return probe.refund.status === 'failed';
 }
 
 export async function forceFailDisbursement(database: typeof Db, input: ForceFailInput): Promise<ForceFailResult> {

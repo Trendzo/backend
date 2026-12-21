@@ -22,7 +22,7 @@ import { payments, refundDisbursements } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
-import { sendGatewayRefund } from '@/shared/payments/gateway-refund.js';
+import { probeGatewayRefund, sendGatewayRefund } from '@/shared/payments/gateway-refund.js';
 import { isRazorpayPaymentRef } from '@/shared/payments/razorpay.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
@@ -47,6 +47,30 @@ export type TenderLegOutcome =
   | 'in_flight';
 
 type Leg = typeof refundDisbursements.$inferSelect;
+
+/**
+ * Could the gateway be holding money for this leg? True once the leg has been claimed for a send
+ * (`attempts` counts every claim, and a claim precedes every send), has a gateway ref, or is past
+ * `pending`. Such a leg may be failed only on the gateway's own word (see `failTenderLeg`): a
+ * successor has a new key, so its lookup-before-send would not find the original refund and would pay
+ * the customer twice.
+ */
+export function legMayHaveReachedGateway(d: Pick<Leg, 'destination' | 'status' | 'attempts' | 'gatewayRef'>): boolean {
+  return (
+    d.destination === 'original_tender' &&
+    (d.status === 'succeeded' || d.status === 'processing' || d.attempts > 0 || d.gatewayRef !== null)
+  );
+}
+
+/** A claim young enough that its executor may still be mid-call. */
+export function legClaimIsFresh(d: Pick<Leg, 'status' | 'gatewayRef' | 'claimedAt'>): boolean {
+  return (
+    d.status === 'processing' &&
+    d.gatewayRef === null &&
+    d.claimedAt !== null &&
+    d.claimedAt.getTime() > Date.now() - STALE_CLAIM_MS
+  );
+}
 
 /** Claim a leg for a gateway call. Returns the claimed row, or null if it is not claimable. */
 async function claimLeg(database: DbOrTx, id: string): Promise<Leg | null> {
@@ -130,8 +154,11 @@ export async function settleTenderLeg(database: typeof Db, disbursementId: strin
     });
     if (now?.status === 'succeeded') return 'succeeded';
     if (now?.status === 'failed') return 'failed';
-    // Accepted by the gateway and waiting on its webhook, or claimed by another executor right now.
-    return now?.status === 'processing' && now.gatewayRef ? 'processing' : 'in_flight';
+    // Accepted by the gateway and waiting on its webhook: ask the gateway how it ended rather than
+    // trusting the webhook to arrive (a lost one would leave the leg 'processing' forever).
+    if (now?.status === 'processing' && now.gatewayRef) return syncInFlightLeg(database, leg.id, leg.refundId, now.gatewayRef);
+    // Claimed by another executor right now.
+    return 'in_flight';
   }
 
   const outcome = await sendGatewayRefund({
@@ -162,7 +189,8 @@ export async function settleTenderLeg(database: typeof Db, disbursementId: strin
         reason: outcome.message,
         failureCode: outcome.code,
         actor: { type: 'system', id: 'refund-executor' },
-        gatewayConfirmed: false,
+        // The gateway itself refused (or reports the refund failed): nothing is moving.
+        gatewayConfirmed: true,
       }),
     );
     await notifyAllAdmins({
@@ -180,6 +208,75 @@ export async function settleTenderLeg(database: typeof Db, disbursementId: strin
     .set({ status: 'pending', claimedAt: null, failureMessage: outcome.message })
     .where(and(eq(refundDisbursements.id, leg.id), eq(refundDisbursements.status, 'processing'), sql`${refundDisbursements.gatewayRef} IS NULL`));
   return 'indeterminate';
+}
+
+/**
+ * A refund the gateway accepted but had not finished: ask it how it ended. `processed` finishes the
+ * leg, `failed` fails it (and chains the successor), anything else leaves it for the next look.
+ * Never sends anything, so it can run from any number of places (admin retry, the hourly sweep).
+ */
+export async function syncInFlightLeg(
+  database: typeof Db,
+  legId: string,
+  refundId: string,
+  gatewayRef: string,
+): Promise<TenderLegOutcome> {
+  const probe = await probeGatewayRefund({ key: legId, sourceGatewayRef: null, gatewayRef });
+  if (probe.kind !== 'found') return 'processing';
+  if (probe.refund.status === 'processed') {
+    await markLegSucceeded(database, legId, gatewayRef, new Date());
+    return 'succeeded';
+  }
+  if (probe.refund.status !== 'failed') return 'processing';
+  try {
+    await database.transaction((tx) =>
+      failTenderLeg(tx, {
+        disbursementId: legId,
+        reason: `gateway reports refund ${gatewayRef} failed`,
+        failureCode: 'gateway_refund_failed',
+        actor: { type: 'system', id: 'refund-sync' },
+        gatewayConfirmed: true,
+      }),
+    );
+  } catch (err) {
+    if ((err as { code?: string }).code !== 'disbursement_already_terminal') throw err;
+    return 'failed';
+  }
+  await notifyAllAdmins({
+    kind: 'system',
+    title: 'Gateway refund failed — needs retry',
+    body: `Refund ${refundId}: the gateway reports refund ${gatewayRef} as failed.`,
+    payload: { refundId, disbursementId: legId, gatewayRefundId: gatewayRef },
+  }).catch(() => undefined);
+  return 'failed';
+}
+
+/**
+ * Settle every leg that is accepted-but-unfinished and has been for a while. The webhook normally
+ * finishes these within minutes; this is the net under it for a lost or disabled webhook.
+ */
+export async function syncInFlightLegs(
+  database: typeof Db,
+  opts: { olderThanMs?: number; limit?: number } = {},
+): Promise<{ checked: number; finished: number }> {
+  const cutoff = new Date(Date.now() - (opts.olderThanMs ?? 15 * 60_000));
+  const legs = await database
+    .select({ id: refundDisbursements.id, refundId: refundDisbursements.refundId, gatewayRef: refundDisbursements.gatewayRef })
+    .from(refundDisbursements)
+    .where(
+      and(
+        eq(refundDisbursements.status, 'processing'),
+        sql`${refundDisbursements.gatewayRef} IS NOT NULL`,
+        lt(refundDisbursements.claimedAt, cutoff),
+      ),
+    )
+    .limit(opts.limit ?? 100);
+  let finished = 0;
+  for (const leg of legs) {
+    const outcome = await syncInFlightLeg(database, leg.id, leg.refundId, leg.gatewayRef!);
+    if (outcome === 'succeeded' || outcome === 'failed') finished += 1;
+  }
+  return { checked: legs.length, finished };
 }
 
 /** processing|pending → succeeded. Idempotent: a leg that is already final is left alone. */
@@ -206,8 +303,9 @@ export async function markLegSucceeded(
  * definitive gateway refusal, the gateway's own `refund.failed` webhook, and an admin force-fail.
  *
  * Guards (so no path can pay twice):
- *   - a leg that already `succeeded` through the gateway is failed only when the gateway CONFIRMS it
- *     bounced (`gatewayConfirmed`), never on an admin's say-so;
+ *   - a gateway leg that may be holding money (succeeded, processing, or ever claimed for a send) is
+ *     failed only when the gateway CONFIRMS it bounced or never existed (`gatewayConfirmed`), never on
+ *     an admin's say-so — the successor has a new key and would send the money again;
  *   - a leg already `failed` is a 409 (a replayed webhook is a clean no-op, nothing is stamped over);
  *   - the status flip is a compare-and-swap, so two failers cannot both create a successor.
  * The successor is `pending` and carries the chain (`previousDisbursementId`); it is not queued.
@@ -219,7 +317,10 @@ export async function failTenderLeg(
     reason: string;
     failureCode?: string;
     actor: { type: ActorType; id: string };
-    /** The gateway itself reported the refund as failed — the only licence to fail a succeeded leg. */
+    /**
+     * The gateway itself says nothing is moving for this leg (the refund failed, was refused, or does
+     * not exist) — the only licence to fail a leg that may have reached it.
+     */
     gatewayConfirmed: boolean;
   },
 ): Promise<{ refundId: string; retryDisbursementId: string }> {
@@ -231,12 +332,11 @@ export async function failTenderLeg(
   if (d.status === 'failed') {
     throw new AppError(409, ErrorCode.DisbursementAlreadyTerminal, 'Disbursement is already failed');
   }
-  const gatewaySucceeded = d.status === 'succeeded' && d.destination === 'original_tender';
-  if (gatewaySucceeded && !input.gatewayConfirmed) {
+  if (legMayHaveReachedGateway(d) && !input.gatewayConfirmed) {
     throw new AppError(
       409,
       ErrorCode.DisbursementAlreadyTerminal,
-      'This refund already reached the customer through the gateway. It can be failed only when the gateway itself reports it bounced.',
+      'The gateway may already hold this refund. It can be failed only when the gateway itself reports it failed — use Retry to sync it.',
     );
   }
 
@@ -251,7 +351,9 @@ export async function failTenderLeg(
       failureCode: input.failureCode ?? 'force_failed',
       failureMessage: input.reason,
     })
-    .where(and(eq(refundDisbursements.id, d.id), eq(refundDisbursements.status, d.status)))
+    // `attempts` is part of the check: an executor that claims the leg between the gateway probe and
+    // this write bumps it, and that send must not be orphaned by a failure decided on stale facts.
+    .where(and(eq(refundDisbursements.id, d.id), eq(refundDisbursements.status, d.status), eq(refundDisbursements.attempts, d.attempts)))
     .returning({ id: refundDisbursements.id });
   if (!won) throw new AppError(409, ErrorCode.DisbursementAlreadyTerminal, 'Disbursement changed state — retry');
 
