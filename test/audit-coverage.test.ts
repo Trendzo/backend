@@ -44,7 +44,6 @@ const MONEY_CONTROLLERS = [
 const KNOWN_GAPS: Record<string, string> = {
   'wallet/wallet': 'Phase 7',
   'loyalty/loyalty': 'Phase 7',
-  'invoicing/invoicing': 'Phase 5',
   // The impersonated-store return desk audits AFTER shared return/held-item actions that open their
   // own transaction; moving them into one needs those actions to accept a caller's transaction.
   'store-returns/store-returns': 'Phase 6',

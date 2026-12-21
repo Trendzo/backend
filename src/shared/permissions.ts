@@ -99,7 +99,7 @@ export const ADMIN_ACTIONS = [
   'payouts.hold',
   'early_disbursement.decide',
   'wallet_payouts.process',
-  'invoicing.numbering.edit',
+  'invoicing.issue',
   'invoicing.gst_returns.generate',
   'post_payout_recovery.manage',
   // Maker-checker: see pending money approvals / approve or reject another admin's request.

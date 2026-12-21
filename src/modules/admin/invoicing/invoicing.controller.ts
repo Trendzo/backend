@@ -1,10 +1,14 @@
 import { desc, eq } from 'drizzle-orm';
 import type { z } from 'zod';
+
+type Auth = AccessTokenPayload;
 import { db } from '@/db/client.js';
 import { gstReturnFiles } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { newId } from '@/shared/ids.js';
+import { recordAudit } from '@/shared/audit.js';
+import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
 import {
   issueCreditNoteForRefund,
@@ -92,30 +96,55 @@ export async function generateGstReturn(input: {
   }
 }
 
+/**
+ * Manual issuance only produces what the system would have issued by itself, from the same stored facts, and is
+ * idempotent: it fills a gap, it never edits. So the control is who did it: the audit row commits with the document.
+ */
 export async function issueCommissionInvoiceManual(input: {
+  auth: Auth;
   body: z.infer<typeof IssueCommissionInvoiceBody>;
 }) {
-  const r = await issueCommissionInvoiceForPayout({ payoutId: input.body.payoutId });
-  if (!r) throw new AppError(409, ErrorCode.InvalidState, 'This payout carries no commission to invoice');
+  const r = await db.transaction(async (tx) => {
+    const issued = await issueCommissionInvoiceForPayout({ payoutId: input.body.payoutId, tx });
+    if (!issued) throw new AppError(409, ErrorCode.InvalidState, 'This payout carries no commission to invoice');
+    await recordAudit(
+      { actor: input.auth, action: 'invoice.issue_manual', resourceKind: 'invoice', resourceId: issued.invoiceId, after: { kind: 'commission_invoice', payoutId: input.body.payoutId, alreadyExisted: issued.alreadyExisted } },
+      { tx },
+    );
+    return issued;
+  });
   return ok(r);
 }
 
-export async function issueInvoiceManual(input: { body: z.infer<typeof IssueInvoiceBody> }) {
-  const result = await issueInvoiceForOrder({
-    orderId: input.body.orderId,
-    kind: input.body.kind,
-    ...(input.body.heldItemId ? { heldItemId: input.body.heldItemId } : {}),
+export async function issueInvoiceManual(input: { auth: Auth; body: z.infer<typeof IssueInvoiceBody> }) {
+  const result = await db.transaction(async (tx) => {
+    const issued = await issueInvoiceForOrder({
+      orderId: input.body.orderId,
+      kind: input.body.kind,
+      ...(input.body.heldItemId ? { heldItemId: input.body.heldItemId } : {}),
+      tx,
+    });
+    await recordAudit(
+      { actor: input.auth, action: 'invoice.issue_manual', resourceKind: 'invoice', resourceId: issued.invoiceId, after: { kind: input.body.kind ?? 'tax_invoice', orderId: input.body.orderId, alreadyExisted: issued.alreadyExisted } },
+      { tx },
+    );
+    return issued;
   });
   return ok(result);
 }
 
 export async function issueCreditNoteManual(input: {
+  auth: Auth;
   body: z.infer<typeof IssueCreditNoteBody>;
 }) {
-  const result = await issueCreditNoteForRefund({
-    refundId: input.body.refundId,
-    reason: input.body.reason,
+  const result = await db.transaction(async (tx) => {
+    const issued = await issueCreditNoteForRefund({ refundId: input.body.refundId, reason: input.body.reason, tx });
+    if (!issued) throw new AppError(409, ErrorCode.InvalidState, 'This refund reverses no supply, so it has no credit note');
+    await recordAudit(
+      { actor: input.auth, action: 'credit_note.issue_manual', resourceKind: 'credit_note', resourceId: issued.creditNoteId, after: { refundId: input.body.refundId, alreadyExisted: issued.alreadyExisted } },
+      { tx },
+    );
+    return issued;
   });
-  if (!result) throw new AppError(409, ErrorCode.InvalidState, 'This refund reverses no supply, so it has no credit note');
   return ok(result);
 }

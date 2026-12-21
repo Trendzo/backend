@@ -20,6 +20,7 @@ import {
   refunds as refundsTable,
   retailerStores as retailerStoresTable,
 } from '@/db/schema/index.js';
+import { inTransaction, type DbOrTx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { insertInvoice } from './insert-invoice.js';
 import { insertCreditNote } from './credit-note.js';
@@ -46,13 +47,15 @@ export async function issueInvoiceForOrder(input: {
   kind?: Kind;
   /** For supplementary only: the held-item this supplementary covers. */
   heldItemId?: string;
+  /** Join the caller's transaction (an admin action writes its audit row in the same one). */
+  tx?: DbOrTx;
 }): Promise<IssueInvoiceResult> {
   const kind: Kind = input.kind ?? 'tax_invoice';
   if (kind === 'supplementary_invoice' && !input.heldItemId) {
     throw new AppError(422, ErrorCode.ValidationError, 'heldItemId required for supplementary invoice');
   }
 
-  return await db.transaction(async (tx) => {
+  return await inTransaction(input.tx ?? db, async (tx) => {
     const existing =
       kind === 'tax_invoice'
         ? await tx.query.invoices.findFirst({
@@ -72,6 +75,11 @@ export async function issueInvoiceForOrder(input: {
     if (!order) throw new AppError(404, ErrorCode.OrderNotFound, 'Order not found');
     const store = await tx.query.retailerStores.findFirst({ where: eq(retailerStoresTable.id, order.storeId) });
     if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
+
+    // Nothing is invoiced before it is supplied: the document is dated by the delivery.
+    if (!order.deliveredAt) {
+      throw new AppError(409, ErrorCode.InvalidState, 'An order is invoiced only once it has been delivered');
+    }
 
     let lineRows: (typeof orderItemsTable.$inferSelect)[];
     if (kind === 'tax_invoice') {
@@ -118,7 +126,7 @@ export async function issueInvoiceForOrder(input: {
       source: { orderId: order.id },
       heldItemId: kind === 'supplementary_invoice' ? input.heldItemId! : null,
       seller: { name: store.legalName, address: store.address, gstin: store.gstin, stateCode: store.stateCode },
-      recipient: { name: order.consumerNameSnap, address: buildBillingAddress(order), gstin: null },
+      recipient: { name: order.consumerNameSnap, address: buildBillingAddress(order), gstin: order.buyerGstin },
       taxSplitKind: order.taxSplitKind,
       lines: lineRows.map((li) => orderItemInvoiceLine(order, li)),
       platformFundedPaise: lineRows.reduce((s, li) => s + orderItemPlatformFundedPaise(order, li), 0),
@@ -144,8 +152,9 @@ export type IssueCreditNoteResult = {
 export async function issueCreditNoteForRefund(input: {
   refundId: string;
   reason: string;
+  tx?: DbOrTx;
 }): Promise<IssueCreditNoteResult | null> {
-  return await db.transaction(async (tx) => {
+  return await inTransaction(input.tx ?? db, async (tx) => {
     const existing = await tx.query.creditNotes.findFirst({ where: eq(creditNotes.refundId, input.refundId) });
     if (existing) {
       return {

@@ -20,7 +20,7 @@ const REAL = {
   PLATFORM_LEGAL_NAME: 'ClosetX Pvt Ltd',
   PLATFORM_GSTIN: '27AAACC1206D1ZM',
   PLATFORM_ADDRESS: '1 Road, Mumbai',
-  PLATFORM_STATE_CODE: 'MH',
+  PLATFORM_STATE_CODE: '27',
 } as const;
 
 describe('productionBootProblems', () => {
@@ -50,6 +50,10 @@ describe('productionBootProblems', () => {
       expect(problems[0]).toContain(missing);
     },
   );
+
+  it('refuses a state code that is not the one in the GSTIN', () => {
+    expect(productionBootProblems({ ...REAL, PLATFORM_STATE_CODE: '29' }).join('\n')).toContain('PLATFORM_STATE_CODE');
+  });
 
   it('refuses a malformed ClosetX GSTIN', () => {
     expect(productionBootProblems({ ...REAL, PLATFORM_GSTIN: 'PLATFORM-GSTIN' }).join('\n')).toContain('PLATFORM_GSTIN');

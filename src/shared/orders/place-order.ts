@@ -73,6 +73,8 @@ export type PlaceOrderInput = {
   /** Apply wallet balance as a partial tender alongside `paymentMethod`. Wallet-only
    *  (`paymentMethod === 'wallet'`) always applies and must fully cover the total. */
   applyWallet?: boolean | undefined;
+  /** The buyer's GSTIN for a business invoice. */
+  buyerGstin?: string | undefined;
   /** Idempotency key — duplicate requests return the existing order. */
   idempotencyKey: string;
   /** Who initiated this placement (admin user id for the test surface). */
@@ -481,6 +483,7 @@ export async function placeOrder(
       handlingFeePaise: breakdown.handlingFeePaise,
       convenienceFeePaise: breakdown.convenienceFeePaise,
       grandTotalPaise: breakdown.totalPaise,
+      buyerGstin: input.buyerGstin ?? null,
       idempotencyKey: input.idempotencyKey,
     });
 

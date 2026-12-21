@@ -112,7 +112,7 @@ const EnvSchema = z
     PLATFORM_LEGAL_NAME: z.string().trim().optional(),
     PLATFORM_GSTIN: z.string().trim().toUpperCase().optional(),
     PLATFORM_ADDRESS: z.string().trim().optional(),
-    // Two-letter state code, as stored on retailer_stores.state_code (decides CGST+SGST vs IGST).
+    // Two-digit GST state code (e.g. 27), the same form as retailer_stores.state_code: it decides CGST+SGST vs IGST.
     PLATFORM_STATE_CODE: z.string().trim().toUpperCase().optional(),
 
     // Cloudinary — the legacy media provider, kept while the S3 migration runs.

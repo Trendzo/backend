@@ -1,5 +1,5 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
-import { requireAuth } from '@/shared/auth/middleware.js';
+import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
 import * as ctrl from './invoicing.controller.js';
 import {
@@ -30,28 +30,28 @@ const adminInvoicingRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/invoices/issue',
     {
-      preHandler: requirePermission('invoicing.numbering.edit'),
+      preHandler: requirePermission('invoicing.issue'),
       schema: { body: IssueInvoiceBody },
     },
-    async (req) => ctrl.issueInvoiceManual({ body: req.body }),
+    async (req) => ctrl.issueInvoiceManual({ auth: getAuth(req), body: req.body }),
   );
 
   app.post(
     '/credit-notes/issue',
     {
-      preHandler: requirePermission('invoicing.numbering.edit'),
+      preHandler: requirePermission('invoicing.issue'),
       schema: { body: IssueCreditNoteBody },
     },
-    async (req) => ctrl.issueCreditNoteManual({ body: req.body }),
+    async (req) => ctrl.issueCreditNoteManual({ auth: getAuth(req), body: req.body }),
   );
 
   app.post(
     '/invoices/commission/issue',
     {
-      preHandler: requirePermission('invoicing.numbering.edit'),
+      preHandler: requirePermission('invoicing.issue'),
       schema: { body: IssueCommissionInvoiceBody },
     },
-    async (req) => ctrl.issueCommissionInvoiceManual({ body: req.body }),
+    async (req) => ctrl.issueCommissionInvoiceManual({ auth: getAuth(req), body: req.body }),
   );
 };
 

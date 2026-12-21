@@ -14,6 +14,7 @@
  * (a snapshot read); the authoritative guard is the atomic reserve inside the
  * placement transaction.
  */
+import { assertOnlineSellingAllowed } from '@/shared/stores/online-selling.js';
 import { readTcsRateBp } from '@/shared/money/tcs.js';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
@@ -393,6 +394,7 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
       `Store ${input.storeId} is not active (status='${store.status}')`,
     );
   }
+  assertOnlineSellingAllowed(store);
   // Retailer self-serve "stop accepting orders" toggle. Store stays browsable;
   // only placement is rejected until it auto-reopens (or the retailer reopens).
   if (!isAcceptingOrders(store)) {

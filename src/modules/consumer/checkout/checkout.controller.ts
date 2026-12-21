@@ -24,6 +24,7 @@ import {
 } from '@/shared/returns/returnable.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
+import { listOrderDocuments } from '@/shared/invoicing/order-documents.js';
 import { placeOrder } from '@/shared/orders/place-order.js';
 import { placeGroupOrder } from '@/shared/orders/place-group-order.js';
 import { cancelOrder } from '@/shared/orders/cancel.js';
@@ -64,6 +65,7 @@ export async function placeConsumerOrder(input: { auth: Auth; body: PlaceInput }
     ...(body.voucherCode !== undefined && { voucherCode: body.voucherCode }),
     ...(body.pointsToRedeem !== undefined && { pointsToRedeem: body.pointsToRedeem }),
     ...(body.applyWallet !== undefined && { applyWallet: body.applyWallet }),
+    ...(body.buyerGstin !== undefined && { buyerGstin: body.buyerGstin }),
     ...(body.pickupSlotId !== undefined && { pickupSlotId: body.pickupSlotId }),
     ...(body.pickupSlotStart !== undefined && { pickupSlotStart: body.pickupSlotStart }),
     ...(body.pickupSlotEnd !== undefined && { pickupSlotEnd: body.pickupSlotEnd }),
@@ -627,6 +629,16 @@ function shapeOrderDetail(
     closedAt: o.closedAt,
     items: o.items.map(shapeOrderItem),
   };
+}
+
+/** The customer's own tax invoices and credit notes for an order, as signed PDF links. */
+export async function getOrderDocuments(input: { auth: Auth; id: string }) {
+  const order = await db.query.orders.findFirst({
+    where: and(eq(orders.id, input.id), eq(orders.consumerId, input.auth.sub)),
+    columns: { id: true },
+  });
+  if (!order) throw new AppError(404, ErrorCode.OrderNotFound, 'Order not found');
+  return ok(await listOrderDocuments(order.id));
 }
 
 export async function getOrder(input: { auth: Auth; id: string }) {

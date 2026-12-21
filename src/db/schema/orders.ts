@@ -124,6 +124,8 @@ export const orders = pgTable(
 
     // Consumer PII snapshot (scrubbed on account deletion → pii_scrubbed_at set)
     consumerNameSnap: text('consumer_name_snap').notNull(),
+    // The buyer's GSTIN when they asked for a business (B2B) invoice; null for an ordinary consumer.
+    buyerGstin: text('buyer_gstin'),
     consumerEmailSnap: text('consumer_email_snap').notNull(),
     consumerPhoneSnap: text('consumer_phone_snap').notNull(),
 
@@ -289,6 +291,10 @@ export const orders = pgTable(
         AND ${t.retailerFundedDiscountPaise} <= ${t.retailerPromoPaise} + ${t.platformPromoPaise} + ${t.couponPaise}`,
     ),
     // Delivered orders must record when delivery completed.
+    buyerGstinShape: check(
+      'orders_buyer_gstin_shape',
+      sql`${t.buyerGstin} IS NULL OR ${t.buyerGstin} ~ '^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$'`,
+    ),
     deliveredAtGuard: check(
       'orders_delivered_at_guard',
       sql`${t.status} <> 'delivered' OR ${t.deliveredAt} IS NOT NULL`,

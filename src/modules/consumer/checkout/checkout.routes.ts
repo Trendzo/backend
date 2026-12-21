@@ -67,6 +67,12 @@ const consumerCheckoutRoutes: FastifyPluginAsyncZod = async (app) => {
     async (req) => ctrl.getOrder({ auth: getAuth(req), id: req.params.id }),
   );
 
+  app.get(
+    '/orders/:id/invoices',
+    { schema: { params: OrderIdParam } },
+    async (req) => ctrl.getOrderDocuments({ auth: getAuth(req), id: req.params.id }),
+  );
+
   app.post(
     '/orders/:id/cancel',
     { schema: { params: OrderIdParam, body: CancelOrderBody } },

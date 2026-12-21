@@ -43,6 +43,12 @@ export function productionBootProblems(e: Checked): string[] {
   if (e.PLATFORM_GSTIN && !GSTIN_PATTERN.test(e.PLATFORM_GSTIN)) {
     problems.push('PLATFORM_GSTIN is not a valid GSTIN (15 characters)');
   }
+  if (e.PLATFORM_GSTIN && e.PLATFORM_STATE_CODE && GSTIN_PATTERN.test(e.PLATFORM_GSTIN)) {
+    // Stores carry the two-digit GST state code; the first two characters of a GSTIN are the same code.
+    if (e.PLATFORM_STATE_CODE !== e.PLATFORM_GSTIN.slice(0, 2)) {
+      problems.push('PLATFORM_STATE_CODE must be the two-digit state code at the start of PLATFORM_GSTIN');
+    }
+  }
   if (e.OTP_PROVIDER === 'fake') problems.push("OTP_PROVIDER='fake' is for tests and cannot run in production");
   return problems;
 }

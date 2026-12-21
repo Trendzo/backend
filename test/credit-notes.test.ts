@@ -2,7 +2,7 @@
  * Credit notes are built from the invoice lines they reverse: the figures are the line's own, pro rata for
  * a part quantity, the last unit takes the remainder, and the database refuses to credit a line twice over.
  */
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
@@ -95,7 +95,12 @@ describe('an online refund', () => {
 
   it('works on an invoice issued before lines existed: the lines are written from the order, then credited', async () => {
     const { orderId, invoice } = await deliveredInvoice();
-    await db.delete(invoiceLines).where(eq(invoiceLines.invoiceId, invoice.id));
+    // Simulate a document issued before lines existed. Documents are immutable, so the fixture steps outside
+    // the triggers, exactly as a one-off data repair would.
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL session_replication_role = replica`);
+      await tx.delete(invoiceLines).where(eq(invoiceLines.invoiceId, invoice.id));
+    });
     const refundId = await refundWholeItem(orderId);
     const note = (await issueCreditNoteForRefund({ refundId, reason: 'Return' }))!;
     const lines = await db.select().from(invoiceLines).where(eq(invoiceLines.invoiceId, invoice.id));

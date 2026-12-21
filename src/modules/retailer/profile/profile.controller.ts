@@ -6,6 +6,7 @@ import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
   changeRequests,
+  productListings,
   retailerAccounts,
   retailerStores,
   retailerTermsAcceptances,
@@ -193,7 +194,25 @@ export async function patchStoreProfile(input: {
   if (input.body.galleryImageUrls !== undefined) {
     patch.galleryImageUrls = input.body.galleryImageUrls ?? null;
   }
-  if (input.body.gstScheme !== undefined) patch.gstScheme = input.body.gstScheme;
+  if (input.body.gstScheme !== undefined) {
+    // Moving to composition would leave live online listings that can no longer be sold: refuse until
+    // they are taken down, instead of letting the store keep taking orders it cannot invoice.
+    if (input.body.gstScheme === 'composition') {
+      const [live] = await db
+        .select({ id: productListings.id })
+        .from(productListings)
+        .where(and(eq(productListings.storeId, retailer.storeId), eq(productListings.status, 'active')))
+        .limit(1);
+      if (live) {
+        throw new AppError(
+          409,
+          ErrorCode.InvalidState,
+          'Take down your online listings before switching to the composition scheme: composition stores bill at the counter only.',
+        );
+      }
+    }
+    patch.gstScheme = input.body.gstScheme;
+  }
   if (Object.keys(patch).length === 0) {
     throw new AppError(400, ErrorCode.ValidationError, 'No fields to update');
   }

@@ -19,6 +19,13 @@ export const DeliveryMethodEnum = z.enum(['express', 'standard', 'pickup', 'try_
  */
 export const PaymentMethodEnum = z.enum(['upi', 'card', 'cod', 'wallet']);
 
+/** Shape-checked here (state code, PAN, entity, Z, check character); the database repeats the shape check. */
+const BuyerGstinSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/, 'Invalid GSTIN');
+
 export const OrderIdParam = z.object({ id: z.string() });
 
 /** Cart arrives in the request body — the cart lives client-side, not in our DB. */
@@ -69,6 +76,8 @@ export const PaymentFailedBody = z.object({
 
 export const PlaceOrderBody = QuoteBody.extend({
   idempotencyKey: z.string().min(1).optional(),
+  // A business buyer's GSTIN: the invoice is issued to it (B2B), not to the consumer.
+  buyerGstin: BuyerGstinSchema.optional(),
   // §9 pickup slot snap — required for real consumer pickup orders.
   pickupSlotId: z.string().min(1).optional(),
   pickupSlotStart: z.coerce.date().optional(),

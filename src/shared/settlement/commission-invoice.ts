@@ -20,7 +20,7 @@ import {
   refunds,
   retailerStores,
 } from '@/db/schema/index.js';
-import type { Executor, Tx } from '@/shared/db/executor.js';
+import { inTransaction, type DbOrTx, type Executor, type Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { insertCreditNote } from '@/shared/invoicing/credit-note.js';
@@ -55,8 +55,9 @@ function splitTax(taxPaise: number, intra: boolean) {
 
 export async function issueCommissionInvoiceForPayout(input: {
   payoutId: string;
+  tx?: DbOrTx;
 }): Promise<IssueCommissionInvoiceResult | null> {
-  return await db.transaction(async (tx) => {
+  return await inTransaction(input.tx ?? db, async (tx) => {
     const existing = await tx.query.invoices.findFirst({
       where: and(eq(invoices.payoutId, input.payoutId), eq(invoices.kind, 'commission_invoice')),
     });
