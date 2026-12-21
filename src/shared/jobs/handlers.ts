@@ -25,6 +25,17 @@ export function registerMoneyJobHandlers(): void {
     await issueInvoiceForOrder({ orderId: job.subjectId, kind: 'tax_invoice' });
   });
 
+  registerJobHandler(MoneyJobKind.OrderCodShortfall, async (job) => {
+    const { notifyAllAdmins } = await import('@/shared/notify-admins.js');
+    const p = (job.payload ?? {}) as { shortfallPaise?: number; duePaise?: number };
+    await notifyAllAdmins({
+      kind: 'system',
+      title: 'COD collected less than due',
+      body: `Order ${job.subjectId}: ₹${((p.shortfallPaise ?? 0) / 100).toFixed(2)} short of ₹${((p.duePaise ?? 0) / 100).toFixed(2)}. See the driver cash ledger.`,
+      payload: { orderId: job.subjectId, shortfallPaise: p.shortfallPaise ?? 0 },
+    });
+  });
+
   registerJobHandler(MoneyJobKind.OrderCommissionInvoice, async (job) => {
     const { issueCommissionInvoiceForOrder } = await import('@/shared/settlement/commission-invoice.js');
     await issueCommissionInvoiceForOrder({ orderId: job.subjectId });

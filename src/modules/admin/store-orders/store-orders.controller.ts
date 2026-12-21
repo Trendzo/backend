@@ -1,16 +1,14 @@
 /**
  * Admin per-store order transitions + bulk.
  */
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
   deliveryAttempts,
-  orderItems,
   orders,
   platformConfig,
   retailerAccounts,
-  variants,
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
@@ -18,7 +16,7 @@ import { IdPrefix, newId } from '@/shared/ids.js';
 import { recordAudit } from '@/shared/audit.js';
 import { notify, notifySummaryToStoreOwners } from '@/shared/notify.js';
 import { logTransitionMarker, transitionOrder } from '@/shared/orders/transition.js';
-import { settleCodPaymentOnDelivery } from '@/shared/payments/settle-cod.js';
+import { completeDelivery } from '@/shared/orders/complete-delivery.js';
 import type { OrderStatus } from '@/shared/orders/state-machine.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
@@ -204,48 +202,15 @@ export async function markDelivered(input: {
 }) {
   const body = input.body as { note?: string; proofPhotoUrl?: string };
   await ownedOrderOr404(input.orderId, input.storeId);
-  const result = await db.transaction(async (tx) => {
-    const items = await tx
-      .select({ variantId: orderItems.variantId, qty: orderItems.qty })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, input.orderId));
-    for (const it of items) {
-      await tx
-        .update(variants)
-        .set({
-          stock: sql`${variants.stock} - ${it.qty}`,
-          reserved: sql`GREATEST(${variants.reserved} - ${it.qty}, 0)`,
-        })
-        .where(eq(variants.id, it.variantId));
-    }
-    const existingAttempts = await tx
-      .select({ attemptNumber: deliveryAttempts.attemptNumber })
-      .from(deliveryAttempts)
-      .where(eq(deliveryAttempts.orderId, input.orderId));
-    const nextAttempt =
-      existingAttempts.reduce((m, a) => Math.max(m, a.attemptNumber), 0) + 1;
-    await tx.insert(deliveryAttempts).values({
-      id: newId(IdPrefix.DeliveryAttempt),
-      orderId: input.orderId,
-      deliveryAgentId: null,
-      attemptNumber: nextAttempt,
-      outcome: 'delivered',
-      notes: body.note ?? null,
-      proofPhotos: body.proofPhotoUrl ? [body.proofPhotoUrl] : [],
-    });
-    return { nextAttempt };
-  });
-  const transition = await transitionOrder(db, {
+  const transition = await completeDelivery(db, {
     orderId: input.orderId,
-    toStatus: 'delivered',
-    actorType: 'admin',
-    actorId: input.auth.sub,
+    actor: { type: 'admin', id: input.auth.sub },
     reason: 'admin_delivery_confirmed',
-    metadata: { attemptNumber: result.nextAttempt },
-  });
-  // Cash collected: flip pending COD payment + record codCollectedPaise.
-  await settleCodPaymentOnDelivery(db, { orderId: input.orderId }).catch((err) => {
-    console.error(`[admin-deliver] settle COD ${input.orderId}: ${(err as Error).message}`);
+    attempt: {
+      deliveryAgentId: null,
+      note: body.note ?? null,
+      proofPhotos: body.proofPhotoUrl ? [body.proofPhotoUrl] : [],
+    },
   });
   await recordAudit({
     actor: input.auth,

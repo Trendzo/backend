@@ -1,14 +1,13 @@
 /**
- * CHARACTERIZATION TESTS: order lifecycle, COD and QA backdoors (audit PAY-F11/F12, LED-F5).
+ * CHARACTERIZATION TESTS: order lifecycle and QA backdoors (audit PAY-F11/F12). The COD collection
+ * and funnel-concurrency findings (LED-F5, PAY-F6) moved to test/order-cod.test.ts and order-funnel.test.ts.
  * Pin today's behaviour, defects included; rewrite deliberately when a phase fixes one.
  */
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
-import { deliveryAgents, driverCashLedger, orders, payments } from '@/db/schema/index.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
-import { settleCodPaymentOnDelivery } from '@/shared/payments/settle-cod.js';
+import { orders } from '@/db/schema/index.js';
 import {
   auth,
   createMoneyWorld,
@@ -16,7 +15,6 @@ import {
   orderRow,
   placeOrder,
   retailerPost,
-  uniquePhone,
   type MoneyWorld,
 } from '../helpers/money-kit.js';
 
@@ -105,39 +103,5 @@ describe('PAY-F12: no simulated-money endpoints in the runtime app', () => {
       payload: {},
     });
     expect(res.statusCode).toBe(404);
-  });
-});
-
-describe('LED-F5: COD collection is not reconciled with what was due', () => {
-  async function codOrderWithDriver(world: MoneyWorld) {
-    const driverId = newId(IdPrefix.Driver);
-    await db.insert(deliveryAgents).values({ id: driverId, phone: uniquePhone(), name: 'Kit Driver' });
-    const { orderId } = await placeOrder(world, { paymentMethod: 'cod' });
-    await db.update(orders).set({ assignedAgentId: driverId }).where(eq(orders.id, orderId));
-    const pay = await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) });
-    return { orderId, driverId, due: pay!.amountPaise };
-  }
-
-  it('a collected amount of 0 settles the payment as succeeded and writes no ledger row', async () => {
-    const world = await createMoneyWorld(app);
-    const { orderId, due } = await codOrderWithDriver(world);
-    expect(due).toBeGreaterThan(0);
-    const out = await settleCodPaymentOnDelivery(db, { orderId, collectedPaise: 0 });
-    expect(out?.codCollectedPaise).toBe(0);
-    const pay = await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) });
-    expect(pay!.status).toBe('succeeded');
-    const ledger = await db.select().from(driverCashLedger).where(eq(driverCashLedger.orderId, orderId));
-    expect(ledger).toHaveLength(0);
-  });
-
-  it('a short collection settles the FULL payment; the ledger records only what was handed in', async () => {
-    const world = await createMoneyWorld(app);
-    const { orderId, due } = await codOrderWithDriver(world);
-    await settleCodPaymentOnDelivery(db, { orderId, collectedPaise: 100 });
-    const pay = await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) });
-    expect(pay!.status).toBe('succeeded');
-    expect(pay!.amountPaise).toBe(due); // still the full amount
-    const ledger = await db.select().from(driverCashLedger).where(eq(driverCashLedger.orderId, orderId));
-    expect(ledger.map((l) => [l.entryKind, l.amountPaise])).toEqual([['collected', 100]]); // no shortfall entry
   });
 });

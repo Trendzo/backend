@@ -13,6 +13,8 @@ import { reversePickups } from './reverse-pickups.js';
  *   collected  +amount  written when a COD payment settles on a driver-delivered
  *                       order (settleCodPaymentOnDelivery)
  *   deposited  -amount  written when an admin CONFIRMS a deposit (never at request)
+ *   shortfall  info     the gap when a COD delivery collected less than was due; flagged for ops and
+ *                       NOT part of the balance (that cash was never in the driver's hands)
  * Outstanding = Σ(collected) − Σ(deposited). Rows are never updated or deleted.
  *
  * `driver_cash_deposits` is the workflow around handing the cash to the ops desk:
@@ -53,6 +55,10 @@ export const driverCashLedger = pgTable(
     // One 'refund_paid' entry per pickup task — a replayed collect cannot pay twice.
     // Disjoint from the 'collected' index above (different entry_kind predicate), so a
     // refund_paid row may legitimately carry the same order_id.
+    // One 'shortfall' entry per order — delivery is a single compare-and-swap; this is the backstop.
+    shortfallOrderIdx: uniqueIndex('driver_cash_ledger_shortfall_order_idx')
+      .on(t.orderId)
+      .where(sql`${t.entryKind} = 'shortfall' AND ${t.orderId} IS NOT NULL`),
     refundPaidIdx: uniqueIndex('driver_cash_ledger_refund_paid_idx')
       .on(t.reversePickupId)
       .where(sql`${t.entryKind} = 'refund_paid' AND ${t.reversePickupId} IS NOT NULL`),

@@ -30,6 +30,9 @@ export const driverCashEntryKind = pgEnum('driver_cash_entry_kind', [
   // Subtractive: the driver handed cash back to a consumer at a reverse pickup, so both
   // his cash-in-hand and his liability to the platform fall.
   'refund_paid',
+  // Informational, never counted in what the driver owes: a COD delivery collected less than was
+  // due. The gap is flagged for ops to chase; the 'collected' row carries the cash actually taken.
+  'shortfall',
 ]);
 export const driverCashDepositStatus = pgEnum('driver_cash_deposit_status', [
   'pending',

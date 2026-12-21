@@ -2,8 +2,8 @@
  * Single funnel for every order status mutation, in ONE transaction:
  *
  *   lock the order row → validate against the state machine → compare-and-swap the status
- *   → stamp the timestamp column → item outcomes → audit row → group roll-up → (on delivery)
- *   driver earnings + the post-delivery outbox jobs.
+ *   → stamp the timestamp column → item outcomes → (on delivery) COD cash settlement → audit
+ *   row → group roll-up → (on delivery) driver earnings + the post-delivery outbox jobs.
  *
  * The row lock is what makes concurrent callers safe: capture-confirm racing the abandonment
  * sweep, two accepts, a replayed delivery. Exactly one wins; every other sees the committed
@@ -21,6 +21,7 @@ import { IdPrefix, newId } from '@/shared/ids.js';
 import { MoneyJobKind } from '@/shared/jobs/kinds.js';
 import { enqueueJob } from '@/shared/jobs/outbox.js';
 import { assertCapturedBeforeConfirm } from '@/shared/payments/payment-truth.js';
+import { settleCodOnDelivery, type DeliveryCash } from '@/shared/payments/settle-cod.js';
 import { recordDriverEarnings } from './driver-earnings.js';
 import { recomputeGroupStatus } from './rollup.js';
 import { assertTransition, type ActorType, type OrderStatus } from './state-machine.js';
@@ -33,6 +34,12 @@ export type TransitionInput = {
   actorId: string;
   reason?: string;
   metadata?: Record<string, unknown>;
+  /**
+   * Cash reported at a `→ delivered` move. Omit it and a COD order settles for exactly the amount
+   * due (the right answer for every path where the full cash is taken). Only a driver-delivered
+   * order may report less, and then with a reason. Ignored on every other transition.
+   */
+  delivery?: DeliveryCash;
 };
 
 export type TransitionResult = {
@@ -58,6 +65,7 @@ export async function applyTransition(tx: Tx, input: TransitionInput): Promise<T
       groupId: orders.groupId,
       assignedAgentId: orders.assignedAgentId,
       deliveryMethod: orders.deliveryMethod,
+      paymentMethod: orders.paymentMethod,
     })
     .from(orders)
     .where(eq(orders.id, input.orderId))
@@ -115,6 +123,14 @@ export async function applyTransition(tx: Tx, input: TransitionInput): Promise<T
       );
   }
 
+  // Delivery is also where COD cash becomes real. Settling it here, in the same transaction, is what
+  // makes "delivered" and "the cash is recorded" one fact; a rejected collection (0, over, or a
+  // short amount with no reason) throws and the whole delivery rolls back.
+  const cod =
+    input.toStatus === 'delivered'
+      ? await settleCodOnDelivery(tx, order, input.actorType, input.delivery)
+      : null;
+
   const transitionId = newId(IdPrefix.OrderTransition);
   await tx.insert(orderTransitions).values({
     id: transitionId,
@@ -124,7 +140,16 @@ export async function applyTransition(tx: Tx, input: TransitionInput): Promise<T
     actorType: input.actorType,
     actorId: input.actorId,
     reason: input.reason ?? null,
-    metadata: input.metadata ?? null,
+    metadata: cod
+      ? {
+          ...(input.metadata ?? {}),
+          cod: {
+            duePaise: cod.duePaise,
+            collectedPaise: cod.collectedPaise,
+            shortfallPaise: cod.shortfallPaise,
+          },
+        }
+      : (input.metadata ?? null),
     at: now,
   });
 
@@ -153,6 +178,15 @@ export async function applyTransition(tx: Tx, input: TransitionInput): Promise<T
       MoneyJobKind.OrderCommissionInvoice,
     ]) {
       await enqueueJob(tx, { kind, subjectId: input.orderId });
+    }
+    // A short COD collection is money ops must chase: the ledger row is the durable flag, this
+    // is the page to the admins.
+    if (cod && cod.shortfallPaise > 0) {
+      await enqueueJob(tx, {
+        kind: MoneyJobKind.OrderCodShortfall,
+        subjectId: input.orderId,
+        payload: { shortfallPaise: cod.shortfallPaise, duePaise: cod.duePaise },
+      });
     }
   }
 

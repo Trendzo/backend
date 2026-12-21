@@ -10,6 +10,8 @@ export const MoneyJobKind = {
   OrderTaxInvoice: 'order.tax_invoice',
   /** Issue the platform's commission invoice to the store for a delivered order. Subject: order id. */
   OrderCommissionInvoice: 'order.commission_invoice',
+  /** Tell the admins a COD delivery collected less than was due. Subject: order id. */
+  OrderCodShortfall: 'order.cod_shortfall',
 } as const;
 
 export type MoneyJobKindValue = (typeof MoneyJobKind)[keyof typeof MoneyJobKind];

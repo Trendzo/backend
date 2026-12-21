@@ -5,16 +5,16 @@
  * dispatch desk. Door visit + undelivered reuse the shared order helpers, acting as
  * the `delivery_agent` actor (the actor-type literal is decoupled from the token kind).
  */
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
-import { deliveryAgents, deliveryAttempts, orderItems, orders, variants } from '@/db/schema/index.js';
+import { deliveryAgents, orders } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { assertDeliveryOtp } from '@/shared/orders/delivery-otp.js';
 import { transitionOrder } from '@/shared/orders/transition.js';
 import { arriveOrderAtStore } from '@/shared/orders/arrive-at-store.js';
-import { settleCodPaymentOnDelivery } from '@/shared/payments/settle-cod.js';
+import { completeDelivery } from '@/shared/orders/complete-delivery.js';
 import {
   openDoor,
   extendDoor,
@@ -24,7 +24,6 @@ import {
 import { pushConsumer } from '@/shared/push/notify-push.js';
 import { recordUndelivered } from '@/shared/orders/undelivered.js';
 import { type OrderStatus, transitionsFrom } from '@/shared/orders/state-machine.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
   AcceptReturnBody,
@@ -176,56 +175,23 @@ export async function deliver(input: { auth: Auth; id: string; body: z.infer<typ
   const order = await loadAssignedOrder(input.id, driverId);
   assertDeliveryOtp(order, input.body.otp);
 
-  const result = await db.transaction(async (tx) => {
-    const items = await tx
-      .select({ variantId: orderItems.variantId, qty: orderItems.qty })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, input.id));
-    for (const it of items) {
-      await tx
-        .update(variants)
-        .set({
-          stock: sql`${variants.stock} - ${it.qty}`,
-          reserved: sql`GREATEST(${variants.reserved} - ${it.qty}, 0)`,
-        })
-        .where(eq(variants.id, it.variantId));
-    }
-
-    const existingAttempts = await tx
-      .select({ attemptNumber: deliveryAttempts.attemptNumber })
-      .from(deliveryAttempts)
-      .where(eq(deliveryAttempts.orderId, input.id));
-    const nextAttempt = existingAttempts.reduce((m, a) => Math.max(m, a.attemptNumber), 0) + 1;
-    await tx.insert(deliveryAttempts).values({
-      id: newId(IdPrefix.DeliveryAttempt),
-      orderId: input.id,
+  // One transaction: the move (which settles the COD cash and queues the post-delivery jobs), the
+  // stock decrement and the proof-of-delivery row. A replay or a rejected cash report changes nothing.
+  const transition = await completeDelivery(db, {
+    orderId: input.id,
+    actor: actorOf(input.auth),
+    reason: 'delivery_confirmed',
+    attempt: {
       deliveryAgentId: driverId,
-      attemptNumber: nextAttempt,
-      outcome: 'delivered',
-      notes: input.body.note ?? null,
+      note: input.body.note ?? null,
       proofPhotos: input.body.proofPhotos ?? [],
       signatureUrl: input.body.signatureUrl ?? null,
-    });
-    return { nextAttempt };
+    },
+    delivery: {
+      collectedPaise: input.body.codCollectedPaise,
+      shortfallReason: input.body.codShortfallReason,
+    },
   });
-
-  const transition = await transitionOrder(db, {
-    orderId: input.id,
-    toStatus: 'delivered',
-    actorType: 'delivery_agent',
-    actorId: input.auth.sub,
-    reason: 'delivery_confirmed',
-    metadata: { attemptNumber: result.nextAttempt },
-  });
-  // Cash collected: flip the pending COD payment to succeeded + record codCollectedPaise.
-  await settleCodPaymentOnDelivery(db, {
-    orderId: input.id,
-    collectedPaise: input.body.codCollectedPaise,
-  }).catch((err) => {
-    console.error(`[driver-deliver] settle COD ${input.id}: ${(err as Error).message}`);
-  });
-  // Driver earnings are recorded centrally in transitionOrder's →delivered block (see
-  // shared/orders/transition.ts) so every completion path pays — not just this one.
   return ok(transition);
 }
 
