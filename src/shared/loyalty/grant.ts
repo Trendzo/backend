@@ -16,9 +16,10 @@
  * All point mutations go through applyLoyaltyDelta (CAS on the consumer_loyalty balance row);
  * this module never writes loyalty_transactions directly.
  */
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import { consumerFlags, orders, platformConfig } from '@/db/schema/index.js';
+import { consumerFlags, loyaltyTransactions, orders, platformConfig } from '@/db/schema/index.js';
+import type { Tx } from '@/shared/db/executor.js';
 import type { LoyaltyConfig } from '@/shared/discounts/types.js';
 import { loyaltyEarned } from '@/shared/discounts/loyalty.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -46,8 +47,8 @@ const DEFAULT_LOYALTY_CONFIG: LoyaltyConfig = {
   maxRedeemFractionBp: 10000,
 };
 
-export async function loadLoyaltyConfig(): Promise<LoyaltyConfig> {
-  const rows = await db.query.platformConfig.findMany({
+export async function loadLoyaltyConfig(exec: Executor = db): Promise<LoyaltyConfig> {
+  const rows = await exec.query.platformConfig.findMany({
     where: inArray(platformConfig.key, LOYALTY_CONFIG_KEYS as unknown as string[]),
   });
   const map = new Map(rows.map((r) => [r.key, r.value as number]));
@@ -127,6 +128,51 @@ export async function grantLoyaltyOnDelivery(orderId: string): Promise<number> {
     });
     return points;
   });
+}
+
+/**
+ * Give back the loyalty points an order redeemed when it is cancelled, whether or not any money
+ * was paid. This is NOT part of the refund: a pure-COD cancel has nothing to refund, yet the
+ * customer still spent points at placement.
+ *
+ * Restored = what this order redeemed (its snapshotted points share ÷ point value) minus what
+ * has already been credited back against it — so a per-return credit-back that ran earlier is
+ * netted off, and running it twice restores nothing the second time. A group child carries only
+ * its own share (the cart's debit is booked once, against the first child), which is why this
+ * reads the order's snapshot rather than the ledger's `redeem` row.
+ *
+ * Runs inside the cancellation transaction and bypasses the rewards-ban check: restoration is
+ * not a new reward.
+ */
+export async function restoreRedeemedPointsOnCancel(
+  tx: Tx,
+  orderId: string,
+): Promise<{ restoredPoints: number }> {
+  const [order] = await tx
+    .select({ consumerId: orders.consumerId, pointsRedeemedPaise: orders.pointsRedeemedPaise })
+    .from(orders)
+    .where(eq(orders.id, orderId));
+  if (!order || order.pointsRedeemedPaise <= 0) return { restoredPoints: 0 };
+
+  const cfg = await loadLoyaltyConfig(tx);
+  const redeemed = Math.floor(order.pointsRedeemedPaise / cfg.pointValuePaise);
+  const [credited] = await tx
+    .select({ points: sql<number>`coalesce(sum(${loyaltyTransactions.points}), 0)::int` })
+    .from(loyaltyTransactions)
+    .where(
+      and(eq(loyaltyTransactions.refOrderId, orderId), eq(loyaltyTransactions.kind, 'refund_credit')),
+    );
+  const restoredPoints = redeemed - (credited?.points ?? 0);
+  if (restoredPoints <= 0) return { restoredPoints: 0 };
+
+  await applyLoyaltyDelta(tx, {
+    consumerId: order.consumerId,
+    points: restoredPoints,
+    kind: 'refund_credit',
+    refOrderId: orderId,
+    note: `Order cancelled: points restored (${orderId})`,
+  });
+  return { restoredPoints };
 }
 
 /**

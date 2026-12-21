@@ -9,10 +9,11 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
-import { invoices, moneyJobs, orderGroups, orderTransitions, orders } from '@/db/schema/index.js';
+import { invoices, moneyJobs, orderGroups, orderTransitions, orders, payments, refunds } from '@/db/schema/index.js';
 import { MoneyJobKind } from '@/shared/jobs/kinds.js';
 import { transitionOrder } from '@/shared/orders/transition.js';
 import {
+  captureGatewayPayment,
   createMoneyWorld,
   drainJobs,
   driveToDelivered,
@@ -71,6 +72,33 @@ describe('PAY-F6: a status move is a compare-and-swap, not read-then-write', () 
     expect(new Set(moves.map((m) => m.fromStatus)).size).toBe(moves.length);
     expect((await orderRow(orderId)).status).toBe(moves[moves.length - 1]!.toStatus);
     expect(results.some((r) => r.status === 'fulfilled')).toBe(true);
+  });
+});
+
+describe('PAY-F6: a gateway capture racing the abandonment sweep', () => {
+  it('never deadlocks and never leaves a captured payment on a cancelled order without a refund', async () => {
+    const { cancelOrder } = await import('@/shared/orders/cancel.js');
+    for (let i = 0; i < 6; i += 1) {
+      const { orderId } = await placeOrder(world, { awaitingPayment: true });
+      const results = await Promise.allSettled([
+        captureGatewayPayment(orderId),
+        cancelOrder(db, { orderId, actorType: 'system', actorId: 'system', reason: 'payment_abandoned' }),
+      ]);
+      // The capture path must never throw (a deadlock victim would surface here); the cancel may
+      // legitimately lose with a 409 if the capture confirmed the order first.
+      expect(results[0]!.status, String((results[0] as PromiseRejectedResult).reason)).toBe('fulfilled');
+      if (results[1]!.status === 'rejected') {
+        expect((results[1] as PromiseRejectedResult).reason).toMatchObject({ httpStatus: 409 });
+      }
+
+      const order = await orderRow(orderId);
+      const pay = (await db.select().from(payments).where(eq(payments.orderId, orderId)))[0]!;
+      if (order.status === 'cancelled' && pay.status === 'succeeded') {
+        // The money was taken before the cancel: the cancel must have refunded it.
+        expect(await db.select().from(refunds).where(eq(refunds.orderId, orderId))).toHaveLength(1);
+      }
+      if (order.status !== 'cancelled') expect(pay.status).toBe('succeeded');
+    }
   });
 });
 

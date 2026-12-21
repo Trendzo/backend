@@ -108,15 +108,18 @@ async function settleOnePaymentRow(
       | { kind: 'paid'; orderId: string; payment: 'flipped' | 'recovered_from_failed' | 'already_succeeded' }
       | { kind: 'orphan'; orderId: string | null; reason: OrphanReason }
     > => {
-      const [p] = await tx.select().from(payments).where(eq(payments.id, row.id)).for('update');
-      if (!p) return { kind: 'orphan', orderId: null, reason: 'duplicate_capture' };
-
+      // Lock the ORDER first, then the payment — the same order every other money transaction
+      // takes (the funnel and cancel lock the order row, then touch payments). Locking them the
+      // other way round deadlocks a capture against an abandonment-sweep cancel.
       const [o] = await tx
         .select({ id: orders.id, status: orders.status })
         .from(orders)
-        .where(eq(orders.id, p.orderId))
+        .where(eq(orders.id, row.orderId))
         .for('update');
       if (!o) return { kind: 'orphan', orderId: null, reason: 'order_terminal' };
+
+      const [p] = await tx.select().from(payments).where(eq(payments.id, row.id)).for('update');
+      if (!p) return { kind: 'orphan', orderId: null, reason: 'duplicate_capture' };
 
       if (p.status === 'succeeded') {
         // A replay of the same capture is idempotent; a DIFFERENT capture against an

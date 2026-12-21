@@ -1,9 +1,17 @@
 /**
- * Cancellation orchestrator. Validates the actor + state via the state machine,
- * releases reservations still held by never-finalized items, fails any pending
- * (COD) payment, logs the cancellation transition, and creates the DB-only
- * cancellation refund for whatever was actually paid (wallet portion CAS-credited
- * back; original-tender disbursement simulated — no gateway exists).
+ * Cancellation orchestrator — ONE transaction for everything that must be true of a cancelled
+ * order, so there is no state in which an order is cancelled but its money is not made whole:
+ *
+ *   lock + validate → move to `cancelled` → release reservations still held by never-finalised
+ *   items → fail any pending (COD) payment → restore redeemed loyalty points → create the
+ *   refund for whatever was actually paid (header, lines, wallet credit, pending tender leg).
+ *
+ * If any step throws, the whole cancel rolls back and the caller sees the error; previously the
+ * order was cancelled first and the refund attempted after, with the failure swallowed — the
+ * customer's money was stranded behind a console line.
+ *
+ * Only the network-touching tail — settling the tender leg, earned-points claw-back, the credit
+ * note, the push — runs after commit (`finishCancellationRefund`).
  *
  * Promo/voucher redemption counters are deliberately NOT reverted on cancel:
  * `promotion_redemptions` rows are the immutable consumption audit (same stance
@@ -14,11 +22,14 @@ import { eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { orders } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
-import { createRefundForCancellation } from '@/shared/refunds/create-cancellation-refund.js';
+import { restoreRedeemedPointsOnCancel } from '@/shared/loyalty/grant.js';
+import {
+  createRefundForCancellationTx,
+  finishCancellationRefund,
+} from '@/shared/refunds/create-cancellation-refund.js';
 import { failPendingPaymentsOnCancel } from '@/shared/payments/settle-cod.js';
-import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { releaseUnfinalizedReservations } from './release-reservations.js';
-import { transitionOrder } from './transition.js';
+import { applyTransition } from './transition.js';
 import { canTransition, isTerminal, type ActorType, type OrderStatus } from './state-machine.js';
 
 export type CancelOrderInput = {
@@ -29,68 +40,65 @@ export type CancelOrderInput = {
   metadata?: Record<string, unknown> | undefined;
 };
 
+/**
+ * Takes the pool, not a transaction: the post-commit tail must not run until the cancel has
+ * actually committed, which only the owner of the outermost transaction can guarantee.
+ */
 export async function cancelOrder(
   database: typeof Db,
   input: CancelOrderInput,
 ): Promise<{ orderId: string; previousStatus: OrderStatus; refundId: string | null }> {
-  const order = await database.query.orders.findFirst({
-    where: eq(orders.id, input.orderId),
-    columns: { id: true, status: true, groupId: true },
-  });
-  if (!order) {
-    throw new AppError(404, ErrorCode.OrderNotFound, `Order ${input.orderId} not found`);
-  }
-  const previousStatus = order.status as OrderStatus;
-  if (isTerminal(previousStatus)) {
-    throw new AppError(
-      409,
-      ErrorCode.OrderCancellationNotAllowed,
-      `Order ${input.orderId} is already in terminal state '${previousStatus}'`,
-    );
-  }
-  // Validate BEFORE any side effect — previously reservations were released and
-  // only then the transition 409'd, leaking the release.
-  if (!canTransition(previousStatus, 'cancelled', input.actorType)) {
-    throw new AppError(
-      409,
-      ErrorCode.OrderCancellationNotAllowed,
-      `Order ${input.orderId} cannot be cancelled from '${previousStatus}' by ${input.actorType}`,
-    );
-  }
+  const { previousStatus, refund } = await database.transaction(async (tx) => {
+    const [order] = await tx
+      .select({ id: orders.id, status: orders.status })
+      .from(orders)
+      .where(eq(orders.id, input.orderId))
+      .for('update');
+    if (!order) {
+      throw new AppError(404, ErrorCode.OrderNotFound, `Order ${input.orderId} not found`);
+    }
+    const previousStatus = order.status as OrderStatus;
+    if (isTerminal(previousStatus)) {
+      throw new AppError(
+        409,
+        ErrorCode.OrderCancellationNotAllowed,
+        `Order ${input.orderId} is already in terminal state '${previousStatus}'`,
+      );
+    }
+    if (!canTransition(previousStatus, 'cancelled', input.actorType)) {
+      throw new AppError(
+        409,
+        ErrorCode.OrderCancellationNotAllowed,
+        `Order ${input.orderId} cannot be cancelled from '${previousStatus}' by ${input.actorType}`,
+      );
+    }
 
-  // Release reservations for items that never finalized (outcome-scoped — an
-  // admin cancel of a delivered order must not touch other orders' reservations).
-  await releaseUnfinalizedReservations(database, input.orderId);
+    await applyTransition(tx, {
+      orderId: input.orderId,
+      toStatus: 'cancelled',
+      actorType: input.actorType,
+      actorId: input.actorId,
+      reason: input.reason,
+      metadata: { previousStatus, ...(input.metadata ?? {}) },
+    });
 
-  await transitionOrder(database, {
-    orderId: input.orderId,
-    toStatus: 'cancelled',
-    actorType: input.actorType,
-    actorId: input.actorId,
-    reason: input.reason,
-    metadata: { previousStatus, ...(input.metadata ?? {}) },
+    // Release reservations for items that never finalized (outcome-scoped — an
+    // admin cancel of a delivered order must not touch other orders' reservations).
+    await releaseUnfinalizedReservations(tx, input.orderId);
+    // Kill any never-collected COD / pending gateway payment BEFORE the refund reads the basis,
+    // so what is refunded is exactly what was really taken.
+    await failPendingPaymentsOnCancel(tx, input.orderId);
+    await restoreRedeemedPointsOnCancel(tx, input.orderId);
+    const refund = await createRefundForCancellationTx(tx, {
+      orderId: input.orderId,
+      reason: `order_cancelled:${input.reason}`,
+      actor: { type: input.actorType, id: input.actorId },
+    });
+
+    return { previousStatus, refund };
   });
 
-  // Post-transition, best-effort: a failure here must not strand the order
-  // un-cancelled. The refund helper's paid−refunded base is idempotent, so a
-  // later retry (or sweep) self-heals a missed refund.
-  await failPendingPaymentsOnCancel(database, input.orderId).catch((err) => {
-    console.error(`[cancel] fail-pending-payments ${input.orderId}: ${(err as Error).message}`);
-  });
-  const refund = await createRefundForCancellation(database, {
-    orderId: input.orderId,
-    reason: `order_cancelled:${input.reason}`,
-    actor: { type: input.actorType, id: input.actorId },
-  }).catch((err) => {
-    console.error(`[cancel] cancellation refund ${input.orderId}: ${(err as Error).message}`);
-    void notifyAllAdmins({
-      kind: 'system',
-      title: 'Cancellation refund failed',
-      body: `Order ${input.orderId}: ${(err as Error).message}`,
-      payload: { orderId: input.orderId },
-    }).catch(() => undefined);
-    return null;
-  });
+  if (refund) await finishCancellationRefund(database, refund);
 
   return { orderId: input.orderId, previousStatus, refundId: refund?.refundId ?? null };
 }
