@@ -21,6 +21,7 @@
 import { eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { orders } from '@/db/schema/index.js';
+import type { Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { restoreRedeemedPointsOnCancel } from '@/shared/loyalty/grant.js';
 import {
@@ -38,6 +39,11 @@ export type CancelOrderInput = {
   actorId: string;
   reason: string;
   metadata?: Record<string, unknown> | undefined;
+  /**
+   * Extra work that must commit or roll back WITH the cancel — an audit row, a marker. Runs last,
+   * inside the cancel transaction, so if it throws the whole cancel (refund included) is undone.
+   */
+  inTx?: ((tx: Tx) => Promise<void>) | undefined;
 };
 
 /**
@@ -94,6 +100,8 @@ export async function cancelOrder(
       reason: `order_cancelled:${input.reason}`,
       actor: { type: input.actorType, id: input.actorId },
     });
+
+    await input.inTx?.(tx);
 
     return { previousStatus, refund };
   });

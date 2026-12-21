@@ -45,10 +45,9 @@ const KNOWN_GAPS: Record<string, string> = {
   'loyalty/loyalty': 'Phase 7',
   'payments/payments': 'Phase 4',
   'invoicing/invoicing': 'Phase 5',
-  'orders/orders': 'Phase 3',
-  'store-orders/store-orders': 'Phase 3',
-  'store-returns/store-returns': 'Phase 3',
-  'returns/returns': 'Phase 3',
+  // The return / refund / held-item desks: their audit moves with the refund machinery (Phase 4).
+  'store-returns/store-returns': 'Phase 4',
+  'returns/returns': 'Phase 4',
 };
 
 function compliant(name: string): boolean {

@@ -365,23 +365,29 @@ export async function cancelOrderHandler(input: {
     actorType: 'admin',
     actorId: adminId,
     reason: body.reason,
+    // The audit row and the "cancel approved" marker (which the cancellation-requests queue reads
+    // to see that a pending request was resolved) commit with the cancel, never apart from it.
+    inTx: async (tx) => {
+      await logTransitionMarker(tx, {
+        orderId,
+        toStatus: 'cancelled',
+        actorType: 'admin',
+        actorId: adminId,
+        reason: 'cancel_approved',
+        metadata: { approvedReason: body.reason },
+      });
+      await recordAudit(
+        {
+          actor: { kind: 'admin', sub: adminId },
+          action: 'order.cancel',
+          resourceKind: 'order',
+          resourceId: orderId,
+          note: body.reason,
+        },
+        { tx },
+      );
+    },
   });
-  // Symmetric audit marker so the cancellation-requests queue can detect
-  // that this order's pending request was resolved by approval. No-throw
-  // because the marker is informational — the cancel above already wrote
-  // the actual status transition.
-  try {
-    await logTransitionMarker(db, {
-      orderId,
-      toStatus: 'cancelled',
-      actorType: 'admin',
-      actorId: adminId,
-      reason: 'cancel_approved',
-      metadata: { approvedReason: body.reason },
-    });
-  } catch {
-    /* marker is auxiliary; cancellation itself succeeded */
-  }
   return ok(result);
 }
 
@@ -402,34 +408,39 @@ export async function setFeeOverride(input: {
   });
   if (!order) throw new AppError(404, ErrorCode.OrderNotFound, 'Order not found');
 
-  const [updated] = await db
-    .update(orders)
-    .set({
-      platformFeeOverridePaise: body.overridePaise,
-      platformFeeOverrideReason: body.reason,
-    })
-    .where(eq(orders.id, orderId))
-    .returning({
-      id: orders.id,
-      platformFeeOverridePaise: orders.platformFeeOverridePaise,
-      platformFeeOverrideReason: orders.platformFeeOverrideReason,
-    });
-
-  await recordAudit({
-    actor: { kind: 'admin', sub: adminId },
-    action: 'order.fee_override',
-    resourceKind: 'order',
-    resourceId: orderId,
-    before: {
-      platformFeeOverridePaise: order.platformFeeOverridePaise,
-      platformFeeOverrideReason: order.platformFeeOverrideReason,
-    },
-    after: {
-      platformFeeOverridePaise: body.overridePaise,
-      platformFeeOverrideReason: body.reason,
-    },
-    note: body.reason,
-    requestId,
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(orders)
+      .set({
+        platformFeeOverridePaise: body.overridePaise,
+        platformFeeOverrideReason: body.reason,
+      })
+      .where(eq(orders.id, orderId))
+      .returning({
+        id: orders.id,
+        platformFeeOverridePaise: orders.platformFeeOverridePaise,
+        platformFeeOverrideReason: orders.platformFeeOverrideReason,
+      });
+    await recordAudit(
+      {
+        actor: { kind: 'admin', sub: adminId },
+        action: 'order.fee_override',
+        resourceKind: 'order',
+        resourceId: orderId,
+        before: {
+          platformFeeOverridePaise: order.platformFeeOverridePaise,
+          platformFeeOverrideReason: order.platformFeeOverrideReason,
+        },
+        after: {
+          platformFeeOverridePaise: body.overridePaise,
+          platformFeeOverrideReason: body.reason,
+        },
+        note: body.reason,
+        requestId,
+      },
+      { tx },
+    );
+    return row;
   });
 
   return ok(updated);

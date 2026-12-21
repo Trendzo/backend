@@ -12,7 +12,6 @@
  * if the transition does, and a failure in it can never roll back a delivery.
  */
 import { and, eq } from 'drizzle-orm';
-import type { db as Db } from '@/db/client.js';
 import { orderItems, orders, orderTransitions } from '@/db/schema/index.js';
 import { casStatus } from '@/shared/db/cas.js';
 import { inTransaction, type DbOrTx, type Tx } from '@/shared/db/executor.js';
@@ -209,7 +208,7 @@ export async function transitionOrder(
  * requested" markers and other annotations the audit trail benefits from.
  */
 export async function logTransitionMarker(
-  database: typeof Db,
+  database: DbOrTx,
   input: TransitionInput,
 ): Promise<{ transitionId: string }> {
   const order = await database.query.orders.findFirst({

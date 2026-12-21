@@ -18,6 +18,7 @@ import { notify, notifySummaryToStoreOwners } from '@/shared/notify.js';
 import { logTransitionMarker, transitionOrder } from '@/shared/orders/transition.js';
 import { completeDelivery } from '@/shared/orders/complete-delivery.js';
 import type { OrderStatus } from '@/shared/orders/state-machine.js';
+import type { Tx } from '@/shared/db/executor.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
   BulkOrderIdsBody,
@@ -36,6 +37,40 @@ async function ownedOrderOr404(orderId: string, storeId: string) {
   });
   if (!order) throw new AppError(404, ErrorCode.NotFound, 'Order not found for this store');
   return order;
+}
+
+/**
+ * One admin action = the order move AND its audit row in a single transaction, so the trail
+ * commits or rolls back with the change it describes (never an action without a record, or a
+ * record of an action that rolled back).
+ */
+async function withAudit<T>(
+  input: {
+    auth: Auth;
+    storeId: string;
+    orderId: string;
+    requestId: string;
+    action: string;
+    note?: string;
+  },
+  step: (tx: Tx) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    const result = await step(tx);
+    await recordAudit(
+      {
+        actor: input.auth,
+        action: input.action,
+        resourceKind: 'order',
+        resourceId: input.orderId,
+        impersonatedStoreId: input.storeId,
+        ...(input.note !== undefined ? { note: input.note } : {}),
+        requestId: input.requestId,
+      },
+      { tx },
+    );
+    return result;
+  });
 }
 
 async function notifyOwners(
@@ -66,21 +101,15 @@ export async function acceptOrder(input: {
   requestId: string;
 }) {
   await ownedOrderOr404(input.orderId, input.storeId);
-  const result = await transitionOrder(db, {
-    orderId: input.orderId,
-    toStatus: 'accepted',
-    actorType: 'admin',
-    actorId: input.auth.sub,
-    reason: 'admin_accepted',
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: 'order.accept',
-    resourceKind: 'order',
-    resourceId: input.orderId,
-    impersonatedStoreId: input.storeId,
-    requestId: input.requestId,
-  });
+  const result = await withAudit({ ...input, action: 'order.accept' }, (tx) =>
+    transitionOrder(tx, {
+      orderId: input.orderId,
+      toStatus: 'accepted',
+      actorType: 'admin',
+      actorId: input.auth.sub,
+      reason: 'admin_accepted',
+    }),
+  );
   await notifyOwners(input.storeId, {
     title: 'Admin accepted an order',
     deepLink: `/retailer/orders/${input.orderId}`,
@@ -95,21 +124,15 @@ export async function packOrder(input: {
   requestId: string;
 }) {
   await ownedOrderOr404(input.orderId, input.storeId);
-  const result = await transitionOrder(db, {
-    orderId: input.orderId,
-    toStatus: 'packed',
-    actorType: 'admin',
-    actorId: input.auth.sub,
-    reason: 'admin_packed',
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: 'order.pack',
-    resourceKind: 'order',
-    resourceId: input.orderId,
-    impersonatedStoreId: input.storeId,
-    requestId: input.requestId,
-  });
+  const result = await withAudit({ ...input, action: 'order.pack' }, (tx) =>
+    transitionOrder(tx, {
+      orderId: input.orderId,
+      toStatus: 'packed',
+      actorType: 'admin',
+      actorId: input.auth.sub,
+      reason: 'admin_packed',
+    }),
+  );
   await notifyOwners(input.storeId, {
     title: 'Admin marked order packed',
     deepLink: `/retailer/orders/${input.orderId}`,
@@ -147,23 +170,21 @@ export async function handoverOrder(input: {
         'Incorrect handoff code — verify you are handing to the dispatched driver',
       );
     }
-    await db.update(orders).set({ agentHandoffCode: null }).where(eq(orders.id, input.orderId));
   }
-  const result = await transitionOrder(db, {
-    orderId: input.orderId,
-    toStatus: 'picked_up',
-    actorType: 'admin',
-    actorId: input.auth.sub,
-    reason: 'admin_handover',
-    metadata: input.body as Record<string, unknown>,
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: 'order.handover',
-    resourceKind: 'order',
-    resourceId: input.orderId,
-    impersonatedStoreId: input.storeId,
-    requestId: input.requestId,
+  const consumeCode = order?.assignedAgentId && order.agentHandoffCode && !input.body.agentName;
+  const result = await withAudit({ ...input, action: 'order.handover' }, async (tx) => {
+    // The code is spent with the move, so a handover that fails does not burn it.
+    if (consumeCode) {
+      await tx.update(orders).set({ agentHandoffCode: null }).where(eq(orders.id, input.orderId));
+    }
+    return transitionOrder(tx, {
+      orderId: input.orderId,
+      toStatus: 'picked_up',
+      actorType: 'admin',
+      actorId: input.auth.sub,
+      reason: 'admin_handover',
+      metadata: input.body as Record<string, unknown>,
+    });
   });
   return ok(result);
 }
@@ -175,21 +196,15 @@ export async function departOrder(input: {
   requestId: string;
 }) {
   await ownedOrderOr404(input.orderId, input.storeId);
-  const result = await transitionOrder(db, {
-    orderId: input.orderId,
-    toStatus: 'out_for_delivery',
-    actorType: 'admin',
-    actorId: input.auth.sub,
-    reason: 'admin_departed',
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: 'order.depart',
-    resourceKind: 'order',
-    resourceId: input.orderId,
-    impersonatedStoreId: input.storeId,
-    requestId: input.requestId,
-  });
+  const result = await withAudit({ ...input, action: 'order.depart' }, (tx) =>
+    transitionOrder(tx, {
+      orderId: input.orderId,
+      toStatus: 'out_for_delivery',
+      actorType: 'admin',
+      actorId: input.auth.sub,
+      reason: 'admin_departed',
+    }),
+  );
   return ok(result);
 }
 
@@ -202,24 +217,18 @@ export async function markDelivered(input: {
 }) {
   const body = input.body as { note?: string; proofPhotoUrl?: string };
   await ownedOrderOr404(input.orderId, input.storeId);
-  const transition = await completeDelivery(db, {
-    orderId: input.orderId,
-    actor: { type: 'admin', id: input.auth.sub },
-    reason: 'admin_delivery_confirmed',
-    attempt: {
-      deliveryAgentId: null,
-      note: body.note ?? null,
-      proofPhotos: body.proofPhotoUrl ? [body.proofPhotoUrl] : [],
-    },
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: 'order.mark_delivered',
-    resourceKind: 'order',
-    resourceId: input.orderId,
-    impersonatedStoreId: input.storeId,
-    requestId: input.requestId,
-  });
+  const transition = await withAudit({ ...input, action: 'order.mark_delivered' }, (tx) =>
+    completeDelivery(tx, {
+      orderId: input.orderId,
+      actor: { type: 'admin', id: input.auth.sub },
+      reason: 'admin_delivery_confirmed',
+      attempt: {
+        deliveryAgentId: null,
+        note: body.note ?? null,
+        proofPhotos: body.proofPhotoUrl ? [body.proofPhotoUrl] : [],
+      },
+    }),
+  );
   await notifyOwners(input.storeId, {
     title: 'Admin marked order delivered',
     deepLink: `/retailer/orders/${input.orderId}`,
@@ -239,67 +248,52 @@ export async function markUndelivered(input: {
     where: eq(platformConfig.key, 'undelivered_retry_budget'),
   });
   const retryBudget = cfg && typeof cfg.value === 'number' ? (cfg.value as number) : 1;
-  const existingAttempts = await db
-    .select({ attemptNumber: deliveryAttempts.attemptNumber })
-    .from(deliveryAttempts)
-    .where(eq(deliveryAttempts.orderId, input.orderId));
-  const attemptsSoFar = existingAttempts.length;
-  const nextAttempt =
-    existingAttempts.reduce((m, a) => Math.max(m, a.attemptNumber), 0) + 1;
-  await db.insert(deliveryAttempts).values({
-    id: newId(IdPrefix.DeliveryAttempt),
-    orderId: input.orderId,
-    deliveryAgentId: null,
-    attemptNumber: nextAttempt,
-    outcome: 'undelivered',
-    notes: input.body.reason,
-    proofPhotos: [],
-  });
-  await transitionOrder(db, {
-    orderId: input.orderId,
-    toStatus: 'undelivered',
-    actorType: 'admin',
-    actorId: input.auth.sub,
-    reason: input.body.reason,
-    metadata: { attemptNumber: nextAttempt },
-  });
-  const totalAttempts = attemptsSoFar + 1;
-  if (totalAttempts < 1 + retryBudget) {
-    const retry = await transitionOrder(db, {
+  return withAudit({ ...input, action: 'order.mark_undelivered' }, async (tx) => {
+    const existingAttempts = await tx
+      .select({ attemptNumber: deliveryAttempts.attemptNumber })
+      .from(deliveryAttempts)
+      .where(eq(deliveryAttempts.orderId, input.orderId));
+    const attemptsSoFar = existingAttempts.length;
+    const nextAttempt = existingAttempts.reduce((m, a) => Math.max(m, a.attemptNumber), 0) + 1;
+    await tx.insert(deliveryAttempts).values({
+      id: newId(IdPrefix.DeliveryAttempt),
       orderId: input.orderId,
-      toStatus: 'out_for_delivery',
+      deliveryAgentId: null,
+      attemptNumber: nextAttempt,
+      outcome: 'undelivered',
+      notes: input.body.reason,
+      proofPhotos: [],
+    });
+    await transitionOrder(tx, {
+      orderId: input.orderId,
+      toStatus: 'undelivered',
+      actorType: 'admin',
+      actorId: input.auth.sub,
+      reason: input.body.reason,
+      metadata: { attemptNumber: nextAttempt },
+    });
+    const totalAttempts = attemptsSoFar + 1;
+    if (totalAttempts < 1 + retryBudget) {
+      const retry = await transitionOrder(tx, {
+        orderId: input.orderId,
+        toStatus: 'out_for_delivery',
+        actorType: 'system',
+        actorId: 'system',
+        reason: 'retry_within_budget',
+        metadata: { retryNumber: totalAttempts + 1 },
+      });
+      return ok({ ...retry, retryWithinBudget: true });
+    }
+    const final = await transitionOrder(tx, {
+      orderId: input.orderId,
+      toStatus: 'returning_to_store',
       actorType: 'system',
       actorId: 'system',
-      reason: 'retry_within_budget',
-      metadata: { retryNumber: totalAttempts + 1 },
+      reason: 'retry_budget_exhausted',
+      metadata: { totalAttempts },
     });
-    await recordAudit({
-      actor: input.auth,
-      action: 'order.mark_undelivered',
-      resourceKind: 'order',
-      resourceId: input.orderId,
-      impersonatedStoreId: input.storeId,
-      requestId: input.requestId,
-    });
-    return ok({ ...retry, retryWithinBudget: true });
-  }
-  const final = await transitionOrder(db, {
-    orderId: input.orderId,
-    toStatus: 'returning_to_store',
-    actorType: 'system',
-    actorId: 'system',
-    reason: 'retry_budget_exhausted',
-    metadata: { totalAttempts },
+    return ok({ ...final, retryWithinBudget: false });
   });
-  await recordAudit({
-    actor: input.auth,
-    action: 'order.mark_undelivered',
-    resourceKind: 'order',
-    resourceId: input.orderId,
-    impersonatedStoreId: input.storeId,
-    requestId: input.requestId,
-  });
-  return ok({ ...final, retryWithinBudget: false });
 }
 
 export async function requestCancel(input: {
@@ -310,23 +304,18 @@ export async function requestCancel(input: {
   requestId: string;
 }) {
   const order = await ownedOrderOr404(input.orderId, input.storeId);
-  const marker = await logTransitionMarker(db, {
-    orderId: order.id,
-    toStatus: order.status as OrderStatus,
-    actorType: 'admin',
-    actorId: input.auth.sub,
-    reason: 'cancel_requested',
-    metadata: { requestedReason: input.body.reason },
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: 'order.request_cancel',
-    resourceKind: 'order',
-    resourceId: order.id,
-    impersonatedStoreId: input.storeId,
-    note: input.body.reason,
-    requestId: input.requestId,
-  });
+  const marker = await withAudit(
+    { ...input, orderId: order.id, action: 'order.request_cancel', note: input.body.reason },
+    (tx) =>
+      logTransitionMarker(tx, {
+        orderId: order.id,
+        toStatus: order.status as OrderStatus,
+        actorType: 'admin',
+        actorId: input.auth.sub,
+        reason: 'cancel_requested',
+        metadata: { requestedReason: input.body.reason },
+      }),
+  );
   return ok({ orderId: order.id, requestedReason: input.body.reason, ...marker });
 }
 
@@ -342,21 +331,15 @@ export async function bulkAccept(input: {
   for (const oid of input.body.orderIds) {
     try {
       await ownedOrderOr404(oid, input.storeId);
-      await transitionOrder(db, {
-        orderId: oid,
-        toStatus: 'accepted',
-        actorType: 'admin',
-        actorId: input.auth.sub,
-        reason: 'admin_bulk_accept',
-      });
-      await recordAudit({
-        actor: input.auth,
-        action: 'order.accept',
-        resourceKind: 'order',
-        resourceId: oid,
-        impersonatedStoreId: input.storeId,
-        requestId: input.requestId,
-      });
+      await withAudit({ ...input, orderId: oid, action: 'order.accept' }, (tx) =>
+        transitionOrder(tx, {
+          orderId: oid,
+          toStatus: 'accepted',
+          actorType: 'admin',
+          actorId: input.auth.sub,
+          reason: 'admin_bulk_accept',
+        }),
+      );
       accepted++;
       acceptedIds.push(oid);
     } catch {
@@ -387,21 +370,15 @@ export async function bulkPack(input: {
   for (const oid of input.body.orderIds) {
     try {
       await ownedOrderOr404(oid, input.storeId);
-      await transitionOrder(db, {
-        orderId: oid,
-        toStatus: 'packed',
-        actorType: 'admin',
-        actorId: input.auth.sub,
-        reason: 'admin_bulk_pack',
-      });
-      await recordAudit({
-        actor: input.auth,
-        action: 'order.pack',
-        resourceKind: 'order',
-        resourceId: oid,
-        impersonatedStoreId: input.storeId,
-        requestId: input.requestId,
-      });
+      await withAudit({ ...input, orderId: oid, action: 'order.pack' }, (tx) =>
+        transitionOrder(tx, {
+          orderId: oid,
+          toStatus: 'packed',
+          actorType: 'admin',
+          actorId: input.auth.sub,
+          reason: 'admin_bulk_pack',
+        }),
+      );
       packed++;
       packedIds.push(oid);
     } catch {

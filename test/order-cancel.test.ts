@@ -23,6 +23,7 @@ vi.mock('@/shared/refunds/refund-basis.js', async (importOriginal) => {
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
 import {
+  auditLog,
   consumerLoyalty,
   loyaltyTransactions,
   orderTransitions,
@@ -142,6 +143,43 @@ describe('PAY-F13: the cancel and its refund are one atomic unit', () => {
     expect(res.refundId).toBeNull();
     const pay = await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) });
     expect(pay).toMatchObject({ status: 'failed', failureCode: 'order_cancelled' });
+  });
+});
+
+describe('admin cancel: the audit row commits with the cancel', () => {
+  it('an in-transaction step that fails undoes the whole cancel, refund included', async () => {
+    const w = await createMoneyWorld(app);
+    const { orderId } = await placeOrder(w, { paymentMethod: 'upi' });
+    await expect(
+      cancelOrder(db, {
+        orderId,
+        actorType: 'admin',
+        actorId: w.adminId,
+        reason: 'x',
+        inTx: async () => {
+          throw new Error('audit write failed');
+        },
+      }),
+    ).rejects.toThrow('audit write failed');
+    expect((await orderRow(orderId)).status).not.toBe('cancelled');
+    expect(await refundsOf(orderId)).toHaveLength(0);
+  });
+
+  it('POST /admin/orders/:id/cancel writes its audit row and the refund together', async () => {
+    const w = await createMoneyWorld(app);
+    const { orderId } = await placeOrder(w, { paymentMethod: 'upi' });
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/v1/admin/orders/${orderId}/cancel`,
+      headers: auth(w.adminToken),
+      payload: { reason: 'customer called' },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const rows = (await db.select().from(auditLog).where(eq(auditLog.resourceId, orderId))).filter(
+      (r) => r.action === 'order.cancel',
+    );
+    expect(rows).toHaveLength(1);
+    expect(await refundsOf(orderId)).toHaveLength(1);
   });
 });
 
