@@ -28,8 +28,6 @@ import type { db as Db } from '@/db/client.js';
 import { orderItems, orders, refundDisbursements, refundLines, refunds } from '@/db/schema/index.js';
 import type { Tx } from '@/shared/db/executor.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
-import { isRazorpayActive } from '@/shared/payments/razorpay.js';
-import { simulatedMoneyAllowed } from '@/shared/payments/simulation-guard.js';
 import { resolveTenderDestination } from '@/shared/refunds/resolve-destination.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
 import { settleRefundPostCommit, type RefundPostCommit } from '@/shared/refunds/create-refund.js';
@@ -138,8 +136,6 @@ export async function createRefundForCancellationTx(
       sourcePaymentMethod: sourcePayment.method,
       channel: 'cancellation',
       handover: null,
-      gatewayActive: isRazorpayActive(),
-      simulationAllowed: simulatedMoneyAllowed(),
     });
     const destination = rail.destination === 'cash' ? 'manual_payout' : rail.destination;
     const did = newId(IdPrefix.RefundDisbursement);

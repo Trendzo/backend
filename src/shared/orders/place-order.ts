@@ -46,11 +46,8 @@ import {
 } from '@/shared/snapshots/order-snapshot.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
 import { ensureWallet } from '@/shared/wallet/ensure-wallet.js';
-import { createRazorpayOrder, isRazorpayActive, razorpayKeyId } from '@/shared/payments/razorpay.js';
-import {
-  simulatedCaptureAtPlacement,
-  simulatedMoneyAllowed,
-} from '@/shared/payments/simulation-guard.js';
+import { getGateway } from '@/shared/payments/gateway.js';
+import { mintGatewayCheckout, type GatewayCheckoutBlock } from '@/shared/payments/checkout-order.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { computeQuote, resolveWalletApplyPaise } from './compute-quote.js';
 import { generateDeliveryOtp, generatePickupCode } from './pickup-code.js';
@@ -108,14 +105,7 @@ export type PlaceOrderInput = {
   pickupSlotEnd?: Date;
 };
 
-/** Hand-off for the app's Razorpay Checkout (present only on gateway-pending placements). */
-export type GatewayCheckoutBlock = {
-  gateway: 'razorpay';
-  keyId: string;
-  gatewayOrderId: string;
-  amountPaise: number;
-  currency: 'INR';
-};
+export type { GatewayCheckoutBlock };
 
 export type PlaceOrderResult = {
   orderId: string;
@@ -202,29 +192,28 @@ export async function placeOrder(
   const snapshotConsumer = { name: consumerName, email: consumerEmail, phone: consumer.phone };
 
   /**
-   * Prepaid checkout requires a live gateway.
-   *
-   * With Razorpay unconfigured the MOCK gateway "succeeds", which is exactly right in
-   * dev and test and catastrophic in production, where every prepaid order would ship
-   * for free. Refuse the order outright — before the transaction, so nothing is
-   * reserved — and page the admins. Leaving it 'pending' instead would be worse: it
-   * can never be captured, so it would just rot until the abandonment sweep kills it
-   * an hour later, hiding the misconfiguration behind a bad customer experience.
+   * Prepaid checkout requires a configured gateway. Resolve it BEFORE the transaction so a
+   * misconfigured deploy refuses the order outright (nothing reserved) and pages the admins,
+   * instead of leaving an order that can never be captured to rot until the abandonment sweep.
    */
   const wantsGatewayCharge =
     input.placedByActorType === 'consumer' &&
     (input.paymentMethod === 'upi' || input.paymentMethod === 'card');
-  if (wantsGatewayCharge && !isRazorpayActive() && !simulatedMoneyAllowed()) {
-    void notifyAllAdmins({
-      kind: 'system',
-      title: 'Prepaid checkout blocked — payment gateway not configured',
-      body: `Consumer ${input.consumerId} tried to pay by ${input.paymentMethod}; RAZORPAY_KEY_ID/SECRET are unset.`,
-    }).catch(() => undefined);
-    throw new AppError(
-      503,
-      ErrorCode.PaymentFailed,
-      'Online payment is unavailable right now — please choose Cash on Delivery.',
-    );
+  if (wantsGatewayCharge) {
+    try {
+      getGateway();
+    } catch {
+      void notifyAllAdmins({
+        kind: 'system',
+        title: 'Prepaid checkout blocked — payment gateway not configured',
+        body: `Consumer ${input.consumerId} tried to pay by ${input.paymentMethod}; no payment gateway is configured.`,
+      }).catch(() => undefined);
+      throw new AppError(
+        503,
+        ErrorCode.PaymentFailed,
+        'Online payment is unavailable right now — please choose Cash on Delivery.',
+      );
+    }
   }
 
   // ── Transactional write ──
@@ -548,40 +537,20 @@ export async function placeOrder(
     // the Checkout verify call / webhook, never self-declared.
     const amountChargedPaise = breakdown.totalPaise - walletAppliedPaise;
     const isCodCharge = input.paymentMethod === 'cod' && amountChargedPaise > 0;
-    /** A consumer paying a remainder by card/UPI — settled by a gateway, whichever is active. */
-    const isConsumerCardCharge =
+    /** A consumer paying a remainder by card/UPI — settled by the gateway's signed capture. */
+    const isGatewayCharge =
       amountChargedPaise > 0 &&
       input.placedByActorType === 'consumer' &&
       (input.paymentMethod === 'upi' || input.paymentMethod === 'card');
-    const isGatewayCharge = isConsumerCardCharge && isRazorpayActive();
-    /**
-     * Same charge, but no Razorpay configured, so the MOCK gateway is in play
-     * (see shared/payments/gateway.ts — it deterministically succeeds). The
-     * simulated success is decided HERE, server-side, instead of being taken from
-     * the request: dev and test keep their network-free green path, and a caller
-     * still has no way to influence whether a payment counts as received.
-     */
-    const isMockCardCharge =
-      isConsumerCardCharge && !isRazorpayActive() && simulatedCaptureAtPlacement();
     /**
      * The server decides. Nothing a caller says can mark money as received.
      *
-     * - Nothing left to charge (wallet covered it, or the order is free) → settled,
-     *   because the wallet debit above is the real movement of money.
-     * - COD → pending until cash is collected at the door/counter.
-     * - Gateway → pending until Razorpay's signed callback verifies capture.
-     * - Anything else stays 'pending'. It used to default to 'succeeded', which meant an
-     *   unknown or unimplemented payment method confirmed the order having collected
-     *   nothing. A gateway confirms or fails a payment later; the caller never does.
+     * - Nothing left to charge (wallet covered it, or the order is free) → settled, because
+     *   the wallet debit above is the real movement of money.
+     * - Anything else → 'pending': COD until cash is collected at the door/counter, a gateway
+     *   charge until the gateway's capture is verified. There is no simulated success.
      */
-    const effectiveOutcome: PaymentOutcome =
-      amountChargedPaise === 0
-        ? 'succeeded'
-        : isCodCharge || isGatewayCharge
-          ? 'pending'
-          : isMockCardCharge
-            ? 'succeeded'
-            : 'pending';
+    const effectiveOutcome: PaymentOutcome = amountChargedPaise === 0 ? 'succeeded' : 'pending';
     const paymentId = newId(IdPrefix.Payment);
     const settledAt =
       effectiveOutcome === 'succeeded' ? new Date() : null;
@@ -592,14 +561,8 @@ export async function placeOrder(
       amountPaise: amountChargedPaise,
       status: effectiveOutcome,
       // A zero-charge payment is REAL — the wallet debit was the money movement — so it
-      // gets its own prefix. `MOCK-` marks a simulated charge and is greppable; both
-      // are recognised by isSimulatedPaymentRef, which keeps them off the gateway.
-      gatewayRef:
-        effectiveOutcome !== 'succeeded'
-          ? null
-          : amountChargedPaise === 0
-            ? `WALLET-${paymentId.slice(4, 16)}`
-            : `MOCK-${paymentId.slice(4, 16)}`,
+      // gets its own prefix.
+      gatewayRef: effectiveOutcome === 'succeeded' ? `WALLET-${paymentId.slice(4, 16)}` : null,
       idempotencyKey: `${input.idempotencyKey}#pay`,
       ...(settledAt && { settledAt }),
     });
@@ -719,22 +682,15 @@ export async function placeOrder(
   //    orchestrator mints ONE gateway order across all children).
   let paymentBlock: GatewayCheckoutBlock | undefined;
   if (placed.gatewayPendingCheckout && !input.skipGatewayOrder) {
-    const rzpOrder = await createRazorpayOrder({
+    paymentBlock = await mintGatewayCheckout({
       amountPaise: placed.amountChargedPaise,
       receipt: placed.orderId,
       notes: { orderId: placed.orderId, groupId: placed.groupId },
     });
     await database
       .update(payments)
-      .set({ gatewayOrderId: rzpOrder.id })
+      .set({ gatewayOrderId: paymentBlock.gatewayOrderId })
       .where(eq(payments.id, placed.paymentId));
-    paymentBlock = {
-      gateway: 'razorpay',
-      keyId: razorpayKeyId(),
-      gatewayOrderId: rzpOrder.id,
-      amountPaise: placed.amountChargedPaise,
-      currency: 'INR',
-    };
   }
 
   return {

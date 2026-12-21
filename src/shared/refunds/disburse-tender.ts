@@ -6,7 +6,7 @@
  * is no longer a fall-through branch that fabricates a success for anything the
  * gateway cannot handle.
  *
- *   original_tender — real Razorpay refund, or the dev/test simulation of one
+ *   original_tender — a real gateway refund
  *   manual_payout   — left PENDING on the admin payout desk. Never auto-completed.
  *   cash / wallet   — not settled here; reaching this function with one is a bug
  *
@@ -19,8 +19,7 @@ import { refundDisbursements } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { getGateway } from '@/shared/payments/gateway.js';
-import { isRazorpayActive, isRazorpayPaymentRef } from '@/shared/payments/razorpay.js';
-import { assertNoSimulatedMoney } from '@/shared/payments/simulation-guard.js';
+import { isRazorpayPaymentRef } from '@/shared/payments/razorpay.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 
 export type TenderSettleOutcome = 'succeeded' | 'failed' | 'pending';
@@ -60,49 +59,39 @@ export async function settleTenderDisbursement(
     return 'pending';
   }
 
-  if (isRazorpayActive() && isRazorpayPaymentRef(input.sourceGatewayRef)) {
-    const result = await getGateway().refund({
-      disbursementId: input.disbursementId,
-      sourceGatewayRef: input.sourceGatewayRef!,
-      amountPaise: input.amountPaise,
-      idempotencyKey: input.disbursementId,
-    });
-    if (result.status === 'succeeded') {
-      await database
-        .update(refundDisbursements)
-        .set({ status: 'succeeded', gatewayRef: result.gatewayRef, settledAt: result.settledAt })
-        .where(eq(refundDisbursements.id, input.disbursementId));
-      await rollUpRefundStatus(database, input.refundId);
-      return 'succeeded';
-    }
+  // The rail was decided when the row was written; an `original_tender` leg without a real
+  // gateway payment behind it is a bug, never something to paper over with a made-up success.
+  if (!isRazorpayPaymentRef(input.sourceGatewayRef)) {
+    throw new AppError(
+      500,
+      ErrorCode.InternalError,
+      `Disbursement ${input.disbursementId} has no refundable gateway payment (source ref ${input.sourceGatewayRef ?? 'none'})`,
+    );
+  }
+  const result = await getGateway().refund({
+    key: input.disbursementId,
+    sourceGatewayRef: input.sourceGatewayRef!,
+    amountPaise: input.amountPaise,
+  });
+  if (result.status === 'accepted') {
     await database
       .update(refundDisbursements)
-      .set({ status: 'failed' })
+      .set({ status: 'succeeded', gatewayRef: result.gatewayRef, settledAt: result.acceptedAt })
       .where(eq(refundDisbursements.id, input.disbursementId));
     await rollUpRefundStatus(database, input.refundId);
-    await notifyAllAdmins({
-      kind: 'system',
-      title: 'Gateway refund failed — needs retry',
-      body: `Refund ${input.refundId}: ${result.failureMessage}`,
-      payload: { refundId: input.refundId, disbursementId: input.disbursementId },
-    }).catch(() => undefined);
-    return 'failed';
+    return 'succeeded';
   }
-
-  // Simulated path — mock gateway or a legacy simulated source ref. Unreachable in
-  // production by construction (rule 6 of resolveTenderDestination re-routes it to
-  // manual_payout), so this is the hard backstop rather than the primary guard.
-  assertNoSimulatedMoney(
-    `refund ${input.refundId} disbursement ${input.disbursementId} (source ref ${input.sourceGatewayRef ?? 'none'})`,
-  );
+  if (result.status === 'transient') return 'pending';
   await database
     .update(refundDisbursements)
-    .set({
-      status: 'succeeded',
-      gatewayRef: `REFUND-TEST-${input.disbursementId.slice(4, 16)}`,
-      settledAt: new Date(),
-    })
+    .set({ status: 'failed' })
     .where(eq(refundDisbursements.id, input.disbursementId));
   await rollUpRefundStatus(database, input.refundId);
-  return 'succeeded';
+  await notifyAllAdmins({
+    kind: 'system',
+    title: 'Gateway refund failed — needs retry',
+    body: `Refund ${input.refundId}: ${result.failureMessage}`,
+    payload: { refundId: input.refundId, disbursementId: input.disbursementId },
+  }).catch(() => undefined);
+  return 'failed';
 }

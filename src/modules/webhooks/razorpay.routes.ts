@@ -19,7 +19,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { and, eq, like } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import { refundDisbursements } from '@/db/schema/index.js';
-import { verifyWebhookSignature } from '@/shared/payments/razorpay.js';
+import { toGatewayPayment, verifyWebhookSignature } from '@/shared/payments/razorpay.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import {
   failGatewayCheckout,
@@ -33,6 +33,12 @@ type RzpWebhookPayload = {
       entity?: {
         id?: string;
         order_id?: string;
+        amount?: number;
+        currency?: string;
+        status?: string;
+        fee?: number | null;
+        tax?: number | null;
+        created_at?: number;
         error_code?: string | null;
         error_description?: string | null;
       };
@@ -69,10 +75,22 @@ const razorpayWebhookRoutes: FastifyPluginAsync = async (app) => {
         case 'payment.captured':
         case 'order.paid': {
           const p = parsed.payload?.payment?.entity;
-          if (p?.order_id && p.id) {
+          if (p?.order_id && p.id && typeof p.amount === 'number') {
+            // The signed payload carries the facts (amount, currency, status); settle verifies them.
             const r = await settleGatewayCapture(db, {
               gatewayOrderId: p.order_id,
-              razorpayPaymentId: p.id,
+              payment: toGatewayPayment({
+                id: p.id,
+                order_id: p.order_id,
+                amount: p.amount,
+                currency: p.currency ?? 'INR',
+                status: p.status ?? 'captured',
+                fee: p.fee ?? null,
+                tax: p.tax ?? null,
+                created_at: p.created_at ?? 0,
+                error_code: p.error_code ?? null,
+                error_description: p.error_description ?? null,
+              }),
             });
             if (r.orphans.length > 0) {
               // Captured money with nowhere to go (e.g. the abandonment sweep already

@@ -418,6 +418,9 @@ export const refundDisbursementStatus = pgEnum('refund_disbursement_status', [
   'pending',
   'succeeded',
   'failed',
+  // Claimed for a gateway call, or accepted by the gateway and not yet final. Appended (not in
+  // lifecycle order) because ALTER TYPE ... ADD VALUE can only append, and schema-parity compares order.
+  'processing',
 ]);
 /** Who physically handed the cash for a `cash` disbursement. */
 export const refundCashChannel = pgEnum('refund_cash_channel', [
@@ -433,6 +436,10 @@ export const gatewayCaptureOrphanReason = pgEnum('gateway_capture_orphan_reason'
   'duplicate_capture',
   'superseded_attempt',
   'order_terminal',
+  // Captured, but not for the amount/currency the gateway order was minted for.
+  'amount_mismatch',
+  // Captured against a gateway order none of our payment rows carry.
+  'unknown_gateway_order',
 ]);
 export const gatewayCaptureOrphanStatus = pgEnum('gateway_capture_orphan_status', [
   'open',
@@ -751,6 +758,8 @@ export const paymentReconDiscrepancyKind = pgEnum('payment_recon_discrepancy_kin
   'missing_in_settlement',
   'status_mismatch',
   'duplicate',
+  'currency_mismatch',
+  'chargeback',
 ]);
 
 // ===== Home CMS =====

@@ -29,7 +29,7 @@ export type RefundStatus =
 
 export type DisbursementLeafInput = {
   id: string;
-  status: 'pending' | 'succeeded' | 'failed';
+  status: 'pending' | 'processing' | 'succeeded' | 'failed';
   previousDisbursementId: string | null;
 };
 

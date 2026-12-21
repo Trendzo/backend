@@ -1,32 +1,64 @@
 /**
  * §15 — Payment gateway adapter interface. The codebase talks to whatever PSP via this
- * interface; only the adapter knows the wire format. When a real PG arrives, write an
- * implementation, register it in `getGateway()`, and the surrounding flows (capture,
- * refund disbursement, settlement reconciliation) stay untouched.
+ * interface; only the adapter knows the wire format. Every money decision (create the
+ * checkout order, verify a capture, refund, reconcile) goes through `getGateway()` — there is
+ * no "is Razorpay on?" branch anywhere else, so what tests exercise is what production runs.
  */
 
-export type CaptureInput = {
+/** A checkout order the customer pays against. */
+export type GatewayOrder = { id: string; amountPaise: number; currency: string };
+
+export type GatewayPaymentStatus = 'created' | 'authorized' | 'captured' | 'refunded' | 'failed';
+
+/** One payment as the gateway itself reports it — the only source of captured-money truth. */
+export type GatewayPayment = {
+  id: string;
+  /** The gateway order this payment was made against; null for a payment outside any order. */
+  orderId: string | null;
+  amountPaise: number;
+  currency: string;
+  status: GatewayPaymentStatus;
+  /** Gateway fee including tax, and the tax part of it (paise). */
+  feePaise: number;
+  taxPaise: number;
+  createdAt: Date;
+  errorCode: string | null;
+  errorDescription: string | null;
+};
+
+export type GatewayRefundStatus = 'pending' | 'processed' | 'failed';
+
+export type GatewayRefund = {
+  id: string;
   paymentId: string;
   amountPaise: number;
-  method: 'upi' | 'card' | 'cod' | 'wallet' | 'gift_card';
-  idempotencyKey: string;
+  status: GatewayRefundStatus;
+  /** The key we stamped on it (`notes.disbursementId`) — how a lost response is recovered. */
+  key: string | null;
+  createdAt: Date;
 };
-
-export type CaptureResult =
-  | { status: 'succeeded'; gatewayRef: string; settledAt: Date }
-  | { status: 'failed'; failureCode: string; failureMessage: string };
 
 export type RefundInput = {
-  disbursementId: string;
-  /** Gateway ref of the source payment we're refunding against. */
+  /** Our stable id for this refund attempt (a disbursement or an orphan id). */
+  key: string;
+  /** Gateway ref of the source payment we're refunding against (`pay_x` or `pay_x#n`). */
   sourceGatewayRef: string;
   amountPaise: number;
-  idempotencyKey: string;
 };
 
+/**
+ * What the gateway told us about a refund request. Three outcomes, because the difference
+ * matters for money:
+ *   accepted  — the gateway took it. `processed` is final; `pending` is in flight and settles
+ *               (or bounces) later via its webhook.
+ *   rejected  — a definitive refusal. Nothing moved; the leg can fail and be re-issued.
+ *   transient — timeout / 5xx / rate limit. We do NOT know whether it was applied, so the leg
+ *               must stay in flight and be re-driven with a lookup-before-send.
+ */
 export type RefundResult =
-  | { status: 'succeeded'; gatewayRef: string; settledAt: Date }
-  | { status: 'failed'; failureCode: string; failureMessage: string };
+  | { status: 'accepted'; gatewayRef: string; gatewayStatus: 'pending' | 'processed'; acceptedAt: Date }
+  | { status: 'rejected'; failureCode: string; failureMessage: string }
+  | { status: 'transient'; failureMessage: string };
 
 /**
  * Parsed line item from a settlement file. All adapters normalize to this shape;
@@ -43,8 +75,19 @@ export type SettlementEntry = {
 
 export interface PaymentGateway {
   readonly name: string;
-  capture(input: CaptureInput): Promise<CaptureResult>;
+  /** Publishable key handed to the client's Checkout. */
+  publishableKey(): string;
+  createOrder(input: {
+    amountPaise: number;
+    receipt: string;
+    notes?: Record<string, string>;
+  }): Promise<GatewayOrder>;
+  fetchPayment(gatewayPaymentId: string): Promise<GatewayPayment | null>;
+  fetchOrderPayments(gatewayOrderId: string): Promise<GatewayPayment[]>;
   refund(input: RefundInput): Promise<RefundResult>;
+  /** The refund already issued for `key` against this payment, if the gateway has one. */
+  findRefund(input: { sourceGatewayRef: string; key: string }): Promise<GatewayRefund | null>;
+  fetchRefund(gatewayRefundId: string): Promise<GatewayRefund | null>;
   /**
    * Parse a settlement file payload (UTF-8 string or Buffer) into normalized entries.
    * Throws on unparseable input — the admin upload route catches and returns 400.
@@ -58,7 +101,7 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { isRazorpayActive, razorpayGateway } from './razorpay.js';
 
 /**
- * Gateways by name. Razorpay is the only one `src/` knows. Tests register a deterministic
+ * Gateways by name. Razorpay is the only one `src/` knows. Tests register a scriptable
  * stand-in (test/support/test-gateway.ts) from their setup file, so no mock gateway ships in
  * the runtime app and none can be selected by configuration.
  */

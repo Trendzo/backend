@@ -9,23 +9,20 @@
 import { describe, expect, it } from 'vitest';
 import { decideRefundStatus, leavesOf } from '@/shared/refunds/rollup.js';
 import { resolveTenderDestination } from '@/shared/refunds/resolve-destination.js';
-import { simulatedMoneyAllowed } from '@/shared/payments/simulation-guard.js';
 
 const base = {
   channel: 'return' as const,
   handover: null,
-  gatewayActive: true,
-  simulationAllowed: false,
 };
 
 describe('resolveTenderDestination — no production path may fabricate a settlement', () => {
-  it('a real capture with a live gateway refunds through the gateway', () => {
+  it('a real gateway capture refunds through the gateway', () => {
     const rail = resolveTenderDestination({
       ...base,
       sourceGatewayRef: 'pay_ABC123',
       sourcePaymentMethod: 'upi',
     });
-    expect(rail).toEqual({ destination: 'original_tender', mode: 'gateway' });
+    expect(rail).toEqual({ destination: 'original_tender' });
   });
 
   it('a COD return with cash already handed binds to that handover', () => {
@@ -57,43 +54,26 @@ describe('resolveTenderDestination — no production path may fabricate a settle
     expect(rail.destination).toBe('manual_payout');
   });
 
-  it('a simulated ref settles simulated ONLY when simulation is allowed', () => {
-    const dev = resolveTenderDestination({
-      ...base,
-      simulationAllowed: true,
-      sourceGatewayRef: 'MOCK-abc123',
-      sourcePaymentMethod: 'card',
-    });
-    expect(dev).toEqual({ destination: 'original_tender', mode: 'simulated' });
-  });
+  /** THE regression: this is the exact combination that used to fake a success. There is no
+   *  simulated rail at all any more — an unrefundable ref parks on the desk, in every environment. */
+  it.each(['MOCK-abc123', 'TEST-abc123', 'WALLET-abc123'])(
+    'a non-gateway ref (%s) is refused a rail and parks on the desk',
+    (ref) => {
+      const rail = resolveTenderDestination({ ...base, sourceGatewayRef: ref, sourcePaymentMethod: 'card' });
+      expect(rail.destination).toBe('manual_payout');
+    },
+  );
 
-  /** THE regression: this is the exact combination that used to fake a success. */
-  it('a simulated ref in production is refused a rail and parks on the desk', () => {
-    const prod = resolveTenderDestination({
-      ...base,
-      simulationAllowed: false,
-      sourceGatewayRef: 'TEST-abc123',
-      sourcePaymentMethod: 'card',
-    });
-    expect(prod.destination).toBe('manual_payout');
-  });
-
-  it('a prepaid ref with the gateway deconfigured in production parks on the desk', () => {
-    const prod = resolveTenderDestination({
-      ...base,
-      gatewayActive: false,
-      simulationAllowed: false,
-      sourceGatewayRef: 'pay_ABC123',
-      sourcePaymentMethod: 'upi',
-    });
-    expect(prod.destination).toBe('manual_payout');
+  it('a prepaid payment with no gateway ref at all parks on the desk', () => {
+    const rail = resolveTenderDestination({ ...base, sourceGatewayRef: null, sourcePaymentMethod: 'upi' });
+    expect(rail.destination).toBe('manual_payout');
   });
 });
 
 describe('decideRefundStatus — derived from the LEAF disbursements', () => {
   const leg = (
     id: string,
-    status: 'pending' | 'succeeded' | 'failed',
+    status: 'pending' | 'processing' | 'succeeded' | 'failed',
     previousDisbursementId: string | null = null,
   ) => ({ id, status, previousDisbursementId });
 
@@ -119,6 +99,11 @@ describe('decideRefundStatus — derived from the LEAF disbursements', () => {
     expect(decideRefundStatus([leg('a', 'pending'), leg('b', 'failed')])).toBe('processing');
   });
 
+  it('a leg claimed for the gateway (processing) counts as in flight', () => {
+    expect(decideRefundStatus([leg('a', 'processing')])).toBe('processing');
+    expect(decideRefundStatus([leg('a', 'succeeded'), leg('b', 'processing')])).toBe('partially_disbursed');
+  });
+
   it('a failed leg superseded by a pending retry is NOT a leaf', () => {
     const legs = [leg('a', 'failed'), leg('b', 'pending', 'a')];
     expect(leavesOf(legs).map((l) => l.id)).toEqual(['b']);
@@ -129,16 +114,5 @@ describe('decideRefundStatus — derived from the LEAF disbursements', () => {
 
   it('a failed leg superseded by a SUCCEEDED retry reads succeeded', () => {
     expect(decideRefundStatus([leg('a', 'failed'), leg('b', 'succeeded', 'a')])).toBe('succeeded');
-  });
-});
-
-describe('simulation guard', () => {
-  /**
-   * Simulated money is an injected capability: the vitest setup file turns it on, and
-   * nothing in `src/` ever does. Production additionally refuses to boot without a real
-   * gateway (config/production-readiness.ts).
-   */
-  it('is enabled here only because test/setup.ts injected it', () => {
-    expect(simulatedMoneyAllowed()).toBe(true);
   });
 });

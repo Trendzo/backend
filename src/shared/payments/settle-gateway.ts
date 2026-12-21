@@ -18,6 +18,7 @@
  */
 import { and, eq, ne } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
+import type { GatewayPayment } from '@/shared/payments/gateway.js';
 import { orders, payments } from '@/db/schema/index.js';
 import { transitionOrder } from '@/shared/orders/transition.js';
 import { dispatchOrder } from '@/shared/orders/routing.js';
@@ -32,7 +33,17 @@ export type CaptureRowOutcome =
     }
   | { orderId: string | null; paymentId: string; payment: 'orphan'; reason: OrphanReason };
 
+/**
+ * What the gateway's own facts say about the capture, before any row is touched:
+ *   captured       — a captured payment of exactly the amount the gateway order was minted for
+ *   not_captured   — authorized / failed / refunded: no money to credit, nothing changes
+ *   amount_mismatch— captured, but not for our expected total/currency/order: refunded, never applied
+ *   unknown_order  — captured against a gateway order none of our rows carry: refunded
+ */
+export type CaptureVerdict = 'captured' | 'not_captured' | 'amount_mismatch' | 'unknown_order';
+
 export type SettleGatewayResult = {
+  verdict: CaptureVerdict;
   /** Orders whose payment is genuinely captured. Excludes orphaned captures. */
   settledOrderIds: string[];
   /** True when nothing flipped on this call — i.e. this was a replay. */
@@ -46,16 +57,62 @@ const AWAITING_PAYMENT = new Set(['pending', 'payment_failed']);
 
 export async function settleGatewayCapture(
   database: typeof Db,
-  input: { gatewayOrderId: string; razorpayPaymentId: string },
+  input: {
+    gatewayOrderId: string;
+    /** The payment as the GATEWAY reports it (signed webhook entity, or a fetched payment). */
+    payment: GatewayPayment;
+  },
 ): Promise<SettleGatewayResult> {
+  const { payment } = input;
+  const razorpayPaymentId = payment.id;
+  const empty = (verdict: CaptureVerdict): SettleGatewayResult => ({
+    verdict,
+    settledOrderIds: [],
+    alreadySettled: false,
+    results: [],
+    orphans: [],
+  });
+
+  // Only a captured payment is money. `authorized` has not been taken yet, `failed` never was.
+  if (payment.status !== 'captured') return empty('not_captured');
+
   const rows = await database.query.payments.findMany({
     where: eq(payments.gatewayOrderId, input.gatewayOrderId),
     // Deterministic ordering matters: the '#n' suffix must be stable across replays,
     // or a replay stamps a different gateway_ref and breaks recon.
     orderBy: (p, { asc }) => [asc(p.initiatedAt), asc(p.id)],
   });
+
   if (rows.length === 0) {
-    return { settledOrderIds: [], alreadySettled: false, results: [], orphans: [] };
+    // Real money with no payment row to attach it to. It used to be dropped on the floor.
+    await recordOrphanCapture(database, {
+      gatewayOrderId: input.gatewayOrderId,
+      gatewayPaymentId: razorpayPaymentId,
+      paymentId: null,
+      orderId: null,
+      amountPaise: payment.amountPaise,
+      reason: 'unknown_gateway_order',
+    });
+    return empty('unknown_order');
+  }
+
+  // What the gateway order was minted for is the sum of the rows stamped with it (one row for a
+  // single order, N for a group). A capture that does not match is not applied: it is refunded.
+  const expectedPaise = rows.reduce((s, r) => s + r.amountPaise, 0);
+  if (
+    payment.orderId !== input.gatewayOrderId ||
+    payment.currency !== 'INR' ||
+    payment.amountPaise !== expectedPaise
+  ) {
+    await recordOrphanCapture(database, {
+      gatewayOrderId: input.gatewayOrderId,
+      gatewayPaymentId: razorpayPaymentId,
+      paymentId: null,
+      orderId: null,
+      amountPaise: payment.amountPaise,
+      reason: 'amount_mismatch',
+    });
+    return empty('amount_mismatch');
   }
 
   const results: CaptureRowOutcome[] = [];
@@ -65,14 +122,14 @@ export async function settleGatewayCapture(
   // function of position rather than of how many rows happened to flip.
   let n = 0;
   for (const row of rows) {
-    const ref = n === 0 ? input.razorpayPaymentId : `${input.razorpayPaymentId}#${n}`;
+    const ref = n === 0 ? razorpayPaymentId : `${razorpayPaymentId}#${n}`;
     n += 1;
 
     const outcome = await settleOnePaymentRow(database, {
       row,
       ref,
       gatewayOrderId: input.gatewayOrderId,
-      razorpayPaymentId: input.razorpayPaymentId,
+      razorpayPaymentId,
     });
     results.push(outcome);
     if (outcome.payment === 'flipped' || outcome.payment === 'recovered_from_failed') {
@@ -87,7 +144,7 @@ export async function settleGatewayCapture(
     .filter((r) => r.payment !== 'orphan')
     .map((r) => r.orderId as string);
 
-  return { settledOrderIds, alreadySettled: !flippedAny, results, orphans };
+  return { verdict: 'captured', settledOrderIds, alreadySettled: !flippedAny, results, orphans };
 }
 
 async function settleOnePaymentRow(

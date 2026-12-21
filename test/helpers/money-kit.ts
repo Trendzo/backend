@@ -36,7 +36,8 @@ import { signAccessToken } from '@/shared/auth/jwt.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { registerMoneyJobHandlers } from '@/shared/jobs/handlers.js';
 import { runDueJobs } from '@/shared/jobs/outbox.js';
-import { enableMoneySimulation } from '@/shared/payments/simulation-guard.js';
+import { testGateway } from '../support/test-gateway.js';
+import type { GatewayPayment } from '@/shared/payments/gateway.js';
 import { sweepAutoCloseDelivered } from '@/shared/orders/lifecycle-sweeps.js';
 import { settleGatewayCapture } from '@/shared/payments/settle-gateway.js';
 
@@ -204,18 +205,19 @@ export async function orderRow(id: string) {
   return row;
 }
 
-let captureSeq = 0;
-/** Settle a pending gateway checkout the way Razorpay's capture would (verify/webhook path). */
-export async function captureGatewayPayment(orderId: string): Promise<void> {
-  const pending = await db.query.payments.findMany({ where: eq(payments.orderId, orderId) });
-  const row = pending.find((p) => p.status === 'pending');
-  if (!row) return;
-  captureSeq += 1;
-  const gatewayOrderId = row.gatewayOrderId ?? `order_kit_${orderId}`;
-  if (!row.gatewayOrderId) {
-    await db.update(payments).set({ gatewayOrderId }).where(eq(payments.id, row.id));
-  }
-  await settleGatewayCapture(db, { gatewayOrderId, razorpayPaymentId: `pay_kit_${Date.now()}_${captureSeq}` });
+/**
+ * The customer pays the pending gateway checkout: the stand-in gateway records a capture for the
+ * gateway order, and it is settled through the same entry point the webhook and the verify
+ * endpoint use. Returns the gateway's payment so a test can replay it.
+ */
+export async function captureGatewayPayment(orderId: string): Promise<GatewayPayment | null> {
+  const rows = await db.query.payments.findMany({ where: eq(payments.orderId, orderId) });
+  const row = rows.find((p) => p.status === 'pending');
+  if (!row) return null;
+  if (!row.gatewayOrderId) throw new Error(`payment ${row.id} has no gateway order — placement did not mint one`);
+  const payment = testGateway.capture({ gatewayOrderId: row.gatewayOrderId });
+  await settleGatewayCapture(db, { gatewayOrderId: row.gatewayOrderId, payment });
+  return payment;
 }
 
 export type PlaceOptions = {
@@ -229,10 +231,7 @@ export type PlaceOptions = {
 
 export async function placeOrder(world: MoneyWorld, opts: PlaceOptions = {}) {
   const paymentMethod = opts.paymentMethod ?? 'upi';
-  if (opts.awaitingPayment) enableMoneySimulation('deferred');
-  let res: Awaited<ReturnType<typeof world.app.inject>>;
-  try {
-  res = await world.app.inject({
+  const res = await world.app.inject({
     method: 'POST',
     url: '/api/v1/consumer/checkout',
     headers: auth(world.consumerToken),
@@ -245,14 +244,10 @@ export async function placeOrder(world: MoneyWorld, opts: PlaceOptions = {}) {
       ...(opts.applyWallet !== undefined ? { applyWallet: opts.applyWallet } : {}),
     },
   });
-  } finally {
-    // Never leave the suite in deferred mode, even if the request throws.
-    if (opts.awaitingPayment) enableMoneySimulation('immediate');
-  }
   expect(res.statusCode, res.body).toBe(200);
   const placed = data(res) as { orderId: string; status: string };
-  // The injected simulation captures inside checkout; when a capture is still outstanding
-  // (a gateway order), settle it here exactly as the verify/webhook path would.
+  // A card/UPI order is born pending, like Razorpay before its capture; the customer's payment
+  // arrives through the verify/webhook path unless the test withholds it.
   if (paymentMethod === 'upi' && !opts.awaitingPayment) await captureGatewayPayment(placed.orderId);
   return { orderId: placed.orderId, order: await orderRow(placed.orderId) };
 }
@@ -296,15 +291,14 @@ export async function driveToDelivered(
   orderId: string,
   opts: { drain?: boolean } = {},
 ) {
-  if ((await orderRow(orderId)).status === 'routing') {
-    expect((await retailerPost(world, orderId, 'accept')).statusCode).toBe(200);
-  }
-  expect((await retailerPost(world, orderId, 'pack')).statusCode).toBe(200);
-  expect(
-    (await retailerPost(world, orderId, 'handover', { agentName: 'Kit Agent', agentPhone: '+911111111112' }))
-      .statusCode,
-  ).toBe(200);
-  expect((await retailerPost(world, orderId, 'depart')).statusCode).toBe(200);
+  const step = async (action: string, payload?: unknown) => {
+    const res = await retailerPost(world, orderId, action, payload);
+    expect(res.statusCode, `${action}: ${res.body}`).toBe(200);
+  };
+  if ((await orderRow(orderId)).status === 'routing') await step('accept');
+  await step('pack');
+  await step('handover', { agentName: 'Kit Agent', agentPhone: '+911111111112' });
+  await step('depart');
   const otp = (await orderRow(orderId)).deliveryOtp;
   expect(otp, 'order has no delivery OTP').toBeTruthy();
   const res = await retailerPost(world, orderId, 'mark-delivered', { otp });

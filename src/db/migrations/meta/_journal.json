@@ -729,6 +729,13 @@
       "when": 1794650421000,
       "tag": "0102_driver_cash_shortfall_once",
       "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1794650422000,
+      "tag": "0103_gateway_truth_enum_values",
+      "breakpoints": true
     }
   ]
 }

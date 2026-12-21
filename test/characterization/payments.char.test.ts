@@ -56,7 +56,7 @@ describe('PAY-F1: the webhook swallows handler failures', () => {
       url: '/api/v1/webhooks/razorpay',
       ...signedWebhook({
         event: 'payment.captured',
-        payload: { payment: { entity: { id: 'pay_x', order_id: 'order_x' } } },
+        payload: { payment: { entity: { id: 'pay_x', order_id: 'order_x', amount: 100, currency: 'INR', status: 'captured' } } },
       }),
     });
     expect(res.statusCode).toBe(200);

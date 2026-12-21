@@ -45,8 +45,8 @@ import {
   variants,
 } from '@/db/schema/index.js';
 import { signAccessToken } from '@/shared/auth/jwt.js';
-import { signedWebhook } from './helpers/money-kit.js';
-import { enableMoneySimulation } from '@/shared/payments/simulation-guard.js';
+import { captureGatewayPayment, signedWebhook } from './helpers/money-kit.js';
+import { testGateway } from './support/test-gateway.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { computeDriverCashTotals } from '@/shared/driver-cash/balance.js';
 import { openReturn } from '@/shared/returns/open-return.js';
@@ -112,15 +112,14 @@ async function placeOrder(opts: {
   applyWallet?: boolean;
 }) {
   const isPickup = opts.deliveryMethod === 'pickup';
-  // The server alone decides whether money arrived; no caller can declare an outcome. The
-  // awaiting-payment state comes from the injected simulation mode, the way a real gateway
-  // leaves an order unpaid until its capture callback arrives.
-  if (opts.awaitingPayment) enableMoneySimulation('deferred');
-  try {
-    return await checkoutOnce(opts, isPickup);
-  } finally {
-    if (opts.awaitingPayment) enableMoneySimulation('immediate');
+  const placed = await checkoutOnce(opts, isPickup);
+  // A card/UPI order is born pending, like Razorpay before its capture. The customer's payment
+  // arrives through the same settle path the webhook and verify endpoint use, unless withheld.
+  if (opts.paymentMethod === 'upi' && !opts.awaitingPayment) {
+    await captureGatewayPayment(placed.orderId);
+    return { orderId: placed.orderId, status: (await orderRow(placed.orderId)).status };
   }
+  return placed;
 }
 
 async function checkoutOnce(
@@ -389,7 +388,7 @@ describe('WS1 — cancellation refunds', () => {
     });
     expect(disb).toHaveLength(1);
     expect(disb[0]!.destination).toBe('original_tender');
-    expect(disb[0]!.gatewayRef).toMatch(/^REFUND-TEST-/);
+    expect(disb[0]!.gatewayRef).toMatch(/^rfnd_/);
 
     // second cancel → 409; refund helper re-run → null (idempotent base)
     const again = await app.inject({
@@ -1541,7 +1540,11 @@ describe('group checkout — one cart, N stores, one group', () => {
     firstGroupId = body.groupId;
     expect(body.orders).toHaveLength(2);
     expect(new Set(body.orders.map((o) => o.storeId))).toEqual(new Set([storeId, store2Id]));
-    expect(body.orders.every((o) => o.status === 'routing')).toBe(true);
+    // Born pending: one Checkout pays the whole cart, and nothing routes until it is captured.
+    expect(body.orders.every((o) => o.status === 'pending')).toBe(true);
+    const gwOrder = (await db.query.payments.findFirst({ where: eq(payments.orderId, body.orders[0]!.orderId) }))!.gatewayOrderId!;
+    await settleGatewayCapture(db, { gatewayOrderId: gwOrder, payment: testGateway.capture({ gatewayOrderId: gwOrder }) });
+    for (const o of body.orders) expect((await orderRow(o.orderId)).status).toBe('routing');
     expect(body.alreadyExisted).toBe(false);
     expect(body.combinedTotalPaise).toBe(
       body.orders.reduce((s, o) => s + o.pricing.totalPaise, 0),
@@ -1591,8 +1594,9 @@ describe('group checkout — one cart, N stores, one group', () => {
 
     // Reservation restored regardless of which bucket placed first.
     expect((await variantRow()).reserved).toBe(before.reserved);
-    // Every child that DID place under this key was compensated to 'cancelled'
-    // (and its cancellation refund exists for the prepaid tender).
+    // Every child that DID place under this key was compensated to 'cancelled'. Nothing was
+    // captured yet (the cart is paid once, after the whole group places), so there is no money
+    // to refund — and none is invented.
     for (const sid of [storeId, store2Id]) {
       const child = await db.query.orders.findFirst({
         where: eq(orders.idempotencyKey, `${failKey}#${sid}`),
@@ -1600,7 +1604,7 @@ describe('group checkout — one cart, N stores, one group', () => {
       if (!child) continue; // this bucket never placed — fine
       expect(child.status).toBe('cancelled');
       const refund = await db.query.refunds.findFirst({ where: eq(refunds.orderId, child.id) });
-      expect(refund).toBeTruthy();
+      expect(refund).toBeUndefined();
     }
   });
 
@@ -1835,16 +1839,10 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
       awaitingPayment: true, // the two-phase "awaiting Checkout" state
     });
     expect(status).toBe('pending');
-    const gwOrder = `order_test_${Date.now()}`;
-    await db
-      .update(payments)
-      .set({ gatewayOrderId: gwOrder })
-      .where(eq(payments.orderId, orderId));
+    const gwOrder = (await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) }))!.gatewayOrderId!;
+    const captured = testGateway.capture({ gatewayOrderId: gwOrder, id: 'pay_testCapture1' });
 
-    const r1 = await settleGatewayCapture(db, {
-      gatewayOrderId: gwOrder,
-      razorpayPaymentId: 'pay_testCapture1',
-    });
+    const r1 = await settleGatewayCapture(db, { gatewayOrderId: gwOrder, payment: captured });
     expect(r1.settledOrderIds).toEqual([orderId]);
     const o = await orderRow(orderId);
     expect(o.status).toBe('routing');
@@ -1854,10 +1852,7 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     expect(pay!.gatewayRef).toBe('pay_testCapture1');
 
     // Webhook replay / verify race — converges, no duplicate transitions.
-    const r2 = await settleGatewayCapture(db, {
-      gatewayOrderId: gwOrder,
-      razorpayPaymentId: 'pay_testCapture1',
-    });
+    const r2 = await settleGatewayCapture(db, { gatewayOrderId: gwOrder, payment: captured });
     expect(r2.alreadySettled).toBe(true);
     expect((await orderRow(orderId)).status).toBe('routing');
 
@@ -1875,11 +1870,7 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
       paymentMethod: 'upi',
       awaitingPayment: true,
     });
-    const gwOrder = `order_testfail_${Date.now()}`;
-    await db
-      .update(payments)
-      .set({ gatewayOrderId: gwOrder })
-      .where(eq(payments.orderId, orderId));
+    const gwOrder = (await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) }))!.gatewayOrderId!;
 
     const f = await failGatewayCheckout(db, { gatewayOrderId: gwOrder });
     expect(f.failedOrderIds).toEqual([orderId]);
@@ -1904,7 +1895,7 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     // failed (no flip) but the ORDER recovers payment_failed→pending→routing.
     await settleGatewayCapture(db, {
       gatewayOrderId: gwOrder,
-      razorpayPaymentId: 'pay_lateCapture',
+      payment: testGateway.capture({ gatewayOrderId: gwOrder, id: 'pay_lateCapture' }),
     });
     expect((await orderRow(orderId)).status).toBe('routing');
 
@@ -1933,28 +1924,20 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     });
     expect(res.statusCode).toBe(200);
     const body = data(res) as { groupId: string; orders: Array<{ orderId: string }> };
-    const gwOrder = `order_grp_${Date.now()}`;
-    // Drive the group back to the awaiting-Checkout state. Group checkout takes no
-    // `paymentOutcome` from the caller any more, and with no Razorpay keys in test
-    // the mock gateway settles it immediately — so rewind both the payments and the
-    // orders here to reproduce what a live two-phase group looks like.
-    for (const child of body.orders) {
-      await db
-        .update(payments)
-        .set({ gatewayOrderId: gwOrder, status: 'pending', settledAt: null })
-        .where(eq(payments.orderId, child.orderId));
-      await db
-        .update(orders)
-        .set({ status: 'pending' })
-        .where(eq(orders.id, child.orderId));
-    }
+    // Group checkout mints ONE gateway order across the children; the customer pays it once.
+    const gwOrder = (await db.query.payments.findFirst({ where: eq(payments.orderId, body.orders[0]!.orderId) }))!.gatewayOrderId!;
+    const groupPayment = testGateway.capture({ gatewayOrderId: gwOrder, id: 'pay_webhook1' });
 
     const hook = await app.inject({
       method: 'POST',
       url: '/api/v1/webhooks/razorpay',
       ...signedWebhook({
         event: 'payment.captured',
-        payload: { payment: { entity: { id: 'pay_webhook1', order_id: gwOrder } } },
+        payload: {
+          payment: {
+            entity: { id: 'pay_webhook1', order_id: gwOrder, amount: groupPayment.amountPaise, currency: 'INR', status: 'captured' },
+          },
+        },
       }),
     });
     expect(hook.statusCode).toBe(200);
