@@ -736,6 +736,13 @@
       "when": 1794650422000,
       "tag": "0103_gateway_truth_enum_values",
       "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1794650423000,
+      "tag": "0104_gateway_events",
+      "breakpoints": true
     }
   ]
 }

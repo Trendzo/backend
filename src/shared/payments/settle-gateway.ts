@@ -283,7 +283,10 @@ export async function advanceOrderAfterCapture(
   },
 ): Promise<boolean> {
   let moved = false;
-  try {
+  // Errors PROPAGATE. The capture is already recorded, so a throw here leaves a paid order
+  // half-advanced; the caller (webhook → 5xx, verify → error) then gets re-driven, and this
+  // function resumes from the live status. Swallowing it left the order for a sweep to find.
+  {
     for (let step = 0; step < 4; step += 1) {
       const order = await database.query.orders.findFirst({
         where: eq(orders.id, input.orderId),
@@ -341,9 +344,6 @@ export async function advanceOrderAfterCapture(
       // Anything further along is already past the point this function owns.
       return moved;
     }
-  } catch (err) {
-    // Leave it for the resumable retry rather than losing the order mid-transition.
-    console.error(`[gateway-settle] advance ${input.orderId}: ${(err as Error).message}`);
   }
   return moved;
 }
@@ -364,32 +364,37 @@ export async function failGatewayCheckout(
   const failedOrderIds: string[] = [];
   for (const row of rows) {
     if (row.status !== 'pending') continue;
-    const [flipped] = await database
-      .update(payments)
-      .set({
-        status: 'failed',
-        settledAt: new Date(),
-        failureCode: input.failureCode ?? 'checkout_failed',
-        failureMessage: input.failureMessage ?? 'Payment was not completed',
-      })
-      .where(and(eq(payments.id, row.id), eq(payments.status, 'pending')))
-      .returning({ id: payments.id });
-    if (!flipped) continue;
-    const order = await database.query.orders.findFirst({
-      where: eq(orders.id, row.orderId),
-      columns: { id: true, status: true },
-    });
-    if (order?.status === 'pending') {
-      await transitionOrder(database, {
+    // The payment flip and the order move are ONE transaction (order locked first, like every
+    // other money path). Flipping the payment and then swallowing a failed transition left a
+    // failed payment on a still-`pending` order that no retry could reach.
+    const moved = await database.transaction(async (tx) => {
+      const [order] = await tx
+        .select({ id: orders.id, status: orders.status })
+        .from(orders)
+        .where(eq(orders.id, row.orderId))
+        .for('update');
+      const [flipped] = await tx
+        .update(payments)
+        .set({
+          status: 'failed',
+          settledAt: new Date(),
+          failureCode: input.failureCode ?? 'checkout_failed',
+          failureMessage: input.failureMessage ?? 'Payment was not completed',
+        })
+        .where(and(eq(payments.id, row.id), eq(payments.status, 'pending')))
+        .returning({ id: payments.id });
+      if (!flipped || order?.status !== 'pending') return null;
+      await transitionOrder(tx, {
         orderId: order.id,
         toStatus: 'payment_failed',
         actorType: 'system',
         actorId: 'system',
         reason: 'gateway_payment_failed',
         metadata: { paymentId: row.id },
-      }).catch(() => undefined);
-      failedOrderIds.push(order.id);
-    }
+      });
+      return order.id;
+    });
+    if (moved) failedOrderIds.push(moved);
   }
   return { failedOrderIds };
 }

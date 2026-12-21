@@ -23,6 +23,7 @@ export * from './refund-cash.js';
 export * from './refunds.js';
 export * from './payments-recon.js';
 export * from './payments-orphans.js';
+export * from './gateway-events.js';
 export * from './money-jobs.js';
 export * from './money-approvals.js';
 export * from './wallet.js';

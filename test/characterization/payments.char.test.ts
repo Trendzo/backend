@@ -1,21 +1,16 @@
 /**
- * CHARACTERIZATION TESTS: payments, refunds and the Razorpay webhook (audit PAY-F1, PAY-F4).
+ * CHARACTERIZATION TESTS: payments, refunds and the Razorpay webhook (audit PAY-F1, PAY-F4). The webhook
+ * acknowledgement findings (PAY-F1, PAY-F8) moved to test/webhook-events.test.ts.
  * Pin today's behaviour, defects included; rewrite deliberately when a phase fixes one.
  */
 import { eq } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-
-vi.mock('@/shared/payments/settle-gateway.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/shared/payments/settle-gateway.js')>();
-  return { ...actual, settleGatewayCapture: vi.fn(actual.settleGatewayCapture) };
-});
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
 import { orders, payments, refundDisbursements, refunds } from '@/db/schema/index.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { sweepStalePayments } from '@/shared/orders/lifecycle-sweeps.js';
-import { settleGatewayCapture } from '@/shared/payments/settle-gateway.js';
 import { forceFailDisbursement } from '@/shared/refunds/force-fail.js';
 import { createMoneyWorld, orderRow, placeOrder, signedWebhook } from '../helpers/money-kit.js';
 
@@ -45,22 +40,6 @@ describe('webhook signature (PAY-F11: no unsigned path in any environment)', () 
   it('rejects a body that was altered after signing', async () => {
     const ok = signedWebhook(body);
     expect((await post(ok.headers, ok.payload.replace('pay_x', 'pay_y'))).statusCode).toBe(400);
-  });
-});
-
-describe('PAY-F1: the webhook swallows handler failures', () => {
-  it('a capture whose handler throws is still acknowledged 200 (Razorpay will not retry)', async () => {
-    vi.mocked(settleGatewayCapture).mockRejectedValueOnce(new Error('database unavailable'));
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/razorpay',
-      ...signedWebhook({
-        event: 'payment.captured',
-        payload: { payment: { entity: { id: 'pay_x', order_id: 'order_x', amount: 100, currency: 'INR', status: 'captured' } } },
-      }),
-    });
-    expect(res.statusCode).toBe(200);
-    expect(JSON.parse(res.body)).toEqual({ ok: true });
   });
 });
 
