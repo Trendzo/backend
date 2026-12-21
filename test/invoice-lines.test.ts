@@ -1,7 +1,7 @@
 /**
  * Per-line GST and the invoice written on the value of supply (audit INV-H1, INV-H2, ENG-3; decisions Q7, Q12).
  */
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
@@ -175,7 +175,7 @@ describe('a delivered order carries the same numbers on its invoice, its lines a
       expect(order.moneyRulesVersion).toBe(3);
       expect(order.couponGstMode).toBe(mode);
       const items = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId));
-      const invoice = (await db.query.invoices.findFirst({ where: eq(invoices.orderId, orderId) }))!;
+      const invoice = (await db.query.invoices.findFirst({ where: and(eq(invoices.orderId, orderId), eq(invoices.kind, 'tax_invoice')) }))!;
       const lines = await db.select().from(invoiceLines).where(eq(invoiceLines.invoiceId, invoice.id));
 
       // The invoice is written on the value of supply: the platform coupon does not lower it.

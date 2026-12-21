@@ -12,7 +12,7 @@ import type { retailerStores } from '@/db/schema/index.js';
 import type { Tx } from '@/shared/db/executor.js';
 import { insertInvoice } from '@/shared/invoicing/insert-invoice.js';
 import { DocumentSeries } from '@/shared/invoicing/numbering.js';
-import { allocateProportional } from '@/shared/money/allocate.js';
+import { splitCounterTax } from '@/shared/invoicing/ensure-lines.js';
 import type { PosPricedLine } from './pricing.js';
 
 type Store = typeof retailerStores.$inferSelect;
@@ -24,6 +24,8 @@ export type PosInvoiceData = {
   customerPhone: string | null;
   customerGstin: string | null;
   lines: PosPricedLine[];
+  /** The stored sale item behind each line, in the same order: how a return finds the invoice line. */
+  saleItemIds: string[];
   taxSplitKind: 'intra_state' | 'inter_state';
   taxableValuePaise: number;
   cgstPaise: number;
@@ -40,14 +42,7 @@ export async function insertPosInvoice(
   data: PosInvoiceData,
 ): Promise<{ invoiceId: string; invoiceNumber: string }> {
   const store = data.store;
-  const inter = data.taxSplitKind === 'inter_state';
-  // The sale carries one CGST/SGST figure for the whole bill; share it over the lines by their tax so each
-  // line's CGST + SGST equals its GST and the lines add up to the sale's figures exactly.
-  const cgstShares = inter
-    ? data.lines.map(() => 0)
-    : data.lines.some((l) => l.gstPaise > 0)
-      ? allocateProportional(data.cgstPaise, data.lines.map((l) => l.gstPaise))
-      : data.lines.map(() => 0);
+  const tax = splitCounterTax(data.taxSplitKind, data.cgstPaise, data.lines.map((l) => l.gstPaise));
 
   // Composition dealers issue a Bill of Supply (no GST charged); regular dealers a Tax Invoice.
   return insertInvoice(tx, {
@@ -65,6 +60,7 @@ export async function insertPosInvoice(
     },
     taxSplitKind: data.taxSplitKind,
     lines: data.lines.map((l, i) => ({
+      posSaleItemId: data.saleItemIds[i]!,
       description: `${l.listingNameSnap} (${l.attributesLabelSnap})`,
       hsn: l.hsnSnap,
       qty: l.qty,
@@ -72,9 +68,9 @@ export async function insertPosInvoice(
       grossPaise: l.taxableValuePaise,
       discountPaise: 0,
       gstRateBp: l.gstRateBp,
-      cgstPaise: cgstShares[i]!,
-      sgstPaise: inter ? 0 : l.gstPaise - cgstShares[i]!,
-      igstPaise: inter ? l.gstPaise : 0,
+      cgstPaise: tax.cgst[i]!,
+      sgstPaise: tax.sgst[i]!,
+      igstPaise: tax.igst[i]!,
     })),
   });
 }

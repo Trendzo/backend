@@ -7,12 +7,13 @@
  *
  * Invoices are written by `insertInvoice` (number + header + lines + the PDF job, in one transaction).
  */
-import { documentPdfLocation, documentPdfUrl } from './document-url.js';
-import { and, eq } from 'drizzle-orm';
+import { documentPdfUrl } from './document-url.js';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import {
   creditNotes,
   heldItems as heldItemsTable,
+  invoiceLines,
   invoices,
   orderItems as orderItemsTable,
   orders as ordersTable,
@@ -20,12 +21,11 @@ import {
   retailerStores as retailerStoresTable,
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
-import { newId } from '@/shared/ids.js';
-import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
 import { insertInvoice } from './insert-invoice.js';
-import { DocumentSeries, nextDocumentNumber } from './numbering.js';
+import { insertCreditNote } from './credit-note.js';
+import { ensureInvoiceLines } from './ensure-lines.js';
+import { DocumentSeries } from './numbering.js';
 import { orderItemInvoiceLine, orderItemPlatformFundedPaise } from './order-lines.js';
-import { renderInvoicePdf } from './pdf.js';
 
 type Kind = 'tax_invoice' | 'supplementary_invoice';
 
@@ -88,6 +88,25 @@ export async function issueInvoiceForOrder(input: {
       if (!heldRow) throw new AppError(404, ErrorCode.HeldItemNotFound, 'Held item not found');
       lineRows = [heldRow.return.orderItem];
     }
+    if (kind === 'supplementary_invoice') {
+      // An item already on an invoice is never invoiced twice: that would count its GST twice.
+      const covered = await tx
+        .select({ invoiceId: invoiceLines.invoiceId, orderItemId: invoiceLines.orderItemId })
+        .from(invoiceLines)
+        .innerJoin(invoices, eq(invoices.id, invoiceLines.invoiceId))
+        .where(and(inArray(invoiceLines.orderItemId, lineRows.map((l) => l.id)), inArray(invoices.kind, ['tax_invoice', 'supplementary_invoice'])));
+      const coveredIds = new Set(covered.map((c) => c.orderItemId));
+      lineRows = lineRows.filter((l) => !coveredIds.has(l.id));
+      if (lineRows.length === 0 && covered[0]) {
+        const onInvoice = (await tx.query.invoices.findFirst({ where: eq(invoices.id, covered[0].invoiceId) }))!;
+        return {
+          invoiceId: onInvoice.id,
+          invoiceNumber: onInvoice.invoiceNumber,
+          alreadyExisted: true,
+          pdfUrl: await documentPdfUrl(onInvoice),
+        };
+      }
+    }
     if (lineRows.length === 0) throw new AppError(409, ErrorCode.InvalidState, 'No items to invoice');
 
     const { invoiceId, invoiceNumber } = await insertInvoice(tx, {
@@ -116,16 +135,18 @@ export type IssueCreditNoteResult = {
   pdfUrl: string | null;
 };
 
-/** Issue a credit note against the parent tax invoice for an accepted refund. */
+/**
+ * Issue the credit note for an accepted refund: it reverses the invoice lines of the refunded items, in
+ * full, and is dated when the refund was accepted. Idempotent per refund (UNIQUE(refund_id)).
+ * Returns null when the refund reverses no supply (a goodwill refund with no item lines): there is no
+ * tax to reverse, so there is no credit note.
+ */
 export async function issueCreditNoteForRefund(input: {
   refundId: string;
   reason: string;
-}): Promise<IssueCreditNoteResult> {
+}): Promise<IssueCreditNoteResult | null> {
   return await db.transaction(async (tx) => {
-    // Idempotent per refundId.
-    const existing = await tx.query.creditNotes.findFirst({
-      where: eq(creditNotes.refundId, input.refundId),
-    });
+    const existing = await tx.query.creditNotes.findFirst({ where: eq(creditNotes.refundId, input.refundId) });
     if (existing) {
       return {
         creditNoteId: existing.id,
@@ -140,6 +161,7 @@ export async function issueCreditNoteForRefund(input: {
       with: { lines: true },
     });
     if (!refund) throw new AppError(404, ErrorCode.RefundNotFound, 'Refund not found');
+    if (refund.lines.length === 0) return null;
 
     // Parent tax invoice for the order — must exist.
     const parent = await tx.query.invoices.findFirst({
@@ -152,145 +174,22 @@ export async function issueCreditNoteForRefund(input: {
         'Cannot issue credit note: parent tax invoice not yet issued for this order',
       );
     }
-
-    const taxReversedPaise = refund.lines.reduce((s, l) => s + l.taxRefundPaise, 0);
-    const subtotalReversedPaise = refund.lines.reduce(
-      (s, l) =>
-        s + l.refundedAmountPaise - l.taxRefundPaise + l.couponClawbackPaise + l.pointsClawbackPaise,
-      0,
-    );
-    // TCS proportional to the share of the parent invoice being reversed.
-    const tcsReversedPaise =
-      parent.grandTotalPaise > 0
-        ? Math.floor((parent.tcsPaise * refund.totalRefundPaise) / parent.grandTotalPaise)
-        : 0;
-    const grandTotalReversedPaise = refund.totalRefundPaise;
-
-    // Dated when the return/refund was accepted, not when this job runs (Q13).
-    const issuedAt = refund.createdAt;
-    const series = DocumentSeries.creditNote;
-    const { fiscalYear, sequenceNo, number: creditNoteNumber } = await nextDocumentNumber(tx, {
-      legalEntityId: parent.legalEntityId,
-      series,
-      issuedAt,
+    const lines = await ensureInvoiceLines(tx, parent);
+    const lineByItem = new Map(lines.filter((l) => l.orderItemId).map((l) => [l.orderItemId!, l]));
+    const picks = refund.lines.map((rl) => {
+      const line = lineByItem.get(rl.orderItemId);
+      if (!line) throw new AppError(409, ErrorCode.InvalidState, 'A refunded item is not on the invoice');
+      return { invoiceLineId: line.id, qty: line.qty };
     });
-
-    const creditNoteId = newId('cn');
-    await tx.insert(creditNotes).values({
-      id: creditNoteId,
+    const note = await insertCreditNote(tx, {
       parentInvoiceId: parent.id,
       refundId: refund.id,
-      legalEntityId: parent.legalEntityId,
-      fiscalYear,
-      series,
-      sequenceNo,
-      creditNoteNumber,
-      calcVersion: 2,
-      consumerNameSnap: parent.consumerNameSnap,
-      consumerBillingAddressSnap: parent.consumerBillingAddressSnap,
-      consumerGstinSnap: parent.consumerGstinSnap,
       reason: input.reason,
-      subtotalReversedPaise,
-      taxReversedPaise,
-      tcsReversedPaise,
-      grandTotalReversedPaise,
-      pdfUrl: null,
-      issuedAt,
+      issuedAt: refund.createdAt,
+      picks,
     });
-
-    const snapshot = {
-      creditNoteId,
-      creditNoteNumber,
-      parent,
-      reason: input.reason,
-      subtotalReversedPaise,
-      taxReversedPaise,
-      tcsReversedPaise,
-      grandTotalReversedPaise,
-    };
-    setImmediate(() => {
-      void renderAndUploadCreditNotePdf(snapshot).catch((err) => {
-        console.error(
-          `[invoicing] PDF render failed for credit note ${creditNoteId}: ${(err as Error).message}`,
-        );
-      });
-    });
-
-    return {
-      creditNoteId,
-      creditNoteNumber,
-      alreadyExisted: false,
-      pdfUrl: null,
-    };
+    return { ...note, alreadyExisted: false, pdfUrl: null };
   });
-}
-
-async function renderAndUploadCreditNotePdf(input: {
-  creditNoteId: string;
-  creditNoteNumber: string;
-  parent: typeof invoices.$inferSelect;
-  reason: string;
-  subtotalReversedPaise: number;
-  taxReversedPaise: number;
-  tcsReversedPaise: number;
-  grandTotalReversedPaise: number;
-}): Promise<void> {
-  if (!isStorageConfigured()) return;
-
-  const taxSplit = input.parent.taxSplitKind;
-  const cgst = taxSplit === 'intra_state' ? Math.floor(input.taxReversedPaise / 2) : 0;
-  const sgst = taxSplit === 'intra_state' ? input.taxReversedPaise - cgst : 0;
-  const igst = taxSplit === 'inter_state' ? input.taxReversedPaise : 0;
-
-  const buffer = await renderInvoicePdf({
-    title: 'CREDIT NOTE',
-    number: input.creditNoteNumber,
-    issuedAt: new Date(),
-    parentInvoiceNumber: input.parent.invoiceNumber,
-    reason: input.reason,
-    store: {
-      legalName: input.parent.storeLegalNameSnap,
-      address: input.parent.storeAddressSnap,
-      gstin: input.parent.storeGstinSnap,
-      stateCode: input.parent.storeStateCodeSnap,
-    },
-    consumer: {
-      name: input.parent.consumerNameSnap,
-      billingAddress: input.parent.consumerBillingAddressSnap,
-      gstin: input.parent.consumerGstinSnap,
-    },
-    lines: [
-      {
-        description: `Reversal — see invoice ${input.parent.invoiceNumber}`,
-        hsn: null,
-        qty: 1,
-        unitPricePaise: input.subtotalReversedPaise,
-        gstRateBp: 0,
-        taxableValuePaise: input.subtotalReversedPaise,
-        cgstPaise: cgst,
-        sgstPaise: sgst,
-        igstPaise: igst,
-        totalPaise: input.subtotalReversedPaise + input.taxReversedPaise,
-      },
-    ],
-    totals: {
-      subtotalPaise: input.subtotalReversedPaise,
-      discountPaise: 0,
-      taxableValuePaise: input.subtotalReversedPaise,
-      cgstPaise: cgst,
-      sgstPaise: sgst,
-      igstPaise: igst,
-      tcsPaise: input.tcsReversedPaise,
-      grandTotalPaise: input.grandTotalReversedPaise,
-    },
-  });
-  const up = await uploadObject(buffer, {
-    ...documentPdfLocation(input.parent.legalEntityId, input.creditNoteId),
-    resourceType: 'raw',
-    contentType: 'application/pdf',
-    visibility: 'private',
-  });
-  await db.update(creditNotes).set({ pdfKey: up.publicId }).where(eq(creditNotes.id, input.creditNoteId));
 }
 
 function buildBillingAddress(order: typeof ordersTable.$inferSelect): string {

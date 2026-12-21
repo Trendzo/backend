@@ -14,7 +14,6 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
-  creditNotes,
   inventoryAdjustments,
   invoices,
   posCustomers,
@@ -28,7 +27,7 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
-import { DocumentSeries, nextDocumentNumber } from '@/shared/invoicing/numbering.js';
+import { counterCreditPicks, fullCreditPicks, insertCreditNote } from '@/shared/invoicing/credit-note.js';
 import {
   gstRateBpForLine,
   posTaxSplitFor,
@@ -338,7 +337,7 @@ export async function completePosSale(
       await tx.insert(posSales).values({ id: saleId, ...saleValues });
     }
 
-    await insertSaleItems(tx, saleId, priced);
+    const saleItemIds = await insertSaleItems(tx, saleId, priced);
 
     for (const t of input.tenders) {
       await tx.insert(posPayments).values({
@@ -360,6 +359,7 @@ export async function completePosSale(
       customerPhone: input.customer?.phone ?? null,
       customerGstin: input.customer?.gstin ?? null,
       lines: priced.lines,
+      saleItemIds,
       taxSplitKind: priced.taxSplitKind,
       taxableValuePaise: priced.taxableValuePaise,
       cgstPaise: priced.cgstPaise,
@@ -595,13 +595,14 @@ export async function voidPosSale(
     // Credit note against the POS invoice (full reversal).
     let creditNoteId: string | null = null;
     if (sale.invoiceId) {
-      creditNoteId = await insertPosCreditNote(tx, {
-        invoiceId: sale.invoiceId,
-        reason: `Void: ${input.reason}`,
-        subtotalReversedPaise: sale.taxableValuePaise,
-        taxReversedPaise: sale.taxPaise,
-        grandTotalReversedPaise: sale.taxableValuePaise + sale.taxPaise,
-      });
+      creditNoteId = (
+        await insertCreditNote(tx, {
+          parentInvoiceId: sale.invoiceId,
+          reason: `Void: ${input.reason}`,
+          issuedAt: new Date(),
+          picks: await fullCreditPicks(tx, sale.invoiceId),
+        })
+      ).creditNoteId;
     }
     return { saleId: sale.id, creditNoteId };
   });
@@ -773,13 +774,18 @@ export async function createPosReturn(
 
     let creditNoteId: string | null = null;
     if (original.invoiceId) {
-      creditNoteId = await insertPosCreditNote(tx, {
-        invoiceId: original.invoiceId,
-        reason: `Return: ${input.reason}`,
-        subtotalReversedPaise: taxableReversed,
-        taxReversedPaise: taxReversed,
-        grandTotalReversedPaise: refundPaise,
-      });
+      creditNoteId = (
+        await insertCreditNote(tx, {
+          parentInvoiceId: original.invoiceId,
+          reason: `Return: ${input.reason}`,
+          issuedAt: new Date(),
+          picks: await counterCreditPicks(
+            tx,
+            original.invoiceId,
+            input.lines.map((l) => ({ saleItemId: l.originalSaleItemId, qty: l.qty })),
+          ),
+        })
+      ).creditNoteId;
     }
     return { returnSaleId, refundPaise, creditNoteId };
   });
@@ -1054,7 +1060,7 @@ export async function createPosExchange(
       completedAt: new Date(),
     });
 
-    await insertSaleItems(tx, exchangeSaleId, newPriced);
+    const newSaleItemIds = await insertSaleItems(tx, exchangeSaleId, newPriced);
 
     for (const rl of input.returnLines) {
       const orig = itemById.get(rl.originalSaleItemId)!;
@@ -1101,6 +1107,7 @@ export async function createPosExchange(
       customerPhone: original.customerPhoneSnap,
       customerGstin: original.customerGstinSnap,
       lines: newPriced.lines,
+      saleItemIds: newSaleItemIds,
       taxSplitKind,
       taxableValuePaise: newPriced.taxableValuePaise,
       cgstPaise: newPriced.cgstPaise,
@@ -1113,13 +1120,18 @@ export async function createPosExchange(
     // Credit note against the original invoice for the returned items.
     let creditNoteId: string | null = null;
     if (original.invoiceId && refundValue > 0) {
-      creditNoteId = await insertPosCreditNote(tx, {
-        invoiceId: original.invoiceId,
-        reason: `Exchange return: ${input.reason}`,
-        subtotalReversedPaise: taxableReversed,
-        taxReversedPaise: taxReversed,
-        grandTotalReversedPaise: refundValue,
-      });
+      creditNoteId = (
+        await insertCreditNote(tx, {
+          parentInvoiceId: original.invoiceId,
+          reason: `Exchange return: ${input.reason}`,
+          issuedAt: new Date(),
+          picks: await counterCreditPicks(
+            tx,
+            original.invoiceId,
+            input.returnLines.map((l) => ({ saleItemId: l.originalSaleItemId, qty: l.qty })),
+          ),
+        })
+      ).creditNoteId;
     }
 
     return { invoiceId, invoiceNumber, invoiceData, refundValue, newPayable: N, net, creditNoteId };
@@ -1140,10 +1152,13 @@ export async function createPosExchange(
 
 // ───────────────────────── internal writers ─────────────────────────
 
-async function insertSaleItems(tx: Tx, saleId: string, priced: PosPricing): Promise<void> {
+async function insertSaleItems(tx: Tx, saleId: string, priced: PosPricing): Promise<string[]> {
+  const ids: string[] = [];
   for (const l of priced.lines) {
+    const id = newId(IdPrefix.PosSaleItem);
+    ids.push(id);
     await tx.insert(posSaleItems).values({
-      id: newId(IdPrefix.PosSaleItem),
+      id,
       saleId,
       listingId: l.listingId,
       variantId: l.variantId,
@@ -1164,6 +1179,7 @@ async function insertSaleItems(tx: Tx, saleId: string, priced: PosPricing): Prom
       netLinePaise: l.netLinePaise,
     });
   }
+  return ids;
 }
 
 async function upsertCustomer(
@@ -1185,47 +1201,3 @@ async function upsertCustomer(
   return id;
 }
 
-/** Insert a credit note (series PCN) against a POS invoice. Used for voids + returns. */
-async function insertPosCreditNote(
-  tx: Tx,
-  input: {
-    invoiceId: string;
-    reason: string;
-    subtotalReversedPaise: number;
-    taxReversedPaise: number;
-    grandTotalReversedPaise: number;
-  },
-): Promise<string> {
-  const parent = await tx.query.invoices.findFirst({ where: eq(invoices.id, input.invoiceId) });
-  if (!parent) throw new AppError(404, ErrorCode.NotFound, 'Parent invoice not found');
-  const issuedAt = new Date();
-  const series = DocumentSeries.posCreditNote;
-  const { fiscalYear, sequenceNo, number: creditNoteNumber } = await nextDocumentNumber(tx, {
-    legalEntityId: parent.legalEntityId,
-    series,
-    issuedAt,
-  });
-  const creditNoteId = newId('cn');
-  await tx.insert(creditNotes).values({
-    id: creditNoteId,
-    parentInvoiceId: parent.id,
-    refundId: null,
-    legalEntityId: parent.legalEntityId,
-    fiscalYear,
-    series,
-    sequenceNo,
-    creditNoteNumber,
-    calcVersion: 2,
-    consumerNameSnap: parent.consumerNameSnap,
-    consumerBillingAddressSnap: parent.consumerBillingAddressSnap,
-    consumerGstinSnap: parent.consumerGstinSnap,
-    reason: input.reason,
-    subtotalReversedPaise: input.subtotalReversedPaise,
-    taxReversedPaise: input.taxReversedPaise,
-    tcsReversedPaise: 0,
-    grandTotalReversedPaise: input.grandTotalReversedPaise,
-    pdfUrl: null,
-    issuedAt,
-  });
-  return creditNoteId;
-}

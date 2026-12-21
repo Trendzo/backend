@@ -27,8 +27,9 @@ export function registerMoneyJobHandlers(): void {
 
   registerJobHandler(MoneyJobKind.DocumentRender, async (job) => {
     // The subject is the document's id; its prefix says which kind of document to draw.
-    const { renderInvoiceDocument } = await import('@/shared/invoicing/render.js');
+    const { renderInvoiceDocument, renderCreditNoteDocument } = await import('@/shared/invoicing/render.js');
     if (job.subjectId.startsWith('inv_')) await renderInvoiceDocument(job.subjectId);
+    else if (job.subjectId.startsWith('cn_')) await renderCreditNoteDocument(job.subjectId);
   });
 
   registerJobHandler(MoneyJobKind.OrderCodShortfall, async (job) => {

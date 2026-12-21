@@ -2,7 +2,7 @@
  * The invoice PDF is drawn from the stored rows by the outbox, in an embedded font that has the rupee
  * sign (audit ENG-12, INV-L). The built-in PDF fonts have no U+20B9 and printed a box.
  */
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
@@ -41,7 +41,7 @@ describe('the rendered document', () => {
     const world = await createMoneyWorld(app);
     const { orderId } = await placeOrder(world, {});
     await driveToDelivered(world, orderId); // drains the outbox, including document.render
-    const invoice = (await db.query.invoices.findFirst({ where: eq(invoices.orderId, orderId) }))!;
+    const invoice = (await db.query.invoices.findFirst({ where: and(eq(invoices.orderId, orderId), eq(invoices.kind, 'tax_invoice')) }))!;
     expect(invoice.pdfKey).toBe(`documents/${invoice.legalEntityId}/${invoice.id}.pdf`);
     const pdf = memoryObjects.get(invoice.pdfKey!)!;
     expect(pdf).toBeTruthy();

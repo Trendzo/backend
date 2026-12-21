@@ -214,6 +214,10 @@ export const creditNotes = pgTable(
     subtotalReversedPaise: integer('subtotal_reversed_paise').notNull(),
     taxReversedPaise: integer('tax_reversed_paise').notNull(),
     tcsReversedPaise: integer('tcs_reversed_paise').notNull().default(0),
+    // Rules 2 notes: the tax reversed, by head (sums of the credit_note_lines).
+    cgstReversedPaise: integer('cgst_reversed_paise').notNull().default(0),
+    sgstReversedPaise: integer('sgst_reversed_paise').notNull().default(0),
+    igstReversedPaise: integer('igst_reversed_paise').notNull().default(0),
     grandTotalReversedPaise: integer('grand_total_reversed_paise').notNull(),
     pdfUrl: text('pdf_url'),
     pdfKey: text('pdf_key'),
@@ -238,6 +242,13 @@ export const creditNotes = pgTable(
     numberFormatGuard: check(
       'credit_notes_number_format_guard',
       sql`${t.calcVersion} < 2 OR ${t.creditNoteNumber} ~ '^[A-Z]{3}/[0-9]{4}/[0-9]{6}$'`,
+    ),
+    moneyGuard: check(
+      'credit_notes_money_guard',
+      sql`${t.calcVersion} < 2 OR (
+        ${t.taxReversedPaise} = ${t.cgstReversedPaise} + ${t.sgstReversedPaise} + ${t.igstReversedPaise}
+        AND ${t.grandTotalReversedPaise} = ${t.subtotalReversedPaise} + ${t.taxReversedPaise}
+      )`,
     ),
   }),
 );
@@ -280,6 +291,39 @@ export const invoiceLines = pgTable(
       'invoice_lines_math_guard',
       sql`${t.qty} > 0
         AND ${t.taxableValuePaise} = ${t.grossPaise} - ${t.discountPaise}
+        AND ${t.lineTotalPaise} = ${t.taxableValuePaise} + ${t.cgstPaise} + ${t.sgstPaise} + ${t.igstPaise}`,
+    ),
+  }),
+);
+
+/**
+ * What a credit note reverses, line by line. The tax and taxable value come from the invoice line (pro
+ * rata for a part quantity), never recomputed. A trigger (credit_note_lines_guard) refuses any insert that
+ * would credit more than the invoice line carries, in total over all its credit notes.
+ */
+export const creditNoteLines = pgTable(
+  'credit_note_lines',
+  {
+    id: text('id').primaryKey(),
+    creditNoteId: text('credit_note_id')
+      .notNull()
+      .references(() => creditNotes.id),
+    invoiceLineId: text('invoice_line_id')
+      .notNull()
+      .references(() => invoiceLines.id),
+    qty: integer('qty').notNull(),
+    taxableValuePaise: integer('taxable_value_paise').notNull(),
+    cgstPaise: integer('cgst_paise').notNull().default(0),
+    sgstPaise: integer('sgst_paise').notNull().default(0),
+    igstPaise: integer('igst_paise').notNull().default(0),
+    lineTotalPaise: integer('line_total_paise').notNull(),
+  },
+  (t) => ({
+    noteLineUniq: uniqueIndex('credit_note_lines_note_line_uniq').on(t.creditNoteId, t.invoiceLineId),
+    invoiceLineIdx: index('credit_note_lines_invoice_line_idx').on(t.invoiceLineId),
+    mathGuard: check(
+      'credit_note_lines_math_guard',
+      sql`${t.qty} > 0 AND ${t.taxableValuePaise} >= 0
         AND ${t.lineTotalPaise} = ${t.taxableValuePaise} + ${t.cgstPaise} + ${t.sgstPaise} + ${t.igstPaise}`,
     ),
   }),

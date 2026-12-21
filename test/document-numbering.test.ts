@@ -2,7 +2,7 @@
  * Document numbering (audit ENG-4, ENG-5, INV-M2, INV-M6): one fixed format {SERIES}/{FY4}/{SEQ6},
  * one counter per (legal entity, Indian financial year, series), gap-free, dated by the event.
  */
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
@@ -101,7 +101,7 @@ describe('a delivered order', () => {
     const world = await createMoneyWorld(app);
     const { orderId } = await placeOrder(world, {});
     await driveToDelivered(world, orderId);
-    const invoice = await db.query.invoices.findFirst({ where: eq(invoices.orderId, orderId) });
+    const invoice = await db.query.invoices.findFirst({ where: and(eq(invoices.orderId, orderId), eq(invoices.kind, 'tax_invoice')) });
     const order = await db.query.orders.findFirst({ where: eq(orders.id, orderId) });
     expect(invoice).toBeTruthy();
     expect(invoice!.invoiceNumber).toMatch(NUMBER_FORMAT);
@@ -112,7 +112,7 @@ describe('a delivered order', () => {
     const other = await createMoneyWorld(app);
     const o2 = await placeOrder(other, {});
     await driveToDelivered(other, o2.orderId);
-    const second = await db.query.invoices.findFirst({ where: eq(invoices.orderId, o2.orderId) });
+    const second = await db.query.invoices.findFirst({ where: and(eq(invoices.orderId, o2.orderId), eq(invoices.kind, 'tax_invoice')) });
     expect(second!.invoiceNumber).toBe(invoice!.invoiceNumber);
     expect(second!.legalEntityId).not.toBe(invoice!.legalEntityId);
     await expect.poll(async () => (await db.query.invoices.findFirst({ where: eq(invoices.id, invoice!.id) }))?.pdfKey).toBeTruthy();
@@ -130,7 +130,7 @@ describe('a delivered order', () => {
     const deliveredAt = new Date('2027-03-31T18:29:00Z');
     await db.update(orders).set({ deliveredAt }).where(eq(orders.id, orderId));
     await drainJobs();
-    const invoice = await db.query.invoices.findFirst({ where: eq(invoices.orderId, orderId) });
+    const invoice = await db.query.invoices.findFirst({ where: and(eq(invoices.orderId, orderId), eq(invoices.kind, 'tax_invoice')) });
     expect(invoice!.fiscalYear).toBe('2026-27');
     expect(invoice!.invoiceNumber).toBe('INV/2627/000001');
     expect(invoice!.issuedAt!.toISOString()).toBe(deliveredAt.toISOString());
@@ -142,7 +142,7 @@ describe('the database refuses what the code must never write', () => {
     const world = await createMoneyWorld(app);
     const { orderId } = await placeOrder(world, {});
     await driveToDelivered(world, orderId);
-    return (await db.query.invoices.findFirst({ where: eq(invoices.orderId, orderId) }))!;
+    return (await db.query.invoices.findFirst({ where: and(eq(invoices.orderId, orderId), eq(invoices.kind, 'tax_invoice')) }))!;
   }
   const clone = (base: typeof invoices.$inferSelect, over: Partial<typeof invoices.$inferInsert>) => ({
     ...base,

@@ -115,5 +115,6 @@ export async function issueCreditNoteManual(input: {
     refundId: input.body.refundId,
     reason: input.body.reason,
   });
+  if (!result) throw new AppError(409, ErrorCode.InvalidState, 'This refund reverses no supply, so it has no credit note');
   return ok(result);
 }
