@@ -159,13 +159,13 @@ describe('3.1: the funnel is atomic and composable', () => {
 });
 
 describe('3.3: post-delivery work is queued atomically and run by the outbox', () => {
-  it('delivery queues loyalty + tax invoice + commission invoice; nothing is issued until the worker runs', async () => {
+  it('delivery queues loyalty + tax invoice; nothing is issued until the worker runs (the commission is invoiced per payout, not per order)', async () => {
     const { orderId } = await placeOrder(world, {});
     await driveToDelivered(world, orderId, { drain: false });
 
     const queued = await jobsFor(orderId);
     expect(queued.map((j) => j.kind).sort()).toEqual(
-      [MoneyJobKind.OrderCommissionInvoice, MoneyJobKind.OrderLoyaltyGrant, MoneyJobKind.OrderTaxInvoice].sort(),
+      [MoneyJobKind.OrderLoyaltyGrant, MoneyJobKind.OrderTaxInvoice].sort(),
     );
     expect(queued.every((j) => j.status === 'pending')).toBe(true);
     expect(await db.select().from(invoices).where(eq(invoices.orderId, orderId))).toHaveLength(0);
@@ -173,8 +173,7 @@ describe('3.3: post-delivery work is queued atomically and run by the outbox', (
     await drainJobs();
     expect((await jobsFor(orderId)).every((j) => j.status === 'succeeded')).toBe(true);
     const issued = await db.select().from(invoices).where(eq(invoices.orderId, orderId));
-    expect(issued.length).toBeGreaterThanOrEqual(2); // consumer tax invoice + store commission invoice
-    expect(issued.some((i) => i.kind === 'tax_invoice')).toBe(true);
+    expect(issued.map((i) => i.kind)).toEqual(['tax_invoice']);
   });
 
   it('is idempotent: draining again, or re-queuing the same work, issues nothing new', async () => {
@@ -212,7 +211,7 @@ describe('3.3: post-delivery work is queued atomically and run by the outbox', (
     const otp = (await orderRow(orderId)).deliveryOtp;
     const replay = await retailerPost(world, orderId, 'mark-delivered', { otp });
     expect(replay.statusCode).toBe(409);
-    expect(await jobsFor(orderId)).toHaveLength(3);
+    expect(await jobsFor(orderId)).toHaveLength(2);
   });
 });
 

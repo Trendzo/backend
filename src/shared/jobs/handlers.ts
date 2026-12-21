@@ -110,8 +110,13 @@ export function registerMoneyJobHandlers(): void {
     });
   });
 
-  registerJobHandler(MoneyJobKind.OrderCommissionInvoice, async (job) => {
-    const { issueCommissionInvoiceForOrder } = await import('@/shared/settlement/commission-invoice.js');
-    await issueCommissionInvoiceForOrder({ orderId: job.subjectId });
+  registerJobHandler(MoneyJobKind.PayoutCommissionInvoice, async (job) => {
+    const { issueCommissionInvoiceForPayout } = await import('@/shared/settlement/commission-invoice.js');
+    await issueCommissionInvoiceForPayout({ payoutId: job.subjectId });
+  });
+
+  registerJobHandler(MoneyJobKind.CommissionCredit, async (job) => {
+    const { reconcileCommissionCreditForRefund } = await import('@/shared/settlement/commission-invoice.js');
+    await reconcileCommissionCreditForRefund(job.subjectId);
   });
 }

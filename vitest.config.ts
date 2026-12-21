@@ -30,6 +30,11 @@ export default defineConfig({
       // In-process storage: uploads exercise the real key derivation, sniffing and guards
       // without touching Cloudinary or S3. A developer's .env may carry live credentials.
       STORAGE_DRIVER: 'memory',
+      // ClosetX's identity on the commission invoices it issues (a test entity, in the MH state).
+      PLATFORM_LEGAL_NAME: 'ClosetX Test Services Pvt Ltd',
+      PLATFORM_GSTIN: '27AAACC1206D1ZM',
+      PLATFORM_ADDRESS: '1 Platform Road, Mumbai, MH 400001',
+      PLATFORM_STATE_CODE: 'MH',
       // AI listing copy is best-effort network I/O to Gemini/OpenRouter — off in tests.
       AI_PRODUCT_COPY_ENABLED: 'false',
       // Login tests mint `fake:<phone>` OTP tokens instead of calling MSG91/Slide, and a

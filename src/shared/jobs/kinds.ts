@@ -8,8 +8,10 @@ export const MoneyJobKind = {
   OrderLoyaltyGrant: 'order.loyalty_grant',
   /** Issue the consumer tax invoice for a delivered order. Subject: order id. */
   OrderTaxInvoice: 'order.tax_invoice',
-  /** Issue the platform's commission invoice to the store for a delivered order. Subject: order id. */
-  OrderCommissionInvoice: 'order.commission_invoice',
+  /** Issue ClosetX's commission invoice to the store for a completed payout. Subject: payout id. */
+  PayoutCommissionInvoice: 'payout.commission_invoice',
+  /** Credit the commission an order no longer owes after a refund that came after its payout. Subject: refund id. */
+  CommissionCredit: 'payout.commission_credit',
   /** Tell the admins a COD delivery collected less than was due. Subject: order id. */
   OrderCodShortfall: 'order.cod_shortfall',
   /** Send one refund leg to its rail (gateway) or park it on the payout desk. Subject: disbursement id. */

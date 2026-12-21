@@ -21,6 +21,8 @@ import {
 import type { db } from '@/db/client.js';
 import type { Executor } from '@/shared/db/executor.js';
 import { newId } from '@/shared/ids.js';
+import { MoneyJobKind } from '@/shared/jobs/kinds.js';
+import { enqueueJob } from '@/shared/jobs/outbox.js';
 import { loadSettlementOrders, readSettlementRules } from './load.js';
 import { computeOrderSettlement } from './order-settlement.js';
 
@@ -46,6 +48,9 @@ async function planInTransaction(
 
   const [claim] = await exec.select().from(payoutOrders).where(eq(payoutOrders.orderId, orderId)).limit(1);
   if (!claim) return { recoveryId: null, debitPaise: 0 }; // not paid yet: the payout will see the refund
+
+  // The commission the order no longer owes is credited to the store on its commission invoice.
+  await enqueueJob(exec, { kind: MoneyJobKind.CommissionCredit, subjectId: refundId });
 
   const [planned] = await exec
     .select({ total: sql<string>`coalesce(sum(${postPayoutRecoveries.plannedDebitPaise}), 0)` })

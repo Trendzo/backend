@@ -16,7 +16,13 @@ import { enqueueJob } from '@/shared/jobs/outbox.js';
 import { ensureInvoiceLines } from './ensure-lines.js';
 import { DocumentSeries, nextDocumentNumber } from './numbering.js';
 
-export type CreditPick = { invoiceLineId: string; qty: number };
+/**
+ * What to reverse on one invoice line: some of its quantity (goods; the figures follow pro rata), or an
+ * explicit amount (a service line such as a commission, where there is no quantity to hand back).
+ */
+export type CreditPick =
+  | { invoiceLineId: string; qty: number }
+  | { invoiceLineId: string; amounts: { taxablePaise: number; cgstPaise: number; sgstPaise: number; igstPaise: number } };
 
 const COUNTER_KINDS = new Set(['pos_tax_invoice', 'bill_of_supply']);
 
@@ -60,6 +66,19 @@ export async function insertCreditNote(
     const l = lineById.get(pick.invoiceLineId);
     if (!l) throw new AppError(409, ErrorCode.InvalidState, 'Credit line does not belong to the parent invoice');
     const c = creditedBy.get(l.id) ?? { qty: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0 };
+    if ('amounts' in pick) {
+      const a = pick.amounts;
+      if (
+        Math.min(a.taxablePaise, a.cgstPaise, a.sgstPaise, a.igstPaise) < 0 ||
+        c.taxable + a.taxablePaise > l.taxableValuePaise ||
+        c.cgst + a.cgstPaise > l.cgstPaise ||
+        c.sgst + a.sgstPaise > l.sgstPaise ||
+        c.igst + a.igstPaise > l.igstPaise
+      ) {
+        throw new AppError(409, ErrorCode.InvalidState, 'That line is already credited');
+      }
+      return { invoiceLineId: l.id, qty: 0, taxable: a.taxablePaise, cgst: a.cgstPaise, sgst: a.sgstPaise, igst: a.igstPaise };
+    }
     if (pick.qty < 1 || c.qty + pick.qty > l.qty) {
       throw new AppError(409, ErrorCode.InvalidState, 'That line is already credited');
     }

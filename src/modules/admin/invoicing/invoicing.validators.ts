@@ -17,5 +17,5 @@ export const IssueCreditNoteBody = z.object({
 });
 
 export const IssueCommissionInvoiceBody = z.object({
-  orderId: z.string().trim().min(1),
+  payoutId: z.string().trim().min(1),
 });

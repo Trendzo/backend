@@ -7,6 +7,7 @@
  * all in one transaction under a per-store lock. Two runs can therefore never claim the same
  * order (and `payout_orders.order_id` PRIMARY KEY is the backstop if that ever failed).
  */
+import { enqueueCommissionInvoice } from './commission-invoice.js';
 import { and, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import {
@@ -215,6 +216,9 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
       status: noTransferDue ? 'completed' : 'pending',
       completedAt: noTransferDue ? now : null,
     });
+
+    // Nothing to wire: the payout is complete as it is created, so it is invoiced now.
+    if (noTransferDue) await enqueueCommissionInvoice(tx, payoutId);
 
     if (aggregate.orders.length > 0) {
       await tx.insert(payoutOrders).values(

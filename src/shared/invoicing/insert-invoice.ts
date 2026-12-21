@@ -16,6 +16,8 @@ import { nextDocumentNumber, type DocumentSeries } from './numbering.js';
 export type InvoiceLineDraft = {
   orderItemId?: string | null;
   posSaleItemId?: string | null;
+  /** For a service line (a commission): the order it is for. */
+  orderId?: string | null;
   description: string;
   hsn: string | null;
   qty: number;
@@ -39,7 +41,7 @@ export type InvoiceDraft = {
   issuedAt: Date;
   legalEntityId: string;
   storeId: string;
-  source: { orderId: string } | { posSaleId: string };
+  source: { orderId: string } | { posSaleId: string } | { payoutId: string };
   heldItemId?: string | null;
   seller: InvoiceParty & { gstin: string; stateCode: string };
   recipient: InvoiceParty;
@@ -86,7 +88,7 @@ export async function insertInvoice(
     invoiceNumber: number,
     calcVersion: 2,
     heldItemId: draft.heldItemId ?? null,
-    ...('orderId' in draft.source ? { orderId: draft.source.orderId } : { posSaleId: draft.source.posSaleId }),
+    ...draft.source,
     storeId: draft.storeId,
     consumerNameSnap: draft.recipient.name,
     consumerBillingAddressSnap: draft.recipient.address,
@@ -118,6 +120,7 @@ export async function insertInvoice(
       lineNo: i + 1,
       orderItemId: l.orderItemId ?? null,
       posSaleItemId: l.posSaleItemId ?? null,
+      orderId: l.orderId ?? null,
       description: l.description,
       hsn: l.hsn,
       qty: l.qty,

@@ -18,7 +18,7 @@ CREATE TABLE "credit_note_lines" (
 	"sgst_paise" integer DEFAULT 0 NOT NULL,
 	"igst_paise" integer DEFAULT 0 NOT NULL,
 	"line_total_paise" integer NOT NULL,
-	CONSTRAINT "credit_note_lines_math_guard" CHECK ("credit_note_lines"."qty" > 0 AND "credit_note_lines"."taxable_value_paise" >= 0
+	CONSTRAINT "credit_note_lines_math_guard" CHECK ("credit_note_lines"."qty" >= 0 AND "credit_note_lines"."taxable_value_paise" >= 0
         AND "credit_note_lines"."line_total_paise" = "credit_note_lines"."taxable_value_paise" + "credit_note_lines"."cgst_paise" + "credit_note_lines"."sgst_paise" + "credit_note_lines"."igst_paise")
 );--> statement-breakpoint
 ALTER TABLE "credit_note_lines" ADD CONSTRAINT "credit_note_lines_credit_note_id_credit_notes_id_fk" FOREIGN KEY ("credit_note_id") REFERENCES "public"."credit_notes"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint

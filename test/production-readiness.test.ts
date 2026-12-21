@@ -17,6 +17,10 @@ const REAL = {
   RAZORPAY_KEY_SECRET: 'secretsecret',
   RAZORPAY_WEBHOOK_SECRET: 'whsecretsecret',
   OTP_PROVIDER: 'slide',
+  PLATFORM_LEGAL_NAME: 'ClosetX Pvt Ltd',
+  PLATFORM_GSTIN: '27AAACC1206D1ZM',
+  PLATFORM_ADDRESS: '1 Road, Mumbai',
+  PLATFORM_STATE_CODE: 'MH',
 } as const;
 
 describe('productionBootProblems', () => {
@@ -37,6 +41,19 @@ describe('productionBootProblems', () => {
       expect(problems[0]).toContain(missing);
     },
   );
+
+  it.each(['PLATFORM_LEGAL_NAME', 'PLATFORM_GSTIN', 'PLATFORM_ADDRESS', 'PLATFORM_STATE_CODE'] as const)(
+    'refuses production without ClosetX\'s own identity (%s): it is the seller on commission invoices',
+    (missing) => {
+      const problems = productionBootProblems({ ...REAL, [missing]: undefined });
+      expect(problems).toHaveLength(1);
+      expect(problems[0]).toContain(missing);
+    },
+  );
+
+  it('refuses a malformed ClosetX GSTIN', () => {
+    expect(productionBootProblems({ ...REAL, PLATFORM_GSTIN: 'PLATFORM-GSTIN' }).join('\n')).toContain('PLATFORM_GSTIN');
+  });
 
   it('reports every problem at once, not one per restart', () => {
     const problems = productionBootProblems({

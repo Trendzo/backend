@@ -12,7 +12,7 @@ import {
 } from '@/shared/invoicing/issuance.js';
 import { generateGstr1B2cCsv } from '@/shared/invoicing/gst-csv.js';
 import { generateTcsReconciliationCsv } from '@/shared/settlement/tcs-csv.js';
-import { issueCommissionInvoiceForOrder } from '@/shared/settlement/commission-invoice.js';
+import { issueCommissionInvoiceForPayout } from '@/shared/settlement/commission-invoice.js';
 import type {
   GenerateGstReturnBody,
   IssueCommissionInvoiceBody,
@@ -95,7 +95,8 @@ export async function generateGstReturn(input: {
 export async function issueCommissionInvoiceManual(input: {
   body: z.infer<typeof IssueCommissionInvoiceBody>;
 }) {
-  const r = await issueCommissionInvoiceForOrder({ orderId: input.body.orderId });
+  const r = await issueCommissionInvoiceForPayout({ payoutId: input.body.payoutId });
+  if (!r) throw new AppError(409, ErrorCode.InvalidState, 'This payout carries no commission to invoice');
   return ok(r);
 }
 

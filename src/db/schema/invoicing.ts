@@ -64,6 +64,8 @@ export const invoices = pgTable(
     // Soft FK to pos_sales (kept plain to avoid an invoices<->pos_sales import cycle;
     // the hard FK lives on pos_sales.invoiceId). Set for kind = 'pos_tax_invoice'.
     posSaleId: text('pos_sale_id'),
+    // A commission invoice covers one payout (one per store per cycle); it is issued when the payout completes.
+    payoutId: text('payout_id').references(() => payouts.id),
     storeId: text('store_id')
       .notNull()
       .references(() => retailerStores.id),
@@ -129,13 +131,17 @@ export const invoices = pgTable(
       'invoices_number_format_guard',
       sql`${t.calcVersion} < 2 OR ${t.invoiceNumber} ~ '^[A-Z]{3}/[0-9]{4}/[0-9]{6}$'`,
     ),
+    commissionPerPayoutUniq: uniqueIndex('invoices_commission_per_payout_uniq')
+      .on(t.payoutId)
+      .where(sql`${t.kind} = 'commission_invoice' AND ${t.payoutId} IS NOT NULL`),
+    payoutIdx: index('invoices_payout_idx').on(t.payoutId),
     orderIdx: index('invoices_order_idx').on(t.orderId),
     posSaleIdx: index('invoices_pos_sale_idx').on(t.posSaleId),
     storeIdx: index('invoices_store_idx').on(t.storeId),
-    // An invoice has exactly one source: a marketplace order OR a POS sale.
+    // An invoice has exactly one source: a marketplace order, a POS sale, or a payout (commission).
     sourceGuard: check(
       'invoices_source_guard',
-      sql`(${t.orderId} IS NOT NULL) <> (${t.posSaleId} IS NOT NULL)`,
+      sql`num_nonnulls(${t.orderId}, ${t.posSaleId}, ${t.payoutId}) = 1`,
     ),
     // GST split must match jurisdiction — same invariant as orders. Legacy documents folded TCS into
     // the total; documents issued under rules 2 do not (TCS is a memo: it is withheld from the seller's
@@ -270,6 +276,8 @@ export const invoiceLines = pgTable(
     // What the line came from: an order item or a counter-sale item (commission lines have neither).
     orderItemId: text('order_item_id'),
     posSaleItemId: text('pos_sale_item_id'),
+    // The order a service line (a commission) is for; goods lines name their order item instead.
+    orderId: text('order_id').references(() => orders.id),
     description: text('description').notNull(),
     hsn: text('hsn'),
     qty: integer('qty').notNull(),
@@ -287,6 +295,7 @@ export const invoiceLines = pgTable(
     invoiceLineUniq: uniqueIndex('invoice_lines_invoice_line_uniq').on(t.invoiceId, t.lineNo),
     orderItemIdx: index('invoice_lines_order_item_idx').on(t.orderItemId),
     posSaleItemIdx: index('invoice_lines_pos_sale_item_idx').on(t.posSaleItemId),
+    orderIdx: index('invoice_lines_order_idx').on(t.orderId),
     mathGuard: check(
       'invoice_lines_math_guard',
       sql`${t.qty} > 0
@@ -323,7 +332,7 @@ export const creditNoteLines = pgTable(
     invoiceLineIdx: index('credit_note_lines_invoice_line_idx').on(t.invoiceLineId),
     mathGuard: check(
       'credit_note_lines_math_guard',
-      sql`${t.qty} > 0 AND ${t.taxableValuePaise} >= 0
+      sql`${t.qty} >= 0 AND ${t.taxableValuePaise} >= 0
         AND ${t.lineTotalPaise} = ${t.taxableValuePaise} + ${t.cgstPaise} + ${t.sgstPaise} + ${t.igstPaise}`,
     ),
   }),

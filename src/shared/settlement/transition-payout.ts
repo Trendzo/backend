@@ -26,6 +26,7 @@ import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { notifyStoreAccounts } from '@/shared/notify-store.js';
 import type { Executor } from '@/shared/db/executor.js';
 import { lockStorePayouts } from './run-cycle.js';
+import { enqueueCommissionInvoice } from './commission-invoice.js';
 
 const UTR_PATTERN = /^[A-Z0-9]{12,22}$/;
 
@@ -94,6 +95,8 @@ export async function transitionPayout(input: {
     await lockStorePayouts(tx, row.storeId);
     const moved = await casStatus(tx, payouts, payoutId, from, update);
     await input.gate?.(tx, moved);
+    // The commission is invoiced when the payout completes, in the same transaction as the completion.
+    if (toStatus === 'completed') await enqueueCommissionInvoice(tx, payoutId);
     if (toStatus === 'cancelled') await releaseClaims(tx, payoutId);
     await tx.insert(payoutTransitions).values({
       id: newId('pyt'),
