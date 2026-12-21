@@ -567,12 +567,15 @@ export const gstReturnFiles = pgTable(
     period: text('period').notNull(), // e.g. "2026-04"
     kind: gstReturnKind('kind').notNull(),
     status: gstReturnStatus('status').notNull().default('pending'),
-    downloadUrl: text('download_url'),
+    /** Private storage key of the file; read through a signed link, never a public URL. */
+    fileKey: text('file_key'),
     generatedAt: timestamp('generated_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (t) => ({
-    periodKindIdx: index('gst_return_files_period_kind_idx').on(t.period, t.kind),
+    // One file per return per month: generating again replaces it.
+    periodKindUq: uniqueIndex('gst_return_files_period_kind_uq').on(t.period, t.kind),
+    readyHasFile: check('gst_return_files_ready_has_file', sql`${t.status} <> 'ready' OR ${t.fileKey} IS NOT NULL`),
   }),
 );
 

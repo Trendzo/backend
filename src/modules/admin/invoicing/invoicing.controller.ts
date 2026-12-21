@@ -9,12 +9,12 @@ import { ok } from '@/shared/http/envelope.js';
 import { newId } from '@/shared/ids.js';
 import { recordAudit } from '@/shared/audit.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
-import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
+import { getSignedReadUrl, isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
 import {
   issueCreditNoteForRefund,
   issueInvoiceForOrder,
 } from '@/shared/invoicing/issuance.js';
-import { generateGstr1B2cCsv } from '@/shared/invoicing/gst-csv.js';
+import { buildGstr1ForPeriod, gstr1ToCsv } from '@/shared/invoicing/gstr1.js';
 import { generateTcsReconciliationCsv } from '@/shared/settlement/tcs-csv.js';
 import { issueCommissionInvoiceForPayout } from '@/shared/settlement/commission-invoice.js';
 import type {
@@ -30,69 +30,60 @@ export async function listGstReturns() {
   });
 
   return ok(
-    files.map((f) => ({
-      id: f.id,
-      period: f.period,
-      kind: f.kind,
-      generatedAt: f.generatedAt ? f.generatedAt.toISOString() : null,
-      downloadUrl: f.downloadUrl,
-      status: f.status,
-    })),
+    await Promise.all(
+      files.map(async (f) => ({
+        id: f.id,
+        period: f.period,
+        kind: f.kind,
+        generatedAt: f.generatedAt ? f.generatedAt.toISOString() : null,
+        // A return is private: each listing hands out a fresh short-lived link.
+        downloadUrl: f.status === 'ready' && f.fileKey ? await getSignedReadUrl(f.fileKey) : null,
+        status: f.status,
+      })),
+    ),
   );
 }
 
-export async function generateGstReturn(input: {
-  body: z.infer<typeof GenerateGstReturnBody>;
-}) {
-  const { body } = input;
-  if (body.kind === 'gstr3b') {
-    throw new AppError(
-      501,
-      ErrorCode.InternalError,
-      `GST return kind '${body.kind}' not implemented yet`,
-    );
+/** The bytes of one return for one month. ClosetX's own GSTR-1 holds the commission invoices it issues to sellers. */
+async function buildReturn(kind: z.infer<typeof GenerateGstReturnBody>['kind'], period: string) {
+  if (kind === 'gstr1') {
+    const r = await buildGstr1ForPeriod({ scope: { kind: 'platform' }, period });
+    return { buffer: Buffer.from(gstr1ToCsv(period, r), 'utf8'), rowCount: r.b2b.length + r.b2cs.length + r.cdnr.length };
   }
-  const id = newId('gstr');
-  await db
+  return generateTcsReconciliationCsv({ period });
+}
+
+export async function generateGstReturn(input: { body: z.infer<typeof GenerateGstReturnBody> }) {
+  const { kind, period } = input.body;
+  if (!isStorageConfigured()) {
+    throw new AppError(503, ErrorCode.InternalError, 'File storage is not configured, so a return cannot be stored');
+  }
+  // One row per (period, kind): generating again replaces the file.
+  const [row] = await db
     .insert(gstReturnFiles)
-    .values({
-      id,
-      period: body.period,
-      kind: body.kind,
-      status: 'generating',
-    })
-    .onConflictDoNothing();
+    .values({ id: newId('gstr'), period, kind, status: 'generating' })
+    .onConflictDoUpdate({ target: [gstReturnFiles.period, gstReturnFiles.kind], set: { status: 'generating' } })
+    .returning({ id: gstReturnFiles.id });
+  const id = row!.id;
 
   try {
-    const generated =
-      body.kind === 'gstr1'
-        ? await generateGstr1B2cCsv({ period: body.period })
-        : await generateTcsReconciliationCsv({ period: body.period });
-    let downloadUrl: string | null = null;
-    if (isStorageConfigured()) {
-      const up = await uploadObject(generated.buffer, {
-        folder: 'closetx/gst-returns',
-        resourceType: 'raw',
-        contentType: 'text/csv',
-        publicId: `${body.kind}-${body.period}-${id.slice(-8)}`,
-      });
-      downloadUrl = up.url;
-    }
+    const generated = await buildReturn(kind, period);
+    const up = await uploadObject(generated.buffer, {
+      folder: 'gst-returns',
+      publicId: `${kind}-${period}`,
+      resourceType: 'raw',
+      contentType: 'text/csv',
+      visibility: 'private',
+    });
     await db
       .update(gstReturnFiles)
-      .set({ status: 'ready', downloadUrl, generatedAt: new Date() })
+      .set({ status: 'ready', fileKey: up.publicId, generatedAt: new Date() })
       .where(eq(gstReturnFiles.id, id));
-    return ok({ id, status: 'ready', downloadUrl, rowCount: generated.rowCount });
+    return ok({ id, status: 'ready', downloadUrl: await getSignedReadUrl(up.publicId), rowCount: generated.rowCount });
   } catch (err) {
-    await db
-      .update(gstReturnFiles)
-      .set({ status: 'failed' })
-      .where(eq(gstReturnFiles.id, id));
-    throw new AppError(
-      500,
-      ErrorCode.InternalError,
-      `Failed to generate GST return: ${(err as Error).message}`,
-    );
+    await db.update(gstReturnFiles).set({ status: 'failed' }).where(eq(gstReturnFiles.id, id));
+    if (err instanceof AppError) throw err;
+    throw new AppError(500, ErrorCode.InternalError, `Failed to generate GST return: ${(err as Error).message}`);
   }
 }
 

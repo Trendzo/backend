@@ -14,6 +14,7 @@
 import { and, eq, sql } from 'drizzle-orm';
 import { invoiceSequenceCounters } from '@/db/schema/index.js';
 import type { Executor } from '@/shared/db/executor.js';
+import { istFiscalYear, istYearMonth } from '@/shared/time/ist.js';
 
 /** Every series that exists. A series is a document kind, never a seller or a year. */
 export const DocumentSeries = {
@@ -26,20 +27,7 @@ export const DocumentSeries = {
 } as const;
 export type DocumentSeries = (typeof DocumentSeries)[keyof typeof DocumentSeries];
 
-const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-
-/** The calendar date in India for an instant: `{ year, month (1-12) }`. */
-export function istYearMonth(at: Date): { year: number; month: number } {
-  const ist = new Date(at.getTime() + IST_OFFSET_MS);
-  return { year: ist.getUTCFullYear(), month: ist.getUTCMonth() + 1 };
-}
-
-/** The Indian financial year an instant falls in, as "2026-27". */
-export function istFiscalYear(at: Date): string {
-  const { year, month } = istYearMonth(at);
-  const startYear = month >= 4 ? year : year - 1;
-  return `${startYear}-${String((startYear + 1) % 100).padStart(2, '0')}`;
-}
+export { istFiscalYear, istYearMonth };
 
 /** "2026-27" -> "2627": the four characters of a document number. */
 export function fiscalYearCode(fiscalYear: string): string {

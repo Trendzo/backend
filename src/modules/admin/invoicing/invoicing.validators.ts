@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 export const GenerateGstReturnBody = z.object({
   period: z.string().regex(/^\d{4}-\d{2}$/, 'Period must be YYYY-MM'),
-  kind: z.enum(['gstr1', 'gstr3b', 'tcs_reconciliation']),
+  kind: z.enum(['gstr1', 'tcs_reconciliation']),
 });
 
 export const IssueInvoiceBody = z.object({

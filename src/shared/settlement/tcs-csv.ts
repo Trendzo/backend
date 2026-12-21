@@ -1,10 +1,12 @@
 /**
- * §18 — TCS reconciliation CSV. Period = YYYY-MM.
+ * §18 — TCS reconciliation CSV. Period = an Indian calendar month, YYYY-MM.
  * One row per tax_invoice / supplementary_invoice with TCS > 0 in the period.
  */
 import { and, gt, gte, inArray, lt } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import { invoices } from '@/db/schema/index.js';
+import { csvText } from '@/shared/invoicing/gstr1.js';
+import { istDate, istMonthRange } from '@/shared/time/ist.js';
 
 const COLUMNS = [
   'invoice_kind',
@@ -23,22 +25,10 @@ const COLUMNS = [
 
 const rupeesStr = (paise: number) => (paise / 100).toFixed(2);
 
-function csvEscape(value: string): string {
-  if (value.includes(',') || value.includes('"') || value.includes('\n')) {
-    return `"${value.replaceAll('"', '""')}"`;
-  }
-  return value;
-}
-
 export async function generateTcsReconciliationCsv(input: {
   period: string;
 }): Promise<{ buffer: Buffer; rowCount: number }> {
-  const match = /^(\d{4})-(\d{2})$/.exec(input.period);
-  if (!match) throw new Error('period must be YYYY-MM');
-  const year = Number(match[1]);
-  const month = Number(match[2]) - 1;
-  const start = new Date(Date.UTC(year, month, 1));
-  const end = new Date(Date.UTC(year, month + 1, 1));
+  const { start, end } = istMonthRange(input.period);
 
   const rows = await db
     .select()
@@ -57,12 +47,12 @@ export async function generateTcsReconciliationCsv(input: {
     lines.push(
       [
         r.kind,
-        csvEscape(r.invoiceNumber),
-        r.issuedAt ? r.issuedAt.toISOString().slice(0, 10) : '',
+        csvText(r.invoiceNumber),
+        r.issuedAt ? istDate(r.issuedAt) : '',
         r.orderId,
         r.storeGstinSnap,
         r.storeStateCodeSnap,
-        csvEscape(r.consumerNameSnap),
+        csvText(r.consumerNameSnap),
         r.taxSplitKind,
         rupeesStr(r.taxableValuePaise),
         String(r.tcsRateBpSnap),
