@@ -3,6 +3,8 @@ import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
 import * as ctrl from './ai-catalog-beta.controller.js';
 import { activeImageProvider } from '@/shared/ai-image.js';
+import { env } from '@/config/env.js';
+import { ok } from '@/shared/http/envelope.js';
 import { withGuestQuota } from '@/shared/guest/quota.js';
 import {
   DecisionBody,
@@ -105,6 +107,11 @@ const aiCatalogBetaRoutes: FastifyPluginAsyncZod = async (app) => {
       }
     },
   );
+
+  // What the server wants the app to do. `skipMockupGeneration` is an operator switch (env), not
+  // a user choice: the app routes "create with AI photos" through the copy-only path when set.
+  app.get('/ai-catalog-beta/config', async () =>
+    ok({ skipMockupGeneration: env.RETAILER_SKIP_MOCKUP_GENERATION === 'true' }));
 
   // Copy only: name + descriptions drafted from the photos, no image generation.
   app.post(

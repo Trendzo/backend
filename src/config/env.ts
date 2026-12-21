@@ -26,6 +26,11 @@ const EnvSchema = z
     // real orders/refunds, so a mirror or standby on a copy of prod data sets 'false'.
     BACKGROUND_JOBS_ENABLED: z.enum(['true', 'false']).default('true'),
 
+    // Retailer "create with AI photos": 'true' skips studio-mockup generation and only reads the
+    // retailer's own photos for the product details (no image-generation spend). Server-decided;
+    // the app asks GET /retailer/ai-catalog-beta/config and follows it. Set it on dev/staging.
+    RETAILER_SKIP_MOCKUP_GENERATION: z.enum(['true', 'false']).default('false'),
+
     DATABASE_URL: z.string().url(),
 
     JWT_ACCESS_SECRET: z.string().min(32, 'JWT_ACCESS_SECRET must be at least 32 chars'),
