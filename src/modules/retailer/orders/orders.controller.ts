@@ -8,7 +8,6 @@ import {
   customerIssues,
   deliveryAttempts,
   heldItems,
-  orderItems,
   orderTransitions,
   orders,
   payments,
@@ -18,18 +17,16 @@ import {
   refunds,
   retailerAccounts,
   returns,
-  variants,
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { assertDeliveryOtp } from '@/shared/orders/delivery-otp.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
 import { logTransitionMarker, transitionOrder } from '@/shared/orders/transition.js';
 import { rerouteOrder } from '@/shared/orders/routing.js';
 import { ORDER_PROOF_SECRETS_OMITTED } from '@/shared/orders/proof-secrets.js';
 import { notifyOffersChanged } from '@/shared/orders/offers-bus.js';
 import { arriveOrderAtStore } from '@/shared/orders/arrive-at-store.js';
-import { settleCodPaymentOnDelivery } from '@/shared/payments/settle-cod.js';
+import { completeDelivery } from '@/shared/orders/complete-delivery.js';
 import { recordUndelivered } from '@/shared/orders/undelivered.js';
 import { type OrderStatus, transitionsFrom } from '@/shared/orders/state-machine.js';
 import { closeDoor, extendDoor, openDoor } from '@/shared/orders/door-visit.js';
@@ -448,54 +445,31 @@ export async function pickupHandover(input: {
   }
 
   /**
-   * CONSUME the code before touching stock.
-   *
-   * The stock finalize used to run BEFORE the transitionOrder that would reject a
-   * second call, so two concurrent correct-code submissions decremented `variants.stock`
-   * twice. Nulling the code under a CAS makes the handover single-shot — the same
-   * discipline `handover()` already applied to the agent handoff code.
+   * The code is consumed INSIDE the delivery transaction, under the order lock and a compare-and-
+   * swap on the code itself: two concurrent correct submissions cannot both pass, and a delivery
+   * that fails (state, cash) hands the code back instead of locking the customer out. No
+   * delivery_attempts row: pickups have no courier leg; the transition is the audit.
    */
-  const [consumed] = await db
-    .update(orders)
-    .set({ pickupCode: null, pickupCodeAttempts: 0, pickupCodeLockedUntil: null })
-    .where(and(eq(orders.id, order.id), eq(orders.pickupCode, order.pickupCode)))
-    .returning({ id: orders.id });
-  if (!consumed) {
-    throw new AppError(409, ErrorCode.InvalidState, 'This order has already been collected');
-  }
-
-  // Customer collected the goods — finalize stock exactly like a delivery (no
-  // delivery_attempts row: pickups have no courier leg; the transition is the audit).
-  await db.transaction(async (tx) => {
-    const items = await tx
-      .select({ variantId: orderItems.variantId, qty: orderItems.qty })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, order.id));
-    for (const it of items) {
-      await tx
-        .update(variants)
-        .set({
-          stock: sql`${variants.stock} - ${it.qty}`,
-          reserved: sql`GREATEST(${variants.reserved} - ${it.qty}, 0)`,
-        })
-        .where(eq(variants.id, it.variantId));
-    }
-  });
-  const result = await transitionOrder(db, {
+  const code = order.pickupCode;
+  const result = await completeDelivery(db, {
     orderId: order.id,
-    toStatus: 'delivered',
-    actorType: 'retailer',
-    actorId: input.auth.sub,
+    actor: { type: 'retailer', id: input.auth.sub },
     reason: 'pickup_handover',
     metadata: {
       ...(input.auth.impersonating
         ? { impersonatingAdminSessionId: input.auth.impersonating.sessionId }
         : {}),
     },
-  });
-  // Pay-at-counter: flip the pending COD payment (COUNTER- ref) + codCollectedPaise.
-  await settleCodPaymentOnDelivery(db, { orderId: order.id }).catch((err) => {
-    console.error(`[pickup-handover] settle COD ${order.id}: ${(err as Error).message}`);
+    beforeMove: async (tx) => {
+      const [consumed] = await tx
+        .update(orders)
+        .set({ pickupCode: null, pickupCodeAttempts: 0, pickupCodeLockedUntil: null })
+        .where(and(eq(orders.id, order.id), eq(orders.pickupCode, code)))
+        .returning({ id: orders.id });
+      if (!consumed) {
+        throw new AppError(409, ErrorCode.InvalidState, 'This order has already been collected');
+      }
+    },
   });
   return ok(result);
 }
@@ -617,60 +591,25 @@ export async function markDelivered(input: {
     );
   }
   // Same proof the driver path demands: the consumer's delivery OTP.
-  const otpVerified = assertDeliveryOtp(order, input.body.otp);
+  assertDeliveryOtp(order, input.body.otp);
 
-  const result = await db.transaction(async (tx) => {
-    const items = await tx
-      .select({ variantId: orderItems.variantId, qty: orderItems.qty })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, input.id));
-    for (const it of items) {
-      await tx
-        .update(variants)
-        .set({
-          stock: sql`${variants.stock} - ${it.qty}`,
-          reserved: sql`GREATEST(${variants.reserved} - ${it.qty}, 0)`,
-        })
-        .where(eq(variants.id, it.variantId));
-    }
-
-    const existingAttempts = await tx
-      .select({ attemptNumber: deliveryAttempts.attemptNumber })
-      .from(deliveryAttempts)
-      .where(eq(deliveryAttempts.orderId, input.id));
-    const nextAttempt =
-      existingAttempts.reduce((max, a) => Math.max(max, a.attemptNumber), 0) + 1;
-    await tx.insert(deliveryAttempts).values({
-      id: newId(IdPrefix.DeliveryAttempt),
-      orderId: input.id,
-      deliveryAgentId: null,
-      attemptNumber: nextAttempt,
-      outcome: 'delivered',
-      notes: input.body.note ?? null,
-      proofPhotos: input.body.proofPhotoUrl ? [input.body.proofPhotoUrl] : [],
-    });
-    return { nextAttempt };
-  });
-
-  const transition = await transitionOrder(db, {
+  // Same unit of work as the driver path: move + COD settlement + stock + proof-of-delivery row.
+  // The store collects exactly the amount due (its cash is netted off its payout), so no amount
+  // is accepted from this route.
+  const transition = await completeDelivery(db, {
     orderId: input.id,
-    toStatus: 'delivered',
-    actorType: 'retailer',
-    actorId: input.auth.sub,
+    actor: { type: 'retailer', id: input.auth.sub },
     reason: 'delivery_confirmed',
+    attempt: {
+      deliveryAgentId: null,
+      note: input.body.note ?? null,
+      proofPhotos: input.body.proofPhotoUrl ? [input.body.proofPhotoUrl] : [],
+    },
     metadata: {
-      attemptNumber: result.nextAttempt,
-      // false only for legacy orders minted before delivery OTPs existed — recorded so
-      // an audit can find the handovers that carry no cryptographic proof.
-      otpVerified,
       ...(input.auth.impersonating
         ? { impersonatingAdminSessionId: input.auth.impersonating.sessionId }
         : {}),
     },
-  });
-  // Cash collected at the door: flip pending COD payment + record codCollectedPaise.
-  await settleCodPaymentOnDelivery(db, { orderId: input.id }).catch((err) => {
-    console.error(`[retailer-deliver] settle COD ${input.id}: ${(err as Error).message}`);
   });
   return ok(transition);
 }

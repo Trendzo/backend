@@ -45,6 +45,8 @@ import {
   variants,
 } from '@/db/schema/index.js';
 import { signAccessToken } from '@/shared/auth/jwt.js';
+import { captureGatewayPayment, signedWebhook } from './helpers/money-kit.js';
+import { testGateway } from './support/test-gateway.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { computeDriverCashTotals } from '@/shared/driver-cash/balance.js';
 import { openReturn } from '@/shared/returns/open-return.js';
@@ -105,35 +107,25 @@ async function orderRow(id: string) {
 async function placeOrder(opts: {
   deliveryMethod: 'express' | 'standard' | 'pickup' | 'try_and_buy';
   paymentMethod: 'upi' | 'cod';
-  paymentOutcome?: 'succeeded' | 'failed' | 'pending';
+  /** Leave the UPI payment awaiting the gateway (the order stays 'pending'), like Razorpay before capture. */
+  awaitingPayment?: boolean;
   applyWallet?: boolean;
 }) {
   const isPickup = opts.deliveryMethod === 'pickup';
-
-  // Consumer checkout no longer accepts `paymentOutcome` — the server alone decides
-  // whether money arrived, so a client cannot post itself a settled (or a pending)
-  // payment. Tests that need a specific outcome go through the admin simulation
-  // endpoint, which is the one surface where declaring one is legitimate.
-  if (opts.paymentOutcome) {
-    const admin = await app.inject({
-      method: 'POST',
-      url: '/api/v1/admin/test-orders',
-      headers: auth(adminToken),
-      payload: {
-        storeId,
-        consumerId,
-        items: [{ variantId, qty: 1 }],
-        deliveryMethod: opts.deliveryMethod,
-        paymentMethod: opts.paymentMethod,
-        paymentOutcome: opts.paymentOutcome,
-        ...(isPickup ? {} : { addressId }),
-        ...(opts.applyWallet !== undefined ? { applyWallet: opts.applyWallet } : {}),
-      },
-    });
-    expect(admin.statusCode).toBe(200);
-    return data(admin) as { orderId: string; status: string };
+  const placed = await checkoutOnce(opts, isPickup);
+  // A card/UPI order is born pending, like Razorpay before its capture. The customer's payment
+  // arrives through the same settle path the webhook and verify endpoint use, unless withheld.
+  if (opts.paymentMethod === 'upi' && !opts.awaitingPayment) {
+    await captureGatewayPayment(placed.orderId);
+    return { orderId: placed.orderId, status: (await orderRow(placed.orderId)).status };
   }
+  return placed;
+}
 
+async function checkoutOnce(
+  opts: { deliveryMethod: string; paymentMethod: string; applyWallet?: boolean },
+  isPickup: boolean,
+) {
   const res = await app.inject({
     method: 'POST',
     url: '/api/v1/consumer/checkout',
@@ -181,6 +173,11 @@ const driverPost = (token: string, path: string, payload?: unknown) =>
     headers: auth(token),
     ...(payload !== undefined ? { payload } : { payload: {} }),
   });
+
+/** The real codes the consumer would read out. There is no QA code: tests read the stored one. */
+const otpOf = async (orderId: string) => (await orderRow(orderId)).deliveryOtp!;
+const collectOtpOf = async (taskId: string) =>
+  (await db.query.reversePickups.findFirst({ where: eq(reversePickups.id, taskId) }))!.collectOtp;
 
 /** accept → pack, then a driver claims the offer and the store verifies the code. */
 async function packAndPickUp(orderId: string) {
@@ -391,7 +388,7 @@ describe('WS1 — cancellation refunds', () => {
     });
     expect(disb).toHaveLength(1);
     expect(disb[0]!.destination).toBe('original_tender');
-    expect(disb[0]!.gatewayRef).toMatch(/^REFUND-TEST-/);
+    expect(disb[0]!.gatewayRef).toMatch(/^rfnd_/);
 
     // second cancel → 409; refund helper re-run → null (idempotent base)
     const again = await app.inject({
@@ -460,7 +457,6 @@ describe('WS1 — COD payment truth', () => {
     const { orderId, status } = await placeOrder({
       deliveryMethod: 'standard',
       paymentMethod: 'cod',
-      paymentOutcome: 'succeeded', // must be ignored for COD
     });
     expect(status).toBe('routing');
     let pay = await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) });
@@ -469,7 +465,7 @@ describe('WS1 — COD payment truth', () => {
 
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
-    const deliver = await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: '1111' });
+    const deliver = await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: await otpOf(orderId) });
     expect(deliver.statusCode).toBe(200);
 
     const order = await orderRow(orderId);
@@ -543,12 +539,16 @@ describe('WS1 — door-return refund on arrival', () => {
     const { orderId } = await placeOrder({ deliveryMethod: 'try_and_buy', paymentMethod: 'upi' });
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
-    // OTP now proves handover at door/open (start of the window). No OTP → 403.
+    // OTP now proves handover at door/open (start of the window). No OTP → 403, and the old
+    // QA code is no longer a substitute.
     expect(
       (await driverPost(driverToken, `/deliveries/${orderId}/door/open`)).statusCode,
     ).toBe(403);
     expect(
       (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: '1111' })).statusCode,
+    ).toBe(403);
+    expect(
+      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     // Explicit all-at-once close still works (no OTP here anymore).
@@ -592,7 +592,7 @@ describe('WS1 — standard return restock', () => {
     expect((await retailerPost(`/${orderId}/pack`)).statusCode).toBe(200);
     expect((await retailerPost(`/${orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' })).statusCode).toBe(200);
     expect((await retailerPost(`/${orderId}/depart`)).statusCode).toBe(200);
-    expect((await retailerPost(`/${orderId}/mark-delivered`, { otp: '1111' })).statusCode).toBe(200);
+    expect((await retailerPost(`/${orderId}/mark-delivered`, { otp: await otpOf(orderId) })).statusCode).toBe(200);
     const afterDeliver = await variantRow();
 
     const open = await app.inject({
@@ -657,7 +657,7 @@ describe('WS2 — sweeps', () => {
     await retailerPost(`/${a.orderId}/pack`);
     await retailerPost(`/${a.orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' });
     await retailerPost(`/${a.orderId}/depart`);
-    await retailerPost(`/${a.orderId}/mark-delivered`, { otp: '1111' });
+    await retailerPost(`/${a.orderId}/mark-delivered`, { otp: await otpOf(a.orderId) });
     await db
       .update(orders)
       .set({ deliveredAt: new Date(Date.now() - 8 * 86_400_000) })
@@ -669,7 +669,7 @@ describe('WS2 — sweeps', () => {
     await retailerPost(`/${b.orderId}/pack`);
     await retailerPost(`/${b.orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' });
     await retailerPost(`/${b.orderId}/depart`);
-    await retailerPost(`/${b.orderId}/mark-delivered`, { otp: '1111' });
+    await retailerPost(`/${b.orderId}/mark-delivered`, { otp: await otpOf(b.orderId) });
     const bItem = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, b.orderId) });
     await app.inject({
       method: 'POST',
@@ -693,7 +693,7 @@ describe('WS2 — sweeps', () => {
     const stale = await placeOrder({
       deliveryMethod: 'standard',
       paymentMethod: 'upi',
-      paymentOutcome: 'pending',
+      awaitingPayment: true,
     });
     expect(stale.status).toBe('pending');
     await db
@@ -724,7 +724,7 @@ describe('WS2 — sweeps', () => {
     await retailerPost(`/${orderId}/pack`);
     await retailerPost(`/${orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' });
     await retailerPost(`/${orderId}/depart`);
-    await retailerPost(`/${orderId}/mark-delivered`, { otp: '1111' });
+    await retailerPost(`/${orderId}/mark-delivered`, { otp: await otpOf(orderId) });
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     const open = await app.inject({
       method: 'POST',
@@ -763,7 +763,7 @@ describe('WS2 — sweeps', () => {
     await retailerPost(`/${orderId}/pack`);
     await retailerPost(`/${orderId}/handover`, { agentName: 'Ext', agentPhone: '+911111111111' });
     await retailerPost(`/${orderId}/depart`);
-    await retailerPost(`/${orderId}/mark-delivered`, { otp: '1111' });
+    await retailerPost(`/${orderId}/mark-delivered`, { otp: await otpOf(orderId) });
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     const rid = newId(IdPrefix.Return);
     await db.insert(returns).values({
@@ -870,7 +870,7 @@ describe('WS3 — reverse pickup', () => {
     await packAndPickUp(rpOrderId);
     expect((await driverPost(driverToken, `/deliveries/${rpOrderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${rpOrderId}/deliver`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${rpOrderId}/deliver`, { otp: await otpOf(rpOrderId) })).statusCode,
     ).toBe(200);
 
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, rpOrderId) });
@@ -920,7 +920,7 @@ describe('WS3 — reverse pickup', () => {
     const winnerToken = task!.assignedDriverId === driverId ? driverToken : driver2Token;
 
     const collect = await driverPost(winnerToken, `/reverse-pickups/${rpTaskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(rpTaskId),
       photos: ['https://example.com/proof.jpg'],
     });
     expect(collect.statusCode).toBe(200);
@@ -975,7 +975,7 @@ describe('WS4 — COD cash refund rail', () => {
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const pay = await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) });
     expect(pay!.status).toBe('succeeded');
@@ -1010,16 +1010,24 @@ describe('WS4 — COD cash refund rail', () => {
 
     expect((await driverPost(driver3Token, `/reverse-pickups/${taskId}/accept`)).statusCode).toBe(200);
 
+    // The old QA code is not a way in: the stored collect OTP is the only proof.
+    const qaCode = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
+      otp: '1111',
+      photos: ['https://example.com/a.jpg'],
+      cashHandedPaise: due,
+    });
+    expect(qaCode.statusCode).toBe(403);
+
     // Omitting the amount is refused — the driver must consciously hand the money over.
     const noCash = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(taskId),
       photos: ['https://example.com/a.jpg'],
     });
     expect(noCash.statusCode).toBe(422);
 
     // A driver-chosen figure is refused too: that would be a skimming surface.
     const wrongCash = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(taskId),
       photos: ['https://example.com/a.jpg'],
       cashHandedPaise: due - 100,
     });
@@ -1034,7 +1042,7 @@ describe('WS4 — COD cash refund rail', () => {
     ).toBeFalsy();
 
     const okCollect = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(taskId),
       photos: ['https://example.com/a.jpg'],
       cashHandedPaise: due,
     });
@@ -1061,7 +1069,7 @@ describe('WS4 — COD cash refund rail', () => {
 
     // A replayed collect cannot pay twice.
     const replay = await driverPost(driver3Token, `/reverse-pickups/${taskId}/collect`, {
-      otp: '1111',
+      otp: await collectOtpOf(taskId),
       photos: ['https://example.com/a.jpg'],
       cashHandedPaise: due,
     });
@@ -1283,7 +1291,7 @@ describe('WS5 — returns cannot double-refund, and cannot silently strand', () 
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     return { orderId, orderItemId: item!.id };
@@ -1371,7 +1379,7 @@ describe('WS5 — returns cannot double-refund, and cannot silently strand', () 
     expect(
       (
         await driverPost(driver2Token, `/reverse-pickups/${taskId}/collect`, {
-          otp: '1111',
+          otp: await collectOtpOf(taskId),
           photos: ['https://example.com/b.jpg'],
         })
       ).statusCode,
@@ -1402,7 +1410,7 @@ describe('WS5 — returns cannot double-refund, and cannot silently strand', () 
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const items = await db.query.orderItems.findMany({ where: eq(orderItems.orderId, orderId) });
     const close = await driverPost(driverToken, `/deliveries/${orderId}/door/close`, {
@@ -1532,7 +1540,11 @@ describe('group checkout — one cart, N stores, one group', () => {
     firstGroupId = body.groupId;
     expect(body.orders).toHaveLength(2);
     expect(new Set(body.orders.map((o) => o.storeId))).toEqual(new Set([storeId, store2Id]));
-    expect(body.orders.every((o) => o.status === 'routing')).toBe(true);
+    // Born pending: one Checkout pays the whole cart, and nothing routes until it is captured.
+    expect(body.orders.every((o) => o.status === 'pending')).toBe(true);
+    const gwOrder = (await db.query.payments.findFirst({ where: eq(payments.orderId, body.orders[0]!.orderId) }))!.gatewayOrderId!;
+    await settleGatewayCapture(db, { gatewayOrderId: gwOrder, payment: testGateway.capture({ gatewayOrderId: gwOrder }) });
+    for (const o of body.orders) expect((await orderRow(o.orderId)).status).toBe('routing');
     expect(body.alreadyExisted).toBe(false);
     expect(body.combinedTotalPaise).toBe(
       body.orders.reduce((s, o) => s + o.pricing.totalPaise, 0),
@@ -1582,8 +1594,9 @@ describe('group checkout — one cart, N stores, one group', () => {
 
     // Reservation restored regardless of which bucket placed first.
     expect((await variantRow()).reserved).toBe(before.reserved);
-    // Every child that DID place under this key was compensated to 'cancelled'
-    // (and its cancellation refund exists for the prepaid tender).
+    // Every child that DID place under this key was compensated to 'cancelled'. Nothing was
+    // captured yet (the cart is paid once, after the whole group places), so there is no money
+    // to refund — and none is invented.
     for (const sid of [storeId, store2Id]) {
       const child = await db.query.orders.findFirst({
         where: eq(orders.idempotencyKey, `${failKey}#${sid}`),
@@ -1591,7 +1604,7 @@ describe('group checkout — one cart, N stores, one group', () => {
       if (!child) continue; // this bucket never placed — fine
       expect(child.status).toBe('cancelled');
       const refund = await db.query.refunds.findFirst({ where: eq(refunds.orderId, child.id) });
-      expect(refund).toBeTruthy();
+      expect(refund).toBeUndefined();
     }
   });
 
@@ -1823,19 +1836,13 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     const { orderId, status } = await placeOrder({
       deliveryMethod: 'standard',
       paymentMethod: 'upi',
-      paymentOutcome: 'pending', // simulates the two-phase "awaiting Checkout" state
+      awaitingPayment: true, // the two-phase "awaiting Checkout" state
     });
     expect(status).toBe('pending');
-    const gwOrder = `order_test_${Date.now()}`;
-    await db
-      .update(payments)
-      .set({ gatewayOrderId: gwOrder })
-      .where(eq(payments.orderId, orderId));
+    const gwOrder = (await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) }))!.gatewayOrderId!;
+    const captured = testGateway.capture({ gatewayOrderId: gwOrder, id: 'pay_testCapture1' });
 
-    const r1 = await settleGatewayCapture(db, {
-      gatewayOrderId: gwOrder,
-      razorpayPaymentId: 'pay_testCapture1',
-    });
+    const r1 = await settleGatewayCapture(db, { gatewayOrderId: gwOrder, payment: captured });
     expect(r1.settledOrderIds).toEqual([orderId]);
     const o = await orderRow(orderId);
     expect(o.status).toBe('routing');
@@ -1845,10 +1852,7 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     expect(pay!.gatewayRef).toBe('pay_testCapture1');
 
     // Webhook replay / verify race — converges, no duplicate transitions.
-    const r2 = await settleGatewayCapture(db, {
-      gatewayOrderId: gwOrder,
-      razorpayPaymentId: 'pay_testCapture1',
-    });
+    const r2 = await settleGatewayCapture(db, { gatewayOrderId: gwOrder, payment: captured });
     expect(r2.alreadySettled).toBe(true);
     expect((await orderRow(orderId)).status).toBe('routing');
 
@@ -1864,13 +1868,9 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     const { orderId } = await placeOrder({
       deliveryMethod: 'standard',
       paymentMethod: 'upi',
-      paymentOutcome: 'pending',
+      awaitingPayment: true,
     });
-    const gwOrder = `order_testfail_${Date.now()}`;
-    await db
-      .update(payments)
-      .set({ gatewayOrderId: gwOrder })
-      .where(eq(payments.orderId, orderId));
+    const gwOrder = (await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) }))!.gatewayOrderId!;
 
     const f = await failGatewayCheckout(db, { gatewayOrderId: gwOrder });
     expect(f.failedOrderIds).toEqual([orderId]);
@@ -1895,7 +1895,7 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     // failed (no flip) but the ORDER recovers payment_failed→pending→routing.
     await settleGatewayCapture(db, {
       gatewayOrderId: gwOrder,
-      razorpayPaymentId: 'pay_lateCapture',
+      payment: testGateway.capture({ gatewayOrderId: gwOrder, id: 'pay_lateCapture' }),
     });
     expect((await orderRow(orderId)).status).toBe('routing');
 
@@ -1924,30 +1924,21 @@ describe('gateway settle/fail — pending checkout lifecycle', () => {
     });
     expect(res.statusCode).toBe(200);
     const body = data(res) as { groupId: string; orders: Array<{ orderId: string }> };
-    const gwOrder = `order_grp_${Date.now()}`;
-    // Drive the group back to the awaiting-Checkout state. Group checkout takes no
-    // `paymentOutcome` from the caller any more, and with no Razorpay keys in test
-    // the mock gateway settles it immediately — so rewind both the payments and the
-    // orders here to reproduce what a live two-phase group looks like.
-    for (const child of body.orders) {
-      await db
-        .update(payments)
-        .set({ gatewayOrderId: gwOrder, status: 'pending', settledAt: null })
-        .where(eq(payments.orderId, child.orderId));
-      await db
-        .update(orders)
-        .set({ status: 'pending' })
-        .where(eq(orders.id, child.orderId));
-    }
+    // Group checkout mints ONE gateway order across the children; the customer pays it once.
+    const gwOrder = (await db.query.payments.findFirst({ where: eq(payments.orderId, body.orders[0]!.orderId) }))!.gatewayOrderId!;
+    const groupPayment = testGateway.capture({ gatewayOrderId: gwOrder, id: 'pay_webhook1' });
 
     const hook = await app.inject({
       method: 'POST',
       url: '/api/v1/webhooks/razorpay',
-      headers: { 'content-type': 'application/json', 'x-razorpay-signature': 'skipped-in-dev' },
-      payload: {
+      ...signedWebhook({
         event: 'payment.captured',
-        payload: { payment: { entity: { id: 'pay_webhook1', order_id: gwOrder } } },
-      },
+        payload: {
+          payment: {
+            entity: { id: 'pay_webhook1', order_id: gwOrder, amount: groupPayment.amountPaise, currency: 'INR', status: 'captured' },
+          },
+        },
+      }),
     });
     expect(hook.statusCode).toBe(200);
     for (const child of body.orders) {
@@ -1998,11 +1989,10 @@ describe('razorpay webhook — refund.failed rolls the refund back', () => {
     const hook = await app.inject({
       method: 'POST',
       url: '/api/v1/webhooks/razorpay',
-      headers: { 'content-type': 'application/json', 'x-razorpay-signature': 'skipped-in-dev' },
-      payload: {
+      ...signedWebhook({
         event: 'refund.failed',
         payload: { refund: { entity: { id: gatewayRefundId, status: 'failed' } } },
-      },
+      }),
     });
     expect(hook.statusCode).toBe(200);
 
@@ -2047,11 +2037,10 @@ describe('razorpay webhook — refund.failed rolls the refund back', () => {
       app.inject({
         method: 'POST',
         url: '/api/v1/webhooks/razorpay',
-        headers: { 'content-type': 'application/json', 'x-razorpay-signature': 'skipped-in-dev' },
-        payload: {
+        ...signedWebhook({
           event: 'refund.failed',
           payload: { refund: { entity: { id: gatewayRefundId, status: 'failed' } } },
-        },
+        }),
       });
 
     expect((await fire()).statusCode).toBe(200);
@@ -2275,7 +2264,7 @@ describe('WS-door — customer-driven try-on decisions', () => {
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
     expect(
-      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: '1111' })).statusCode,
+      (await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: await otpOf(orderId) })).statusCode,
     ).toBe(200);
     const item = await db.query.orderItems.findFirst({ where: eq(orderItems.orderId, orderId) });
     return { orderId, itemId: item!.id };
@@ -2393,8 +2382,18 @@ describe('WS-door — customer-driven try-on decisions', () => {
     const { orderId } = await placeOrder({ deliveryMethod: 'standard', paymentMethod: 'upi' });
     await packAndPickUp(orderId);
     expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
-    const open = await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: '1111' });
+    const open = await driverPost(driverToken, `/deliveries/${orderId}/door/open`, { otp: await otpOf(orderId) });
     expect(open.statusCode).toBe(409); // only try_and_buy has a try-on window
+  });
+
+  it('a driver cannot complete a delivery with the retired QA code or on an order with no OTP', async () => {
+    const { orderId } = await placeOrder({ deliveryMethod: 'standard', paymentMethod: 'upi' });
+    await packAndPickUp(orderId);
+    expect((await driverPost(driverToken, `/deliveries/${orderId}/depart`)).statusCode).toBe(200);
+    expect((await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: '1111' })).statusCode).toBe(403);
+    await db.update(orders).set({ deliveryOtp: null }).where(eq(orders.id, orderId));
+    expect((await driverPost(driverToken, `/deliveries/${orderId}/deliver`, { otp: 'anything' })).statusCode).toBe(403);
+    expect((await orderRow(orderId)).status).toBe('out_for_delivery');
   });
 
   it('the expiry sweep closes an untouched window to delivered AND pays the driver', async () => {

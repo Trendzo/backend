@@ -74,6 +74,7 @@ import retailerMediaRoutes from '@/modules/retailer/media/media.routes.js';
 import retailerInvoicingRoutes from '@/modules/retailer/invoicing/invoicing.routes.js';
 import retailerSettlementRoutes from '@/modules/retailer/settlement/settlement.routes.js';
 import adminSettlementRoutes from '@/modules/admin/settlement/settlement.routes.js';
+import adminOrderMoneyRepairRoutes from '@/modules/admin/order-money-repair/order-money-repair.routes.js';
 import adminFeesRoutes from '@/modules/admin/fees/fees.routes.js';
 import retailerFeesRoutes from '@/modules/retailer/fees/fees.routes.js';
 import retailerEarlyDisbursementRoutes from '@/modules/retailer/early-disbursement/early-disbursement.routes.js';
@@ -81,6 +82,7 @@ import adminEarlyDisbursementRoutes from '@/modules/admin/early-disbursement/ear
 import adminInvoicingRoutes from '@/modules/admin/invoicing/invoicing.routes.js';
 import adminWalletRoutes from '@/modules/admin/wallet/wallet.routes.js';
 import adminPostPayoutRecoveryRoutes from '@/modules/admin/recovery/recovery.routes.js';
+import adminMoneyApprovalsRoutes from '@/modules/admin/money-approvals/money-approvals.routes.js';
 import adminPayoutHoldsRoutes from '@/modules/admin/payout-holds/payout-holds.routes.js';
 import adminPayoutAdjustmentsRoutes from '@/modules/admin/payout-adjustments/payout-adjustments.routes.js';
 import retailerReportsRoutes from '@/modules/retailer/reports/reports.routes.js';
@@ -346,6 +348,7 @@ export function buildApp() {
       // §18 Settlement
       await api.register(retailerSettlementRoutes, { prefix: '/retailer' });
       await api.register(adminSettlementRoutes, { prefix: '/admin' });
+      await api.register(adminOrderMoneyRepairRoutes, { prefix: '/admin' });
       // §12 Fees
       await api.register(adminFeesRoutes, { prefix: '/admin' });
       await api.register(retailerFeesRoutes, { prefix: '/retailer' });
@@ -359,6 +362,7 @@ export function buildApp() {
       // §16 Post-Payout Recovery
       await api.register(adminPostPayoutRecoveryRoutes, { prefix: '/admin' });
       await api.register(adminPayoutHoldsRoutes, { prefix: '/admin' });
+      await api.register(adminMoneyApprovalsRoutes, { prefix: '/admin' });
       await api.register(adminPayoutAdjustmentsRoutes, { prefix: '/admin' });
       // §7 AI Catalog
       await api.register(retailerAiCatalogRoutes, { prefix: '/retailer' });

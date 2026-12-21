@@ -173,12 +173,6 @@ export const PLATFORM_CONFIG_DEFAULTS: readonly ConfigRow[] = [
 
   // Lifecycle sweeps (shared/orders/lifecycle-sweeps.ts)
   {
-    key: 'order_close_after_days',
-    value: 7,
-    description:
-      'Auto-close delivered orders after this many days; keep >= the return window (open-return.ts RETURN_WINDOW_DAYS)',
-  },
-  {
     key: 'payment_abandon_minutes',
     value: 30,
     description: 'Cancel non-COD orders still pending payment after this long',

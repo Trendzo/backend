@@ -47,17 +47,12 @@ import {
   bumpVoucherCodeCounter,
 } from '@/modules/admin/promotions/redemption-counter.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
-import {
-  createRazorpayOrder,
-  isRazorpayActive,
-  razorpayKeyId,
-} from '@/shared/payments/razorpay.js';
+import { gatewayCheckoutBlock, mintGatewayCheckout, type GatewayCheckoutBlock } from '@/shared/payments/checkout-order.js';
 import { cancelOrder } from './cancel.js';
 import { computeCartQuote } from './compute-cart-quote.js';
 import type { RejectedCode } from './compute-quote.js';
 import {
   placeOrder,
-  type GatewayCheckoutBlock,
   type PlaceOrderInput,
   type PlaceOrderResult,
 } from './place-order.js';
@@ -68,8 +63,6 @@ export type PlaceGroupOrderInput = {
   items: Array<{ variantId: string; qty: number }>;
   deliveryMethod: PlaceOrderInput['deliveryMethod'];
   paymentMethod: PlaceOrderInput['paymentMethod'];
-  /** Admin test surface only — see PlaceOrderInput. Consumer checkout omits it. */
-  paymentOutcome?: PlaceOrderInput['paymentOutcome'];
   addressId?: string | undefined;
   applyWallet?: boolean | undefined;
   /** Cart-level codes — resolved once against the WHOLE cart and split across children. */
@@ -305,7 +298,6 @@ export async function placeGroupOrder(
         items: buckets.get(storeId)!,
         deliveryMethod: input.deliveryMethod,
         paymentMethod: input.paymentMethod,
-        paymentOutcome: input.paymentOutcome,
         idempotencyKey: childKey(input.idempotencyKey, storeId),
         placedByActorType: input.placedByActorType,
         placedByActorId: input.placedByActorId,
@@ -380,7 +372,6 @@ export async function placeGroupOrder(
   //    order reuses it (the client can reopen the same Checkout).
   let paymentBlock: GatewayCheckoutBlock | undefined;
   const gatewayEligible =
-    isRazorpayActive() &&
     input.placedByActorType === 'consumer' &&
     (input.paymentMethod === 'upi' || input.paymentMethod === 'card');
   if (gatewayEligible) {
@@ -400,24 +391,18 @@ export async function placeGroupOrder(
           : null;
       let gatewayOrderId = sharedExisting;
       if (!gatewayOrderId) {
-        const rzpOrder = await createRazorpayOrder({
+        const minted = await mintGatewayCheckout({
           amountPaise: chargePaise,
           receipt: groupId,
           notes: { groupId },
         });
-        gatewayOrderId = rzpOrder.id;
+        gatewayOrderId = minted.gatewayOrderId;
         await database
           .update(payments)
           .set({ gatewayOrderId })
           .where(inArray(payments.id, pendingRows.map((r) => r.id)));
       }
-      paymentBlock = {
-        gateway: 'razorpay',
-        keyId: razorpayKeyId(),
-        gatewayOrderId,
-        amountPaise: chargePaise,
-        currency: 'INR',
-      };
+      paymentBlock = gatewayCheckoutBlock(gatewayOrderId, chargePaise);
     }
   }
 

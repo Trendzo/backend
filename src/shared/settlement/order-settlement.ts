@@ -1,0 +1,188 @@
+/**
+ * The one definition of what a single order settles to.
+ *
+ * Payout runs, the admin preview, the retailer "upcoming" screen, statements and
+ * post-payout recoveries all read this function, so they cannot disagree. It used to exist
+ * three times (payout-math, the retailer earnings screen, statement TCS), each slightly
+ * different.
+ *
+ * The retailer is entitled to what it sold, not to what the customer paid:
+ *
+ *   net = gross                      the order's grand total (what the customer was charged)
+ *       − feesWithheld               delivery + handling + convenience: platform revenue
+ *       − returnedItems              customer-paid value of items that came back (no sale)
+ *       + reimbursement              discounts the PLATFORM funded on the items that were kept
+ *       − storeCashHeld              cash the store itself collected (it already has it)
+ *       − commission − commissionTax − tcs
+ *       − refunds                    refunds that are not returns (goodwill / issue refunds)
+ *
+ * Commission base = kept item subtotal − retailer-funded discounts (a platform-funded discount
+ * does not reduce it). TCS base = taxable value of the kept items, i.e. net of returns.
+ * Orders placed under money rules 1 (before promotion funding existed) treat every discount as
+ * platform-funded, so one formula serves both eras and only the funding split differs.
+ *
+ * Everything here is integer paise. Nothing is read from the clock or the database: the
+ * caller supplies a fully loaded `SettlementOrder`.
+ */
+import { allocateProportional } from '@/shared/money/allocate.js';
+
+export type SettlementLine = {
+  lineSubtotalPaise: number;
+  /** Sum of the four per-line discount allocations (retailer promo, platform promo, coupon, points). */
+  discountAllocPaise: number;
+  gstAllocPaise: number;
+  /** False when the customer did not keep the item (returned, refused, cancelled, refunded). */
+  sold: boolean;
+};
+
+export type SettlementOrder = {
+  itemsSubtotalPaise: number;
+  retailerPromoPaise: number;
+  platformPromoPaise: number;
+  couponPaise: number;
+  pointsRedeemedPaise: number;
+  taxPaise: number;
+  deliveryFeePaise: number;
+  handlingFeePaise: number;
+  convenienceFeePaise: number;
+  grandTotalPaise: number;
+  moneyRulesVersion: number;
+  retailerFundedDiscountPaise: number;
+  platformFeeBpSnap: number;
+  /** Admin per-order commission override (absolute paise). 0 = none. */
+  platformFeeOverridePaise: number;
+  tcsRateBpSnap: number;
+  /** Cash collected at COD delivery/pickup that the STORE holds (not a driver). 0 otherwise. */
+  storeCashHeldPaise: number;
+  lines: SettlementLine[];
+  /** Succeeded refunds on this order that are not tied to returned items. */
+  nonReturnRefundsPaise: number;
+};
+
+export type SettlementRules = {
+  /** GST on the platform's commission, basis points (config `gst_rate_bp`). */
+  commissionGstRateBp: number;
+};
+
+export type OrderSettlement = {
+  grossPaise: number;
+  feesWithheldPaise: number;
+  returnedItemsPaise: number;
+  reimbursementPaise: number;
+  storeCashHeldPaise: number;
+  commissionPaise: number;
+  commissionTaxPaise: number;
+  tcsPaise: number;
+  refundsPaise: number;
+  netPaise: number;
+};
+
+const sum = (xs: readonly number[]) => xs.reduce((a, x) => a + x, 0);
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+/** floor(amount × bp / 10000) without leaving integer range for large amounts. */
+const bpOf = (amountPaise: number, bp: number) => Number((BigInt(amountPaise) * BigInt(bp)) / 10_000n);
+
+export function computeOrderSettlement(order: SettlementOrder, rules: SettlementRules): OrderSettlement {
+  const discountTotal =
+    order.retailerPromoPaise + order.platformPromoPaise + order.couponPaise + order.pointsRedeemedPaise;
+
+  // Retailer-funded part of the discount (0 under rules 1: everything is reimbursed).
+  const retailerFunded =
+    order.moneyRulesVersion >= 2 ? clamp(order.retailerFundedDiscountPaise, 0, discountTotal) : 0;
+
+  // Spread the retailer-funded discount over the lines by value so a partial return takes its
+  // fair share of it back (largest remainder: the shares add up exactly).
+  const lineValues = order.lines.map((l) => l.lineSubtotalPaise);
+  const fundedByLine =
+    retailerFunded > 0 && sum(lineValues) > 0
+      ? allocateProportional(retailerFunded, lineValues)
+      : lineValues.map(() => 0);
+
+  let itemsReturned = 0;
+  let discountReturned = 0;
+  let gstReturned = 0;
+  let retailerFundedReturned = 0;
+  order.lines.forEach((line, i) => {
+    if (line.sold) return;
+    itemsReturned += line.lineSubtotalPaise;
+    discountReturned += line.discountAllocPaise;
+    gstReturned += line.gstAllocPaise;
+    retailerFundedReturned += fundedByLine[i] ?? 0;
+  });
+
+  const itemsKept = Math.max(0, order.itemsSubtotalPaise - itemsReturned);
+  const discountKept = clamp(discountTotal - discountReturned, 0, discountTotal);
+  const retailerFundedKept = clamp(retailerFunded - retailerFundedReturned, 0, discountKept);
+  const platformFundedKept = discountKept - retailerFundedKept;
+
+  const feesWithheld = order.deliveryFeePaise + order.handlingFeePaise + order.convenienceFeePaise;
+  const returnedItems = clamp(
+    itemsReturned - discountReturned + gstReturned,
+    0,
+    Math.max(0, order.grandTotalPaise - feesWithheld),
+  );
+
+  const commissionBase = Math.max(0, itemsKept - retailerFundedKept);
+  const commission =
+    order.platformFeeOverridePaise > 0
+      ? Math.min(order.platformFeeOverridePaise, commissionBase)
+      : bpOf(commissionBase, order.platformFeeBpSnap);
+  // Half-up so a one-paise commission still carries its tax; the payout sums these rows.
+  const commissionTax = Number(
+    (BigInt(commission) * BigInt(rules.commissionGstRateBp) + 5_000n) / 10_000n,
+  );
+  const tcsBase = Math.max(0, itemsKept - discountKept);
+  const tcs = bpOf(tcsBase, order.tcsRateBpSnap);
+
+  const gross = order.grandTotalPaise;
+  const net =
+    gross -
+    feesWithheld -
+    returnedItems +
+    platformFundedKept -
+    order.storeCashHeldPaise -
+    commission -
+    commissionTax -
+    tcs -
+    order.nonReturnRefundsPaise;
+
+  return {
+    grossPaise: gross,
+    feesWithheldPaise: feesWithheld,
+    returnedItemsPaise: returnedItems,
+    reimbursementPaise: platformFundedKept,
+    storeCashHeldPaise: order.storeCashHeldPaise,
+    commissionPaise: commission,
+    commissionTaxPaise: commissionTax,
+    tcsPaise: tcs,
+    refundsPaise: order.nonReturnRefundsPaise,
+    netPaise: net,
+  };
+}
+
+export const ZERO_SETTLEMENT: OrderSettlement = {
+  grossPaise: 0,
+  feesWithheldPaise: 0,
+  returnedItemsPaise: 0,
+  reimbursementPaise: 0,
+  storeCashHeldPaise: 0,
+  commissionPaise: 0,
+  commissionTaxPaise: 0,
+  tcsPaise: 0,
+  refundsPaise: 0,
+  netPaise: 0,
+};
+
+/** Σ of order settlements, in bigint (a store's cycle can pass the 32-bit range). */
+export type SettlementTotals = { [K in keyof OrderSettlement]: bigint };
+
+export function sumSettlements(rows: readonly OrderSettlement[]): SettlementTotals {
+  const total = Object.fromEntries(
+    (Object.keys(ZERO_SETTLEMENT) as Array<keyof OrderSettlement>).map((k) => [k, 0n]),
+  ) as SettlementTotals;
+  for (const row of rows) {
+    for (const k of Object.keys(total) as Array<keyof OrderSettlement>) total[k] += BigInt(row[k]);
+  }
+  return total;
+}

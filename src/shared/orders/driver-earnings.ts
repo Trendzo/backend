@@ -6,14 +6,14 @@
  * retry) never double-pays, and both legs can coexist on one orderId.
  */
 import { eq } from 'drizzle-orm';
-import type { db as Db } from '@/db/client.js';
+import type { DbOrTx } from '@/shared/db/executor.js';
 import { driverEarnings, platformConfig } from '@/db/schema/index.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 
 type DeliveryMethod = 'express' | 'standard' | 'pickup' | 'try_and_buy' | 'reverse_pickup';
 
 export async function recordDriverEarnings(
-  database: typeof Db,
+  database: DbOrTx,
   input: {
     orderId: string;
     driverId: string;

@@ -13,16 +13,20 @@ export default defineConfig({
   plugins: [tsconfigPaths()],
   test: {
     globalSetup: ['./test/global-setup.ts'],
+    // Injects the stand-in gateway + money simulation (never present in the runtime app).
+    setupFiles: ['./test/setup.ts'],
     // Set before any worker loads config/env.ts; dotenv won't override an existing value,
     // so this points the app at the local test DB instead of the Neon URL in .env.
     env: {
       DATABASE_URL: 'postgresql://test:test@localhost:5434/closetx_test',
       NODE_ENV: 'test',
-      // Force the mock gateway: a developer's .env may carry live Razorpay keys,
-      // and tests must never hit the network. env.ts treats '' as unset.
+      // A developer's .env may carry live Razorpay keys, and tests must never hit the
+      // network; the injected stand-in gateway (test/setup.ts) takes over. env.ts treats '' as unset.
       RAZORPAY_KEY_ID: '',
       RAZORPAY_KEY_SECRET: '',
-      RAZORPAY_WEBHOOK_SECRET: '',
+      // Not blank: the webhook fails closed without a secret, so tests sign their requests.
+      // (The key id/secret stay blank, so the gateway itself is NOT active.)
+      RAZORPAY_WEBHOOK_SECRET: 'test_webhook_secret_not_real',
       // In-process storage: uploads exercise the real key derivation, sniffing and guards
       // without touching Cloudinary or S3. A developer's .env may carry live credentials.
       STORAGE_DRIVER: 'memory',

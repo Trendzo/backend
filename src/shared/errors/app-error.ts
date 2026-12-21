@@ -122,6 +122,13 @@ export const ErrorCode = {
   DisbursementNotFound: 'disbursement_not_found',
   DisbursementAlreadyTerminal: 'disbursement_already_terminal',
 
+  // COD collection at delivery: the cash handed over must match what was due
+  CodCollectionInvalid: 'cod_collection_invalid',
+  CodShortfallReasonRequired: 'cod_shortfall_reason_required',
+
+  // Maker-checker: a money action above its threshold needs a second admin's approval
+  ApprovalRequired: 'approval_required',
+
   // Held items
   HeldItemNotFound: 'held_item_not_found',
   HeldItemNotHolding: 'held_item_not_holding',

@@ -26,8 +26,11 @@ export const DeliverBody = z.object({
   note: z.string().trim().max(500).optional(),
   proofPhotos: z.array(z.string().url()).optional(),
   signatureUrl: z.string().url().optional(),
-  // Cash collected at a COD delivery (paise). Ignored for prepaid orders.
+  // Cash collected at a COD delivery (paise). Omit it to mean "exactly the amount due". Sending an
+  // amount for an order with nothing due is rejected; 0 is rejected (an unpaid order is undelivered).
   codCollectedPaise: z.number().int().nonnegative().optional(),
+  // Required by the server when less than the amount due was collected.
+  codShortfallReason: z.string().trim().min(3).max(300).optional(),
 });
 
 // OTP now proves handover at door OPEN (start of the try-on window), not at close.

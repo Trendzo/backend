@@ -12,12 +12,13 @@
  * Counting superseded legs would let a force-failed leg hold a refund at 'failed'
  * forever even after its replacement succeeded.
  */
+import { planRecoveryForRefund } from '@/shared/settlement/recovery.js';
 import { eq } from 'drizzle-orm';
-import type { db as Db } from '@/db/client.js';
 import { refundDisbursements, refunds } from '@/db/schema/index.js';
 
-type Tx = Parameters<Parameters<typeof Db.transaction>[0]>[0];
-export type DbOrTx = typeof Db | Tx;
+import type { DbOrTx } from '@/shared/db/executor.js';
+
+export type { DbOrTx };
 
 export type RefundStatus =
   | 'pending'
@@ -28,7 +29,7 @@ export type RefundStatus =
 
 export type DisbursementLeafInput = {
   id: string;
-  status: 'pending' | 'succeeded' | 'failed';
+  status: 'pending' | 'processing' | 'succeeded' | 'failed';
   previousDisbursementId: string | null;
 };
 
@@ -83,5 +84,8 @@ export async function rollUpRefundStatus(dbx: DbOrTx, refundId: string): Promise
   const completedAt = isTerminal ? (current?.completedAt ?? new Date()) : null;
 
   await dbx.update(refunds).set({ status, completedAt }).where(eq(refunds.id, refundId));
+  // Money that went back to the customer after the order was paid to the retailer is
+  // recovered from the retailer's next payout (no-op when the order is not paid yet).
+  if (status === 'succeeded') await planRecoveryForRefund(dbx, refundId);
   return status;
 }

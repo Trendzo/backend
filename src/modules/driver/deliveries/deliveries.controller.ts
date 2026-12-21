@@ -5,16 +5,17 @@
  * dispatch desk. Door visit + undelivered reuse the shared order helpers, acting as
  * the `delivery_agent` actor (the actor-type literal is decoupled from the token kind).
  */
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray } from 'drizzle-orm';
 import type { z } from 'zod';
-import { env } from '@/config/env.js';
 import { db } from '@/db/client.js';
-import { deliveryAgents, deliveryAttempts, orderItems, orders, variants } from '@/db/schema/index.js';
+import { deliveryAgents, orders } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { assertDeliveryOtp } from '@/shared/orders/delivery-otp.js';
 import { transitionOrder } from '@/shared/orders/transition.js';
 import { arriveOrderAtStore } from '@/shared/orders/arrive-at-store.js';
-import { settleCodPaymentOnDelivery } from '@/shared/payments/settle-cod.js';
+import { loadCodDue } from '@/shared/payments/settle-cod.js';
+import { completeDelivery } from '@/shared/orders/complete-delivery.js';
 import {
   openDoor,
   extendDoor,
@@ -24,7 +25,6 @@ import {
 import { pushConsumer } from '@/shared/push/notify-push.js';
 import { recordUndelivered } from '@/shared/orders/undelivered.js';
 import { type OrderStatus, transitionsFrom } from '@/shared/orders/state-machine.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
   AcceptReturnBody,
@@ -65,17 +65,6 @@ async function loadAssignedOrder(orderId: string, driverId: string) {
 
 function actorOf(auth: Auth): { type: 'delivery_agent'; id: string } {
   return { type: 'delivery_agent', id: auth.sub };
-}
-
-// QA test backdoor: '1111' is accepted as the consumer delivery OTP so QA can close
-// doors / deliver without the real code. Gated to non-production — in production the
-// real crypto OTP is the ONLY accepted value.
-const TEST_DELIVERY_OTP = '1111';
-const ALLOW_TEST_OTP = env.NODE_ENV !== 'production';
-function otpOk(orderOtp: string | null, submitted: string | undefined): boolean {
-  if (!orderOtp) return true; // legacy orders with no OTP
-  if (submitted === orderOtp) return true;
-  return ALLOW_TEST_OTP && submitted === TEST_DELIVERY_OTP;
 }
 
 // `packed` is included so an assigned driver sees the order as "ready for pickup" and
@@ -144,7 +133,11 @@ export async function listDeliveries(input: {
       },
     },
   });
-  return ok(rows);
+  // The cash to collect is read from the pending payment (the row delivery settles against), so
+  // the app is told exactly the amount the server will accept — wallet, points or a group split
+  // can all make it differ from the grand total.
+  const due = await loadCodDue(db, rows.map((r) => r.id));
+  return ok(rows.map((r) => ({ ...r, codDuePaise: due.get(r.id) ?? 0 })));
 }
 
 export async function getDelivery(input: { auth: Auth; id: string }) {
@@ -160,6 +153,7 @@ export async function getDelivery(input: { auth: Auth; id: string }) {
   if (!order) throw new AppError(404, ErrorCode.OrderNotFound, 'Order not found');
   return ok({
     ...order,
+    codDuePaise: (await loadCodDue(db, [order.id])).get(order.id) ?? 0,
     availableTransitions: transitionsFrom(order.status as OrderStatus),
   });
 }
@@ -185,60 +179,25 @@ export async function depart(input: { auth: Auth; id: string }) {
 export async function deliver(input: { auth: Auth; id: string; body: z.infer<typeof DeliverBody> }) {
   const driverId = await getDriverId(input.auth);
   const order = await loadAssignedOrder(input.id, driverId);
-  if (!otpOk(order.deliveryOtp, input.body.otp)) {
-    throw new AppError(403, ErrorCode.ValidationError, 'Delivery OTP missing or incorrect');
-  }
+  assertDeliveryOtp(order, input.body.otp);
 
-  const result = await db.transaction(async (tx) => {
-    const items = await tx
-      .select({ variantId: orderItems.variantId, qty: orderItems.qty })
-      .from(orderItems)
-      .where(eq(orderItems.orderId, input.id));
-    for (const it of items) {
-      await tx
-        .update(variants)
-        .set({
-          stock: sql`${variants.stock} - ${it.qty}`,
-          reserved: sql`GREATEST(${variants.reserved} - ${it.qty}, 0)`,
-        })
-        .where(eq(variants.id, it.variantId));
-    }
-
-    const existingAttempts = await tx
-      .select({ attemptNumber: deliveryAttempts.attemptNumber })
-      .from(deliveryAttempts)
-      .where(eq(deliveryAttempts.orderId, input.id));
-    const nextAttempt = existingAttempts.reduce((m, a) => Math.max(m, a.attemptNumber), 0) + 1;
-    await tx.insert(deliveryAttempts).values({
-      id: newId(IdPrefix.DeliveryAttempt),
-      orderId: input.id,
+  // One transaction: the move (which settles the COD cash and queues the post-delivery jobs), the
+  // stock decrement and the proof-of-delivery row. A replay or a rejected cash report changes nothing.
+  const transition = await completeDelivery(db, {
+    orderId: input.id,
+    actor: actorOf(input.auth),
+    reason: 'delivery_confirmed',
+    attempt: {
       deliveryAgentId: driverId,
-      attemptNumber: nextAttempt,
-      outcome: 'delivered',
-      notes: input.body.note ?? null,
+      note: input.body.note ?? null,
       proofPhotos: input.body.proofPhotos ?? [],
       signatureUrl: input.body.signatureUrl ?? null,
-    });
-    return { nextAttempt };
+    },
+    delivery: {
+      collectedPaise: input.body.codCollectedPaise,
+      shortfallReason: input.body.codShortfallReason,
+    },
   });
-
-  const transition = await transitionOrder(db, {
-    orderId: input.id,
-    toStatus: 'delivered',
-    actorType: 'delivery_agent',
-    actorId: input.auth.sub,
-    reason: 'delivery_confirmed',
-    metadata: { attemptNumber: result.nextAttempt },
-  });
-  // Cash collected: flip the pending COD payment to succeeded + record codCollectedPaise.
-  await settleCodPaymentOnDelivery(db, {
-    orderId: input.id,
-    collectedPaise: input.body.codCollectedPaise,
-  }).catch((err) => {
-    console.error(`[driver-deliver] settle COD ${input.id}: ${(err as Error).message}`);
-  });
-  // Driver earnings are recorded centrally in transitionOrder's →delivered block (see
-  // shared/orders/transition.ts) so every completion path pays — not just this one.
   return ok(transition);
 }
 
@@ -251,9 +210,7 @@ export async function deliver(input: { auth: Auth; id: string; body: z.infer<typ
 export async function doorOpen(input: { auth: Auth; id: string; body: z.infer<typeof DoorOpenBody> }) {
   const driverId = await getDriverId(input.auth);
   const order = await loadAssignedOrder(input.id, driverId);
-  if (!otpOk(order.deliveryOtp, input.body.otp)) {
-    throw new AppError(403, ErrorCode.ValidationError, 'Delivery OTP missing or incorrect');
-  }
+  assertDeliveryOtp(order, input.body.otp);
   const r = await openDoor(db, input.id, actorOf(input.auth));
   // Tell the customer their try-on window is live.
   void pushConsumer(order.consumerId, {

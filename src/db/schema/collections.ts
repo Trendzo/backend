@@ -57,6 +57,12 @@ export const collections = pgTable(
   (t) => ({
     slugIdx: uniqueIndex('collections_slug_idx').on(t.slug),
     kindGenderStatusIdx: index('collections_kind_gender_status_idx').on(t.kind, t.gender, t.status),
+    brandIdx: index('collections_brand_idx')
+      .on(t.brandId)
+      .where(sql`${t.brandId} IS NOT NULL`),
+    occasionTagIdx: index('collections_occasion_tag_idx')
+      .on(t.occasionTag)
+      .where(sql`${t.occasionTag} IS NOT NULL`),
   }),
 );
 

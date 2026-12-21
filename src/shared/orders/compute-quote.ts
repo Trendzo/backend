@@ -31,6 +31,7 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { isAcceptingOrders } from '@/shared/store/order-acceptance.js';
+import { toEnginePromotion } from '@/shared/discounts/engine-promotion.js';
 import { compute } from '@/shared/discounts/compute.js';
 import { resolveGstRateBp } from '@/shared/pos/gst-rates.js';
 import type {
@@ -43,11 +44,17 @@ import type {
 import type {
   AppliedTo,
   ClubbingDefaultValue,
-  DiscountType,
-  Mechanism,
-  PromotionConfig,
-  Scope,
 } from '@/shared/promotions/schemas.js';
+
+/** A group child's share of the cart-level coupon and points (resolved once for the whole cart). */
+export type PreAllocatedShare = {
+  couponPaise: number;
+  pointsPaise: number;
+  couponPromotionId?: string;
+  voucherCodeId?: string;
+  /** Who funds the cart coupon this share came from; the child carries the same funding. */
+  couponFundedBy?: 'retailer' | 'platform';
+};
 
 export type QuoteInput = {
   /** Omit for a guest/preview quote (no loyalty redeem, no wallet, no per-consumer gates). */
@@ -70,9 +77,7 @@ export type QuoteInput = {
    * points-debit happen once at group level). The per-line allocation still runs so the
    * child's order_items carry their share.
    */
-  preAllocated?:
-    | { couponPaise: number; pointsPaise: number; couponPromotionId?: string; voucherCodeId?: string }
-    | undefined;
+  preAllocated?: PreAllocatedShare | undefined;
 };
 
 export type StockLine = {
@@ -248,20 +253,11 @@ export async function resolveExplicitPromotions(
     return true;
   });
 
-  const enginePromos: EnginePromotion[] = validPromoRows.map((p) => {
-    const promo: EnginePromotion = {
-      id: p.id,
-      mechanism: p.mechanism as Mechanism,
-      discountType: p.discountType as DiscountType,
-      appliedTo: p.appliedTo as AppliedTo,
-      config: p.config as unknown as PromotionConfig,
-      scope: p.scope as unknown as Scope,
-      stackableWith: p.stackableWith,
-      nonStackable: p.nonStackable,
-    };
-    if (voucherCodeId && p.id === voucherCodePromotionId) promo.voucherCodeId = voucherCodeId;
-    return promo;
-  });
+  const enginePromos: EnginePromotion[] = validPromoRows.map((p) =>
+    toEnginePromotion(p, {
+      voucherCodeId: voucherCodeId && p.id === voucherCodePromotionId ? voucherCodeId : undefined,
+    }),
+  );
 
   // G2: firstOrderOnly — only for a signed-in consumer with a prior (non-failed) order.
   if (consumer && enginePromos.some((p) => p.scope?.firstOrderOnly)) {
@@ -556,6 +552,7 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
       preAllocated: {
         couponPaise: input.preAllocated.couponPaise,
         loyaltyPaise: input.preAllocated.pointsPaise,
+        ...(input.preAllocated.couponFundedBy !== undefined && { couponFundedBy: input.preAllocated.couponFundedBy }),
       },
     }),
   });

@@ -4,7 +4,10 @@ import { db } from '@/db/client.js';
 import { postPayoutRecoveries } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
-import type { ListRecoveriesQuery } from './recovery.validators.js';
+import type { CancelRecoveryBody, ListRecoveriesQuery } from './recovery.validators.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
+import { casStatus } from '@/shared/db/cas.js';
+import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 
 function shapeRow(
   r: typeof postPayoutRecoveries.$inferSelect & {
@@ -42,19 +45,35 @@ export async function listRecoveries(input: {
   return ok(rows.map(shapeRow));
 }
 
-export async function cancelRecovery(id: string) {
+export async function cancelRecovery(input: {
+  id: string;
+  body: z.infer<typeof CancelRecoveryBody>;
+  auth: AccessTokenPayload;
+}) {
+  const { id, body, auth } = input;
   const r = await db.query.postPayoutRecoveries.findFirst({
     where: eq(postPayoutRecoveries.id, id),
   });
   if (!r) throw new AppError(404, ErrorCode.NotFound, 'Recovery row not found');
-  if (r.status !== 'planned') {
-    throw new AppError(409, ErrorCode.InvalidState, 'Can only cancel planned recoveries');
-  }
-
-  await db
-    .update(postPayoutRecoveries)
-    .set({ status: 'cancelled' })
-    .where(eq(postPayoutRecoveries.id, id));
-
+  await db.transaction(async (tx) => {
+    // Only a still-planned recovery can be waived; a debited one is already in a payout.
+    await casStatus(tx, postPayoutRecoveries, id, 'planned', { status: 'cancelled' });
+    await gateMoneyAction(tx, {
+      auth,
+      action: 'recovery.cancel',
+      resourceKind: 'post_payout_recovery',
+      resourceId: id,
+      approval: {
+        kind: 'recovery_cancel',
+        subjectId: id,
+        payload: { recoveryId: id },
+        amountPaise: r.plannedDebitPaise,
+        approvalId: body.approvalId,
+        reason: body.reason,
+      },
+      before: { status: 'planned' },
+      after: { status: 'cancelled', storeId: r.storeId, plannedDebitPaise: r.plannedDebitPaise },
+    });
+  });
   return ok({ id, status: 'cancelled' });
 }

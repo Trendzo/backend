@@ -1,3 +1,4 @@
+import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -17,7 +18,7 @@ function mapKind(kind: string): string {
   return kind;
 }
 
-function shapeInvoice(row: typeof invoices.$inferSelect) {
+function shapeInvoice(row: typeof invoices.$inferSelect, pdfUrl: string | null) {
   return {
     id: row.id,
     number: row.invoiceNumber,
@@ -34,7 +35,7 @@ function shapeInvoice(row: typeof invoices.$inferSelect) {
     igstPaise: row.igstPaise,
     tcsPaise: row.tcsPaise,
     tcsRateBp: row.tcsRateBpSnap,
-    pdfUrl: row.pdfUrl,
+    pdfUrl,
     linkedInvoiceId: null as string | null,
     createdAt: row.createdAt.toISOString(),
   };
@@ -71,7 +72,7 @@ export async function listInvoices(input: {
     limit: query.limit,
   });
 
-  return ok(rows.map(shapeInvoice));
+  return ok(await Promise.all(rows.map(async (r) => shapeInvoice(r, await documentPdfUrl(r)))));
 }
 
 export async function getInvoice(input: { auth: Auth; id: string }) {
@@ -89,15 +90,17 @@ export async function getInvoice(input: { auth: Auth; id: string }) {
   });
 
   return ok({
-    ...shapeInvoice(row),
-    creditNotes: creditNoteRows.map((cn) => ({
-      id: cn.id,
-      creditNoteNumber: cn.creditNoteNumber,
-      reason: cn.reason,
-      grandTotalReversedPaise: cn.grandTotalReversedPaise,
-      pdfUrl: cn.pdfUrl,
-      issuedAt: cn.issuedAt.toISOString(),
-    })),
+    ...shapeInvoice(row, await documentPdfUrl(row)),
+    creditNotes: await Promise.all(
+      creditNoteRows.map(async (cn) => ({
+        id: cn.id,
+        creditNoteNumber: cn.creditNoteNumber,
+        reason: cn.reason,
+        grandTotalReversedPaise: cn.grandTotalReversedPaise,
+        pdfUrl: await documentPdfUrl(cn),
+        issuedAt: cn.issuedAt.toISOString(),
+      })),
+    ),
   });
 }
 
@@ -107,10 +110,11 @@ export async function getInvoicePdf(input: { auth: Auth; id: string }) {
 
   const row = await db.query.invoices.findFirst({
     where: and(eq(invoices.id, id), eq(invoices.storeId, storeId)),
-    columns: { id: true, invoiceNumber: true, pdfUrl: true },
+    columns: { id: true, invoiceNumber: true, pdfUrl: true, pdfKey: true },
   });
   if (!row) throw new AppError(404, ErrorCode.NotFound, 'Invoice not found');
-  if (!row.pdfUrl) {
+  const pdfUrl = await documentPdfUrl(row);
+  if (!pdfUrl) {
     throw new AppError(
       409,
       ErrorCode.InvalidState,
@@ -120,6 +124,6 @@ export async function getInvoicePdf(input: { auth: Auth; id: string }) {
   return ok({
     invoiceId: row.id,
     invoiceNumber: row.invoiceNumber,
-    pdfUrl: row.pdfUrl,
+    pdfUrl,
   });
 }

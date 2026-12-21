@@ -2,6 +2,7 @@ import { and, desc, eq } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import { payoutHolds } from '@/db/schema/index.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
 import { ok } from '@/shared/http/envelope.js';
 import { createHold, releaseHold } from '@/shared/settlement/holds.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
@@ -37,12 +38,29 @@ export async function listHolds(input: { query: z.infer<typeof ListHoldsQuery> }
 }
 
 export async function postHold(input: { body: z.infer<typeof CreateHoldBody>; auth: AccessTokenPayload }) {
-  const r = await createHold({
-    storeId: input.body.storeId,
-    disputeId: input.body.disputeId,
-    amountPaise: input.body.amountPaise,
-    reason: input.body.reason,
-    adminId: input.auth.sub,
+  const { body, auth } = input;
+  const r = await db.transaction(async (tx) => {
+    const created = await createHold(
+      { storeId: body.storeId, disputeId: body.disputeId, amountPaise: body.amountPaise, reason: body.reason, adminId: auth.sub },
+      { tx },
+    );
+    await gateMoneyAction(tx, {
+      auth,
+      action: 'payout_hold.create',
+      resourceKind: 'payout_hold',
+      resourceId: created.holdId,
+      approval: {
+        kind: 'payout_hold',
+        // The hold does not exist when the second admin approves, so the approval is about the dispute.
+        subjectId: body.disputeId,
+        payload: { storeId: body.storeId, disputeId: body.disputeId, amountPaise: body.amountPaise },
+        amountPaise: body.amountPaise,
+        approvalId: body.approvalId,
+        reason: body.reason,
+      },
+      after: { storeId: body.storeId, disputeId: body.disputeId, amountPaise: body.amountPaise },
+    });
+    return created;
   });
   return ok(r);
 }
@@ -52,10 +70,26 @@ export async function postRelease(input: {
   body: z.infer<typeof ReleaseHoldBody>;
   auth: AccessTokenPayload;
 }) {
-  const r = await releaseHold({
-    holdId: input.id,
-    reason: input.body.reason,
-    adminId: input.auth.sub,
+  const { body, auth } = input;
+  const r = await db.transaction(async (tx) => {
+    const released = await releaseHold({ holdId: input.id, reason: body.reason, adminId: auth.sub }, { tx });
+    const [hold] = await tx.select().from(payoutHolds).where(eq(payoutHolds.id, input.id)).limit(1);
+    await gateMoneyAction(tx, {
+      auth,
+      action: 'payout_hold.release',
+      resourceKind: 'payout_hold',
+      resourceId: input.id,
+      approval: {
+        kind: 'payout_hold_release',
+        subjectId: input.id,
+        payload: { holdId: input.id },
+        amountPaise: Number(hold?.amountPaise ?? 0),
+        approvalId: body.approvalId,
+        reason: body.reason,
+      },
+      after: { creditAdjustmentId: released.creditAdjustmentId },
+    });
+    return released;
   });
   return ok(r);
 }

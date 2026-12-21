@@ -9,7 +9,7 @@
  *   partially_cancelled   mix: some cancelled, some not
  */
 import { eq } from 'drizzle-orm';
-import type { db as Db } from '@/db/client.js';
+import type { DbOrTx } from '@/shared/db/executor.js';
 import { orderGroups, orders } from '@/db/schema/index.js';
 import type { OrderStatus } from './state-machine.js';
 
@@ -40,9 +40,17 @@ export function computeGroupStatus(childStatuses: OrderStatus[]): GroupStatus {
  * this inside the same transaction that mutates a child order's status.
  */
 export async function recomputeGroupStatus(
-  database: typeof Db,
+  database: DbOrTx,
   groupId: string,
 ): Promise<GroupStatus> {
+  // Serialise sibling roll-ups. Two children of one group committing at the same moment each
+  // read the other's PRE-commit status and would write a stale group status; locking the group
+  // row makes the second one wait, then read the first's committed result.
+  await database
+    .select({ id: orderGroups.id })
+    .from(orderGroups)
+    .where(eq(orderGroups.id, groupId))
+    .for('update');
   const children = await database
     .select({ status: orders.status })
     .from(orders)

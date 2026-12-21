@@ -1,11 +1,13 @@
 /**
  * Background loops started alongside the HTTP server: order acceptance-window
  * sweep, door-visit window sweep, the lifecycle sweeps (cancellations, refunds,
- * store pauses, notifications) and the bulk-mockup worker.
+ * store pauses, notifications), the money outbox worker and the bulk-mockup worker.
  *
  * They act on real orders and money, so a non-primary deployment (a mirror or
  * standby pointed at a copy of production data) must not run them:
- * BACKGROUND_JOBS_ENABLED=false starts none of them. Default is on.
+ * BACKGROUND_JOBS_ENABLED=false starts none of them. Default is on. On the primary,
+ * every sweep also takes a leader lock (shared/jobs/leader-lock.ts) so only one instance
+ * runs a given sweep at a time.
  */
 import type { FastifyBaseLogger } from 'fastify';
 import { env } from './config/env.js';
@@ -15,6 +17,9 @@ import { processDoorWindowSweep } from './shared/orders/door-visit.js';
 import { runLifecycleSweeps } from './shared/orders/lifecycle-sweeps.js';
 import { processBulkMockupQueue } from './shared/bulk-mockups/worker.js';
 import { sweepGuestWorkspaces } from './shared/guest/sweep.js';
+import { withLeaderLock } from './shared/jobs/leader-lock.js';
+import { registerMoneyJobHandlers } from './shared/jobs/handlers.js';
+import { runDueJobs } from './shared/jobs/outbox.js';
 
 const ACCEPTANCE_SWEEP_INTERVAL_MS = 60_000;
 const DOOR_SWEEP_INTERVAL_MS = 60_000;
@@ -23,6 +28,9 @@ const LIFECYCLE_SWEEP_INTERVAL_MS = 60_000;
 // one at a time (re-entrancy-guarded), so an idle tick is cheap.
 const BULK_MOCKUP_INTERVAL_MS = 5_000;
 // Abandoned guest workspaces only age out over days; hourly is plenty.
+// The money outbox is the only executor of post-commit money work; due jobs are
+// near-real-time (a refund leg, an invoice), so poll fast. An idle tick is one cheap query.
+const MONEY_JOBS_INTERVAL_MS = 5_000;
 const GUEST_SWEEP_INTERVAL_MS = 60 * 60_000;
 
 type JobLogger = Pick<FastifyBaseLogger, 'info' | 'error'>;
@@ -37,42 +45,55 @@ export function startBackgroundJobs(
     return () => {};
   }
 
+  // The outbox worker below is the only thing that can run a queued job, so the handlers
+  // must exist in exactly the processes that run it.
+  registerMoneyJobHandlers();
+
+  /**
+   * One loop. `exclusive` loops run under a cluster-wide leader lock so two instances (a
+   * rolling deploy, a replica) never run the same sweep at once; the loser skips the tick.
+   * The bulk-mockup worker is the exception: it already claims jobs with FOR UPDATE SKIP
+   * LOCKED, so it is safe — and wanted — on every instance.
+   */
+  const every = <T>(
+    name: string,
+    intervalMs: number,
+    run: () => Promise<T>,
+    report: (result: T) => void,
+    exclusive = true,
+  ) =>
+    setInterval(() => {
+      const work = exclusive
+        ? withLeaderLock(name, run).then((r) => (r.ran ? report(r.value) : undefined))
+        : run().then(report);
+      work.catch((e) => log.error({ err: e }, `${name} failed`));
+    }, intervalMs);
+
   const handles = [
-    setInterval(() => {
-      processAcceptanceWindowSweep()
-        .then((r) => {
-          if (r.swept > 0) log.info({ swept: r.swept, cancelled: r.cancelled }, 'acceptance-sweep');
-        })
-        .catch((e) => log.error({ err: e }, 'acceptance-sweep failed'));
-    }, ACCEPTANCE_SWEEP_INTERVAL_MS),
-    setInterval(() => {
-      processDoorWindowSweep(db)
-        .then((closed) => {
-          if (closed > 0) log.info({ closed }, 'door-window-sweep');
-        })
-        .catch((e) => log.error({ err: e }, 'door-window-sweep failed'));
-    }, DOOR_SWEEP_INTERVAL_MS),
-    setInterval(() => {
-      runLifecycleSweeps(db)
-        .then((c) => {
-          if (Object.values(c).some((n) => n > 0)) log.info(c, 'lifecycle-sweep');
-        })
-        .catch((e) => log.error({ err: e }, 'lifecycle-sweep failed'));
-    }, LIFECYCLE_SWEEP_INTERVAL_MS),
-    setInterval(() => {
-      processBulkMockupQueue(db)
-        .then((id) => {
-          if (id) log.info({ jobId: id }, 'bulk-mockup-processed');
-        })
-        .catch((e) => log.error({ err: e }, 'bulk-mockup-worker failed'));
-    }, BULK_MOCKUP_INTERVAL_MS),
-    setInterval(() => {
-      sweepGuestWorkspaces(db)
-        .then((r) => {
-          if (r.workspaces > 0) log.info(r, 'guest-sweep');
-        })
-        .catch((e) => log.error({ err: e }, 'guest-sweep failed'));
-    }, GUEST_SWEEP_INTERVAL_MS),
+    every('acceptance-sweep', ACCEPTANCE_SWEEP_INTERVAL_MS, processAcceptanceWindowSweep, (r) => {
+      if (r.swept > 0) log.info({ swept: r.swept, cancelled: r.cancelled }, 'acceptance-sweep');
+    }),
+    every('door-window-sweep', DOOR_SWEEP_INTERVAL_MS, () => processDoorWindowSweep(db), (closed) => {
+      if (closed > 0) log.info({ closed }, 'door-window-sweep');
+    }),
+    every('lifecycle-sweep', LIFECYCLE_SWEEP_INTERVAL_MS, () => runLifecycleSweeps(db), (c) => {
+      if (Object.values(c).some((n) => n > 0)) log.info(c, 'lifecycle-sweep');
+    }),
+    every(
+      'bulk-mockup-worker',
+      BULK_MOCKUP_INTERVAL_MS,
+      () => processBulkMockupQueue(db),
+      (id) => {
+        if (id) log.info({ jobId: id }, 'bulk-mockup-processed');
+      },
+      false,
+    ),
+    every('money-jobs', MONEY_JOBS_INTERVAL_MS, () => runDueJobs(), (r) => {
+      if (r.claimed + r.reclaimed + r.dead > 0) log.info(r, 'money-jobs');
+    }),
+    every('guest-sweep', GUEST_SWEEP_INTERVAL_MS, () => sweepGuestWorkspaces(db), (r) => {
+      if (r.workspaces > 0) log.info(r, 'guest-sweep');
+    }),
   ];
   return () => handles.forEach((h) => clearInterval(h));
 }

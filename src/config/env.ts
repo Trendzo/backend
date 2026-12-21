@@ -11,7 +11,9 @@ const optionalSecret = (min: number) =>
  */
 const EnvSchema = z
   .object({
-    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    // Unset means production: the safe reading when nobody said this is a dev machine. Dev
+    // sets NODE_ENV=development in .env; the container image sets production explicitly.
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('production'),
     PORT: z.coerce.number().int().positive().default(3000),
     LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
 
@@ -23,6 +25,11 @@ const EnvSchema = z
     // Background sweeps + bulk-mockup worker (src/background-jobs.ts). They act on
     // real orders/refunds, so a mirror or standby on a copy of prod data sets 'false'.
     BACKGROUND_JOBS_ENABLED: z.enum(['true', 'false']).default('true'),
+
+    // Retailer "create with AI photos": 'true' skips studio-mockup generation and only reads the
+    // retailer's own photos for the product details (no image-generation spend). Server-decided;
+    // the app asks GET /retailer/ai-catalog-beta/config and follows it. Set it on dev/staging.
+    RETAILER_SKIP_MOCKUP_GENERATION: z.enum(['true', 'false']).default('false'),
 
     DATABASE_URL: z.string().url(),
 
@@ -73,13 +80,13 @@ const EnvSchema = z
     // fall back to long-poll. This is the SERVER key, not the client google-services.json.
     FIREBASE_SERVICE_ACCOUNT: z.string().optional(),
 
-    // Razorpay — real payment gateway. All three optional at boot: when the key
-    // pair is unset the mock gateway runs (client-declared outcomes, simulated
-    // refunds) and every test stays network-free. Setting the pair activates the
-    // two-phase checkout (server creates a Razorpay Order, the app runs Checkout,
-    // the server verifies the signature / consumes the webhook). The webhook
-    // secret is separate — set it after registering the webhook in the dashboard;
-    // unset = webhook signature verification is skipped (dev only).
+    // Razorpay — real payment gateway. Optional here so dev, test and scripts import this
+    // file without keys, but PRODUCTION REFUSES TO START without all three
+    // (config/production-readiness.ts). Setting the pair activates the two-phase checkout
+    // (server creates a Razorpay Order, the app runs Checkout, the server verifies the
+    // signature / consumes the webhook). The webhook secret is separate — set it after
+    // registering the webhook in the dashboard; unset outside production = signature
+    // verification is skipped.
     RAZORPAY_KEY_ID: optionalSecret(8),
     RAZORPAY_KEY_SECRET: optionalSecret(8),
     RAZORPAY_WEBHOOK_SECRET: optionalSecret(8),

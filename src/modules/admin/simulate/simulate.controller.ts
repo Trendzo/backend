@@ -1,3 +1,4 @@
+import { toEnginePromotion } from '@/shared/discounts/engine-promotion.js';
 import { eq, inArray } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -15,10 +16,6 @@ import type { Cart, EngineConfig, EnginePromotion } from '@/shared/discounts/typ
 import type {
   AppliedTo,
   ClubbingDefaultValue,
-  DiscountType,
-  Mechanism,
-  PromotionConfig,
-  Scope,
 } from '@/shared/promotions/schemas.js';
 import type { SimulateSchema } from './simulate.validators.js';
 
@@ -121,20 +118,11 @@ export async function simulatePromotion(input: { body: z.infer<typeof SimulateSc
           where: inArray(promotions.id, [...ids]),
         });
 
-  const enginePromos: EnginePromotion[] = promoRows.map((p) => ({
-    id: p.id,
-    mechanism: p.mechanism as Mechanism,
-    discountType: p.discountType as DiscountType,
-    appliedTo: p.appliedTo as AppliedTo,
-    config: p.config as unknown as PromotionConfig,
-    scope: p.scope as unknown as Scope,
-    stackableWith: p.stackableWith,
-    nonStackable: p.nonStackable,
-    ...(voucherCodeId && p.id === couponPromoId ? {} : {}),
-    ...(voucherCodeId && p.id === promoRows.find((r) => r.id === couponPromoId)?.id
-      ? { voucherCodeId }
-      : {}),
-  }));
+  const enginePromos: EnginePromotion[] = promoRows.map((p) =>
+    toEnginePromotion(p, {
+      voucherCodeId: voucherCodeId && p.id === couponPromoId ? voucherCodeId : undefined,
+    }),
+  );
 
   // Tag the voucher's underlying promo with the resolved code id (for the audit log).
   if (voucherCodeId) {

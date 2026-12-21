@@ -18,6 +18,7 @@
  */
 import { and, eq, ne } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
+import type { GatewayPayment } from '@/shared/payments/gateway.js';
 import { orders, payments } from '@/db/schema/index.js';
 import { transitionOrder } from '@/shared/orders/transition.js';
 import { dispatchOrder } from '@/shared/orders/routing.js';
@@ -32,7 +33,17 @@ export type CaptureRowOutcome =
     }
   | { orderId: string | null; paymentId: string; payment: 'orphan'; reason: OrphanReason };
 
+/**
+ * What the gateway's own facts say about the capture, before any row is touched:
+ *   captured       — a captured payment of exactly the amount the gateway order was minted for
+ *   not_captured   — authorized / failed / refunded: no money to credit, nothing changes
+ *   amount_mismatch— captured, but not for our expected total/currency/order: refunded, never applied
+ *   unknown_order  — captured against a gateway order none of our rows carry: refunded
+ */
+export type CaptureVerdict = 'captured' | 'not_captured' | 'amount_mismatch' | 'unknown_order';
+
 export type SettleGatewayResult = {
+  verdict: CaptureVerdict;
   /** Orders whose payment is genuinely captured. Excludes orphaned captures. */
   settledOrderIds: string[];
   /** True when nothing flipped on this call — i.e. this was a replay. */
@@ -46,16 +57,62 @@ const AWAITING_PAYMENT = new Set(['pending', 'payment_failed']);
 
 export async function settleGatewayCapture(
   database: typeof Db,
-  input: { gatewayOrderId: string; razorpayPaymentId: string },
+  input: {
+    gatewayOrderId: string;
+    /** The payment as the GATEWAY reports it (signed webhook entity, or a fetched payment). */
+    payment: GatewayPayment;
+  },
 ): Promise<SettleGatewayResult> {
+  const { payment } = input;
+  const razorpayPaymentId = payment.id;
+  const empty = (verdict: CaptureVerdict): SettleGatewayResult => ({
+    verdict,
+    settledOrderIds: [],
+    alreadySettled: false,
+    results: [],
+    orphans: [],
+  });
+
+  // Only a captured payment is money. `authorized` has not been taken yet, `failed` never was.
+  if (payment.status !== 'captured') return empty('not_captured');
+
   const rows = await database.query.payments.findMany({
     where: eq(payments.gatewayOrderId, input.gatewayOrderId),
     // Deterministic ordering matters: the '#n' suffix must be stable across replays,
     // or a replay stamps a different gateway_ref and breaks recon.
     orderBy: (p, { asc }) => [asc(p.initiatedAt), asc(p.id)],
   });
+
   if (rows.length === 0) {
-    return { settledOrderIds: [], alreadySettled: false, results: [], orphans: [] };
+    // Real money with no payment row to attach it to. It used to be dropped on the floor.
+    await recordOrphanCapture(database, {
+      gatewayOrderId: input.gatewayOrderId,
+      gatewayPaymentId: razorpayPaymentId,
+      paymentId: null,
+      orderId: null,
+      amountPaise: payment.amountPaise,
+      reason: 'unknown_gateway_order',
+    });
+    return empty('unknown_order');
+  }
+
+  // What the gateway order was minted for is the sum of the rows stamped with it (one row for a
+  // single order, N for a group). A capture that does not match is not applied: it is refunded.
+  const expectedPaise = rows.reduce((s, r) => s + r.amountPaise, 0);
+  if (
+    payment.orderId !== input.gatewayOrderId ||
+    payment.currency !== 'INR' ||
+    payment.amountPaise !== expectedPaise
+  ) {
+    await recordOrphanCapture(database, {
+      gatewayOrderId: input.gatewayOrderId,
+      gatewayPaymentId: razorpayPaymentId,
+      paymentId: null,
+      orderId: null,
+      amountPaise: payment.amountPaise,
+      reason: 'amount_mismatch',
+    });
+    return empty('amount_mismatch');
   }
 
   const results: CaptureRowOutcome[] = [];
@@ -65,14 +122,14 @@ export async function settleGatewayCapture(
   // function of position rather than of how many rows happened to flip.
   let n = 0;
   for (const row of rows) {
-    const ref = n === 0 ? input.razorpayPaymentId : `${input.razorpayPaymentId}#${n}`;
+    const ref = n === 0 ? razorpayPaymentId : `${razorpayPaymentId}#${n}`;
     n += 1;
 
     const outcome = await settleOnePaymentRow(database, {
       row,
       ref,
       gatewayOrderId: input.gatewayOrderId,
-      razorpayPaymentId: input.razorpayPaymentId,
+      razorpayPaymentId,
     });
     results.push(outcome);
     if (outcome.payment === 'flipped' || outcome.payment === 'recovered_from_failed') {
@@ -87,7 +144,7 @@ export async function settleGatewayCapture(
     .filter((r) => r.payment !== 'orphan')
     .map((r) => r.orderId as string);
 
-  return { settledOrderIds, alreadySettled: !flippedAny, results, orphans };
+  return { verdict: 'captured', settledOrderIds, alreadySettled: !flippedAny, results, orphans };
 }
 
 async function settleOnePaymentRow(
@@ -108,15 +165,18 @@ async function settleOnePaymentRow(
       | { kind: 'paid'; orderId: string; payment: 'flipped' | 'recovered_from_failed' | 'already_succeeded' }
       | { kind: 'orphan'; orderId: string | null; reason: OrphanReason }
     > => {
-      const [p] = await tx.select().from(payments).where(eq(payments.id, row.id)).for('update');
-      if (!p) return { kind: 'orphan', orderId: null, reason: 'duplicate_capture' };
-
+      // Lock the ORDER first, then the payment — the same order every other money transaction
+      // takes (the funnel and cancel lock the order row, then touch payments). Locking them the
+      // other way round deadlocks a capture against an abandonment-sweep cancel.
       const [o] = await tx
         .select({ id: orders.id, status: orders.status })
         .from(orders)
-        .where(eq(orders.id, p.orderId))
+        .where(eq(orders.id, row.orderId))
         .for('update');
       if (!o) return { kind: 'orphan', orderId: null, reason: 'order_terminal' };
+
+      const [p] = await tx.select().from(payments).where(eq(payments.id, row.id)).for('update');
+      if (!p) return { kind: 'orphan', orderId: null, reason: 'duplicate_capture' };
 
       if (p.status === 'succeeded') {
         // A replay of the same capture is idempotent; a DIFFERENT capture against an
@@ -223,7 +283,10 @@ export async function advanceOrderAfterCapture(
   },
 ): Promise<boolean> {
   let moved = false;
-  try {
+  // Errors PROPAGATE. The capture is already recorded, so a throw here leaves a paid order
+  // half-advanced; the caller (webhook → 5xx, verify → error) then gets re-driven, and this
+  // function resumes from the live status. Swallowing it left the order for a sweep to find.
+  {
     for (let step = 0; step < 4; step += 1) {
       const order = await database.query.orders.findFirst({
         where: eq(orders.id, input.orderId),
@@ -281,9 +344,6 @@ export async function advanceOrderAfterCapture(
       // Anything further along is already past the point this function owns.
       return moved;
     }
-  } catch (err) {
-    // Leave it for the resumable retry rather than losing the order mid-transition.
-    console.error(`[gateway-settle] advance ${input.orderId}: ${(err as Error).message}`);
   }
   return moved;
 }
@@ -304,32 +364,37 @@ export async function failGatewayCheckout(
   const failedOrderIds: string[] = [];
   for (const row of rows) {
     if (row.status !== 'pending') continue;
-    const [flipped] = await database
-      .update(payments)
-      .set({
-        status: 'failed',
-        settledAt: new Date(),
-        failureCode: input.failureCode ?? 'checkout_failed',
-        failureMessage: input.failureMessage ?? 'Payment was not completed',
-      })
-      .where(and(eq(payments.id, row.id), eq(payments.status, 'pending')))
-      .returning({ id: payments.id });
-    if (!flipped) continue;
-    const order = await database.query.orders.findFirst({
-      where: eq(orders.id, row.orderId),
-      columns: { id: true, status: true },
-    });
-    if (order?.status === 'pending') {
-      await transitionOrder(database, {
+    // The payment flip and the order move are ONE transaction (order locked first, like every
+    // other money path). Flipping the payment and then swallowing a failed transition left a
+    // failed payment on a still-`pending` order that no retry could reach.
+    const moved = await database.transaction(async (tx) => {
+      const [order] = await tx
+        .select({ id: orders.id, status: orders.status })
+        .from(orders)
+        .where(eq(orders.id, row.orderId))
+        .for('update');
+      const [flipped] = await tx
+        .update(payments)
+        .set({
+          status: 'failed',
+          settledAt: new Date(),
+          failureCode: input.failureCode ?? 'checkout_failed',
+          failureMessage: input.failureMessage ?? 'Payment was not completed',
+        })
+        .where(and(eq(payments.id, row.id), eq(payments.status, 'pending')))
+        .returning({ id: payments.id });
+      if (!flipped || order?.status !== 'pending') return null;
+      await transitionOrder(tx, {
         orderId: order.id,
         toStatus: 'payment_failed',
         actorType: 'system',
         actorId: 'system',
         reason: 'gateway_payment_failed',
         metadata: { paymentId: row.id },
-      }).catch(() => undefined);
-      failedOrderIds.push(order.id);
-    }
+      });
+      return order.id;
+    });
+    if (moved) failedOrderIds.push(moved);
   }
   return { failedOrderIds };
 }

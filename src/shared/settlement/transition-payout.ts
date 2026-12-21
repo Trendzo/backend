@@ -1,26 +1,56 @@
 /**
- * §18 — Payout state machine. Allowed transitions:
- *   pending → processing
+ * §18 — Payout state machine. Every move is one compare-and-swap UPDATE (`casStatus`), so two
+ * admins clicking at once produce one winner and one 409 — never two transitions.
+ *
+ *   pending    → processing | cancelled
  *   processing → completed | failed
- *   failed → processing (retry; bumps retry_count, sets previous_payout_id chain via new row)
+ *   failed     → superseded   (only through `retryPayout`, which creates the replacement)
+ *
  * Mark-complete writes bank_confirmation_ref + bank_confirmed_at.
  * Each transition fires a notification to the store accounts.
  */
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import { payoutTransitions, payouts } from '@/db/schema/index.js';
+import {
+  payoutAdjustments,
+  payoutHolds,
+  payoutOrders,
+  payoutTransitions,
+  payouts,
+  postPayoutRecoveries,
+} from '@/db/schema/index.js';
+import { casStatus } from '@/shared/db/cas.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { notifyStoreAccounts } from '@/shared/notify-store.js';
+import type { Executor } from '@/shared/db/executor.js';
+import { lockStorePayouts } from './run-cycle.js';
 
-type PayoutStatus = 'pending' | 'processing' | 'completed' | 'failed';
+const UTR_PATTERN = /^[A-Z0-9]{12,22}$/;
 
-const ALLOWED: Record<PayoutStatus, PayoutStatus[]> = {
-  pending: ['processing'],
-  processing: ['completed', 'failed'],
-  completed: [],
-  failed: ['processing'],
+/** Bank transfer references (NEFT/IMPS/RTGS/UPI UTR) are 12-22 alphanumerics; case is not significant. */
+export function normalizeUtr(raw: string | undefined): string {
+  const utr = (raw ?? '').replace(/[\s-]/g, '').toUpperCase();
+  if (!UTR_PATTERN.test(utr)) {
+    throw new AppError(
+      422,
+      ErrorCode.ValidationError,
+      'Bank reference (UTR) must be 12-22 letters/digits as shown on the bank statement',
+    );
+  }
+  return utr;
+}
+
+type PayoutStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
+
+/** The single source status each target may be entered from. */
+const FROM: Record<PayoutStatus, PayoutStatus | null> = {
+  pending: null,
+  processing: 'pending',
+  completed: 'processing',
+  failed: 'processing',
+  cancelled: 'pending',
 };
 
 export async function transitionPayout(input: {
@@ -30,32 +60,28 @@ export async function transitionPayout(input: {
   reason?: string;
   bankConfirmationRef?: string;
   failureReason?: string;
+  /**
+   * Runs inside the transition's transaction after the status move is won, before commit.
+   * Throwing rolls the move back. Approvals and audit rows go here so they commit WITH it.
+   */
+  gate?: ((tx: Executor, payout: typeof payouts.$inferSelect) => Promise<void>) | undefined;
 }): Promise<{ payoutId: string; toStatus: PayoutStatus }> {
   const { payoutId, toStatus } = input;
+  const from = FROM[toStatus];
+  if (!from) {
+    throw new AppError(409, ErrorCode.InvalidState, `A payout cannot be moved to '${toStatus}'`);
+  }
   const row = await db.query.payouts.findFirst({ where: eq(payouts.id, payoutId) });
   if (!row) throw new AppError(404, ErrorCode.NotFound, 'Payout not found');
-  const from = row.status as PayoutStatus;
-  if (!ALLOWED[from].includes(toStatus)) {
-    throw new AppError(
-      409,
-      ErrorCode.InvalidState,
-      `Cannot transition payout from '${from}' to '${toStatus}'`,
-    );
-  }
 
   const now = new Date();
-  const update: Partial<typeof payouts.$inferInsert> = { status: toStatus };
-  if (toStatus === 'processing') {
-    update.initiatedAt = now;
-    // Simulated gateway reference assigned on initiate (if first time).
-    if (!row.gatewayPayoutId) {
-      update.gatewayPayoutId = `PAY-SIM-${payoutId.slice(-10)}`;
-    }
-  }
+  const update: Partial<typeof payouts.$inferInsert> & { status: PayoutStatus } = { status: toStatus };
+  if (toStatus === 'processing') update.initiatedAt = now;
   if (toStatus === 'completed') {
     update.completedAt = now;
-    if (input.bankConfirmationRef) {
-      update.bankConfirmationRef = input.bankConfirmationRef;
+    // The UTR is the only proof the transfer happened: required whenever money was wired.
+    if (row.netPaise > 0n) {
+      update.bankConfirmationRef = normalizeUtr(input.bankConfirmationRef);
       update.bankConfirmedAt = now;
     }
   }
@@ -63,8 +89,12 @@ export async function transitionPayout(input: {
     update.failureReason = input.failureReason ?? input.reason ?? 'unspecified';
   }
 
+  try {
   await db.transaction(async (tx) => {
-    await tx.update(payouts).set(update).where(eq(payouts.id, payoutId));
+    await lockStorePayouts(tx, row.storeId);
+    const moved = await casStatus(tx, payouts, payoutId, from, update);
+    await input.gate?.(tx, moved);
+    if (toStatus === 'cancelled') await releaseClaims(tx, payoutId);
     await tx.insert(payoutTransitions).values({
       id: newId('pyt'),
       payoutId,
@@ -76,6 +106,13 @@ export async function transitionPayout(input: {
       at: now,
     });
   });
+  } catch (err) {
+    // One bank transfer can settle one payout: a reused UTR is the admin's mistake, not a crash.
+    if ((err as { code?: string }).code === '23505' && String((err as { constraint?: string }).constraint).includes('bank_ref')) {
+      throw new AppError(409, ErrorCode.InvalidState, 'That bank reference (UTR) is already recorded on another payout');
+    }
+    throw err;
+  }
 
   // Notifications (best-effort).
   try {
@@ -129,46 +166,78 @@ export async function transitionPayout(input: {
 }
 
 /**
- * Retry a failed payout. Creates a NEW payout row chained via previous_payout_id, mirroring
- * amounts. Original payout stays 'failed' for audit.
+ * Give back everything a payout had claimed: its orders become payable again, its holds,
+ * adjustments and recoveries go back to the store's pool. Used when a pending payout is voided.
+ */
+async function releaseClaims(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], payoutId: string) {
+  await tx.delete(payoutOrders).where(eq(payoutOrders.payoutId, payoutId));
+  await tx.update(payoutHolds).set({ payoutId: null }).where(eq(payoutHolds.payoutId, payoutId));
+  await tx.update(payoutAdjustments).set({ payoutId: null }).where(eq(payoutAdjustments.payoutId, payoutId));
+  await tx
+    .update(postPayoutRecoveries)
+    .set({ payoutCycleId: null, status: 'planned', settledAt: null })
+    .where(and(eq(postPayoutRecoveries.payoutCycleId, payoutId), eq(postPayoutRecoveries.status, 'debited')));
+}
+
+/**
+ * Retry a failed payout. The original becomes `superseded` (terminal, so it can never be
+ * retried twice) and a new `pending` payout takes over EVERYTHING it carried: same figures,
+ * same orders, holds, adjustments and recoveries. Moving the claims — rather than copying them —
+ * keeps "an order belongs to one payout" true throughout.
  */
 export async function retryPayout(input: {
   payoutId: string;
   actor: { type: 'admin' | 'system'; id: string };
+  gate?: ((tx: Executor, original: typeof payouts.$inferSelect) => Promise<void>) | undefined;
 }): Promise<{ newPayoutId: string }> {
   const row = await db.query.payouts.findFirst({ where: eq(payouts.id, input.payoutId) });
   if (!row) throw new AppError(404, ErrorCode.NotFound, 'Payout not found');
-  if (row.status !== 'failed') {
-    throw new AppError(409, ErrorCode.InvalidState, 'Only failed payouts can be retried');
-  }
   const newPayoutId = newId('pyo');
   await db.transaction(async (tx) => {
+    await lockStorePayouts(tx, row.storeId);
+    // The CAS is the gate: only one caller can supersede a failed payout.
+    const original = await casStatus(tx, payouts, input.payoutId, 'failed', { status: 'superseded' });
+    await input.gate?.(tx, original);
+    const { id: _id, status: _s, createdAt: _c, initiatedAt: _i, completedAt: _d, gatewayPayoutId: _g,
+      bankConfirmationRef: _b, bankConfirmedAt: _bc, statementMatchedAt: _sm, failureReason: _f, ...carried } = original;
     await tx.insert(payouts).values({
+      ...carried,
       id: newPayoutId,
-      storeId: row.storeId,
-      cycleStart: row.cycleStart,
-      cycleEnd: row.cycleEnd,
-      grossPaise: row.grossPaise,
-      commissionPaise: row.commissionPaise,
-      commissionTaxPaise: row.commissionTaxPaise,
-      refundsHeldPaise: row.refundsHeldPaise,
-      adjustmentsPaise: row.adjustmentsPaise,
-      disputeHoldPaise: row.disputeHoldPaise,
-      netPaise: row.netPaise,
-      bankAccountId: row.bankAccountId,
       status: 'pending',
-      retryCount: row.retryCount + 1,
-      previousPayoutId: row.id,
+      retryCount: original.retryCount + 1,
+      previousPayoutId: original.id,
     });
-    await tx.insert(payoutTransitions).values({
-      id: newId('pyt'),
-      payoutId: newPayoutId,
-      fromStatus: null,
-      toStatus: 'pending',
-      actorType: input.actor.type,
-      actorId: input.actor.id,
-      reason: `retry_of_${row.id}`,
-    });
+    await tx.update(payoutOrders).set({ payoutId: newPayoutId }).where(eq(payoutOrders.payoutId, original.id));
+    await tx.update(payoutHolds).set({ payoutId: newPayoutId }).where(eq(payoutHolds.payoutId, original.id));
+    await tx
+      .update(payoutAdjustments)
+      .set({ payoutId: newPayoutId })
+      .where(eq(payoutAdjustments.payoutId, original.id));
+    await tx
+      .update(postPayoutRecoveries)
+      .set({ payoutCycleId: newPayoutId })
+      .where(eq(postPayoutRecoveries.payoutCycleId, original.id));
+    await tx.insert(payoutTransitions).values([
+      {
+        id: newId('pyt'),
+        payoutId: original.id,
+        fromStatus: 'failed',
+        toStatus: 'superseded',
+        actorType: input.actor.type,
+        actorId: input.actor.id,
+        reason: `retried_as_${newPayoutId}`,
+      },
+      {
+        id: newId('pyt'),
+        payoutId: newPayoutId,
+        fromStatus: null,
+        toStatus: 'pending',
+        actorType: input.actor.type,
+        actorId: input.actor.id,
+        reason: `retry_of_${original.id}`,
+      },
+    ]);
   });
   return { newPayoutId };
 }
+

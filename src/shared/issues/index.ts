@@ -2,7 +2,7 @@
  * §19 — Customer issues shared services. One unified entity (kind=query|complaint|dispute).
  * Behaviour identical across kinds; kind is informational only.
  */
-import { and, count, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, count, eq, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import {
   consumerFlags,
@@ -30,6 +30,7 @@ import { notifyConsumer } from '@/shared/notify-consumer.js';
 import { notify } from '@/shared/notify.js';
 import { recordAdjustment } from '@/shared/settlement/adjustments.js';
 import { autoReleaseHoldsForDispute } from '@/shared/settlement/holds.js';
+import type { Executor } from '@/shared/db/executor.js';
 import { createRefundForReturns } from '@/shared/refunds/create-refund.js';
 import { applyAcceptedReturnStockEffect } from '@/shared/returns/restock.js';
 import { finalizeReturnedOrder } from '@/shared/orders/finalize-return.js';
@@ -476,6 +477,11 @@ export interface DecideIssueInput {
    */
   itemDecisions?: ItemDecision[] | undefined;
   adminId: string;
+  /**
+   * Runs inside the decision's transaction once the effective amounts are known, so approval
+   * and audit commit (or roll back) with the adjustment and the status change.
+   */
+  gate?: ((tx: Executor, decided: { decision: IssueDecision; adjustmentPaise: number }) => Promise<void>) | undefined;
 }
 
 /**
@@ -576,23 +582,14 @@ export async function decideIssue(input: DecideIssueInput): Promise<{
     effectiveAmount = items.reduce((acc, i) => acc + (i.adjustmentPaise ?? 0), 0);
   }
 
-  // Branch by decision.
-  if (effectiveDecision === 'refund' || effectiveDecision === 'split') {
+  // Branch by decision. Only validates and records intent here: the adjustment, the hold
+  // release and the status change commit together in the transaction below.
+  const chargesStore = effectiveDecision === 'refund' || effectiveDecision === 'split';
+  if (chargesStore) {
     if (!effectiveAmount || effectiveAmount <= 0) {
       throw AppError.validation(`adjustmentPaise is required for '${effectiveDecision}' decision`);
     }
-    const r = await recordAdjustment({
-      storeId: issue.storeId,
-      direction: 'debit',
-      amountPaise: effectiveAmount,
-      reason: `issue ${issue.id} decision=${effectiveDecision}: ${input.decisionNote}`,
-      adminId: input.adminId,
-      kind: 'dispute_liability',
-      sourceIssueId: issue.id,
-    });
-    adjustmentId = r.adjustmentId;
     appliedAdjustmentPaise = BigInt(effectiveAmount);
-    releasedHoldCount = await autoReleaseHoldsForDispute(issue.id, input.adminId);
     // Favour-consumer on a return dispute: issue the (withheld) refund + restock.
     // Deferred until after the issue is marked 'decided' below so the order can
     // finalize (returned_to_store → cancelled) — finalizeReturnedOrder refuses to
@@ -603,7 +600,6 @@ export async function decideIssue(input: DecideIssueInput): Promise<{
     effectiveDecision === 'fresh_delivery' ||
     effectiveDecision === 'pickup'
   ) {
-    releasedHoldCount = await autoReleaseHoldsForDispute(issue.id, input.adminId);
     // Favour-retailer: hold released → retailer paid; no refund. Forfeit + finalize
     // (also deferred until after the 'decided' commit, same reason as above).
     if (issue.returnId) settleRefundConsumer = false;
@@ -611,7 +607,25 @@ export async function decideIssue(input: DecideIssueInput): Promise<{
 
   const now = new Date();
   await db.transaction(async (tx) => {
-    await tx
+    if (chargesStore) {
+      const r = await recordAdjustment(
+        {
+          storeId: issue.storeId,
+          direction: 'debit',
+          amountPaise: effectiveAmount,
+          reason: `issue ${issue.id} decision=${effectiveDecision}: ${input.decisionNote}`,
+          adminId: input.adminId,
+          kind: 'dispute_liability',
+          sourceIssueId: issue.id,
+        },
+        { tx },
+      );
+      adjustmentId = r.adjustmentId;
+    }
+    releasedHoldCount = await autoReleaseHoldsForDispute(issue.id, input.adminId, { tx });
+    await input.gate?.(tx, { decision: effectiveDecision, adjustmentPaise: chargesStore ? effectiveAmount : 0 });
+    // CAS: only the first decision wins; a concurrent second one rolls the adjustment back.
+    const [won] = await tx
       .update(customerIssues)
       .set({
         status: 'decided',
@@ -624,7 +638,9 @@ export async function decideIssue(input: DecideIssueInput): Promise<{
         payoutAdjustmentPaise: appliedAdjustmentPaise,
         linkedAdjustmentId: adjustmentId,
       })
-      .where(eq(customerIssues.id, input.issueId));
+      .where(and(eq(customerIssues.id, input.issueId), ne(customerIssues.status, 'decided')))
+      .returning({ id: customerIssues.id });
+    if (!won) throw new AppError(409, ErrorCode.InvalidState, 'Dispute already decided');
     await tx.insert(customerIssueTransitions).values({
       id: newId(IdPrefix.IssueTransition),
       issueId: input.issueId,

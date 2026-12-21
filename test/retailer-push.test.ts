@@ -28,6 +28,7 @@ import { notifyStoreAccounts } from '@/shared/notify-store.js';
 import { dispatchOrder, rerouteOrder } from '@/shared/orders/routing.js';
 import { advanceOrderAfterCapture } from '@/shared/payments/settle-gateway.js';
 import { notifyStoreOfNewOrder } from '@/shared/orders/notify-new-order.js';
+import { captureGatewayPayment } from './helpers/money-kit.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import {
   bearer,
@@ -369,7 +370,11 @@ describe('new-order notification', () => {
       },
     });
     expect(res.statusCode).toBe(200);
-    return data(res) as { orderId: string; status: string };
+    const placed = data(res) as { orderId: string; status: string };
+    // A UPI order is born pending; the customer's captured payment is what routes it.
+    await captureGatewayPayment(placed.orderId);
+    const row = await db.query.orders.findFirst({ where: eq(orders.id, placed.orderId), columns: { status: true } });
+    return { orderId: placed.orderId, status: row!.status as string };
   }
 
   it('alerts every account holding orders.view when an order is routed, with push', async () => {

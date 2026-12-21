@@ -8,7 +8,8 @@ import {
   retailerStores,
 } from '@/db/schema/index.js';
 import { ok } from '@/shared/http/envelope.js';
-import { recordAudit } from '@/shared/audit.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
+import { AppError } from '@/shared/errors/app-error.js';
 import { notifyStoreAccounts } from '@/shared/notify-store.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
@@ -123,18 +124,31 @@ export async function getFees() {
   });
 }
 
+/**
+ * A rate change moves every future payout, so it never takes the single-admin path: whatever
+ * the threshold, a second admin must have approved this exact change.
+ */
+const ALWAYS_APPROVE_PAISE = Number.MAX_SAFE_INTEGER;
+
 export async function updateFees(input: {
   auth: Auth;
   body: z.infer<typeof FeesUpdateBody>;
 }) {
   const { auth, body } = input;
   const updated: string[] = [];
+  const change = {
+    ...(body.baseDeliveryFee && { baseDeliveryFee: body.baseDeliveryFee }),
+    ...(body.surgeMultiplier !== undefined && { surgeMultiplier: body.surgeMultiplier }),
+    ...(body.tcsRateBp !== undefined && { tcsRateBp: body.tcsRateBp }),
+  };
 
   await db.transaction(async (tx) => {
+    const before: Record<string, unknown> = {};
     const updateKey = async (key: string, nextValue: unknown) => {
       const existing = await tx.query.platformConfig.findFirst({
         where: eq(platformConfig.key, key),
       });
+      before[key] = existing?.value ?? null;
       if (existing) {
         await tx
           .update(platformConfig)
@@ -175,6 +189,24 @@ export async function updateFees(input: {
     if (body.tcsRateBp !== undefined) {
       await updateKey('tcs_rate_bp', body.tcsRateBp);
     }
+    if (updated.length === 0) throw AppError.validation('Nothing to update');
+
+    await gateMoneyAction(tx, {
+      auth,
+      action: 'fees.update',
+      resourceKind: 'platform_config',
+      resourceId: updated.join(','),
+      approval: {
+        kind: 'fee_config',
+        subjectId: 'platform',
+        payload: change,
+        amountPaise: ALWAYS_APPROVE_PAISE,
+        approvalId: body.approvalId,
+        reason: body.reason,
+      },
+      before,
+      after: change,
+    });
   });
 
   return ok({ updated });
@@ -192,26 +224,37 @@ export async function setRetailerFeeOverride(input: {
   });
   if (!retailer?.storeId) throw new Error('Store not found for retailer');
 
-  const priorStore = await db.query.retailerStores.findFirst({
-    where: eq(retailerStores.id, retailer.storeId),
-  });
-  const priorBp = priorStore?.platformFeeBp ?? null;
-
-  const [store] = await db
-    .update(retailerStores)
-    .set({ platformFeeBp: body.platformFeeBp })
-    .where(eq(retailerStores.id, retailer.storeId))
-    .returning();
-
-  await recordAudit({
-    actor: auth,
-    action: 'store.platform_fee_override',
-    resourceKind: 'retailer_store',
-    resourceId: retailer.storeId,
-    before: { platformFeeBp: priorBp },
-    after: { platformFeeBp: body.platformFeeBp },
-    note: body.reason,
-    requestId,
+  const storeId = retailer.storeId;
+  const store = await db.transaction(async (tx) => {
+    const [prior] = await tx
+      .select({ platformFeeBp: retailerStores.platformFeeBp })
+      .from(retailerStores)
+      .where(eq(retailerStores.id, storeId))
+      .for('update');
+    const [updatedStore] = await tx
+      .update(retailerStores)
+      .set({ platformFeeBp: body.platformFeeBp })
+      .where(eq(retailerStores.id, storeId))
+      .returning();
+    await gateMoneyAction(tx, {
+      auth,
+      action: 'store.platform_fee_override',
+      resourceKind: 'retailer_store',
+      resourceId: storeId,
+      approval: {
+        kind: 'fee_override',
+        subjectId: storeId,
+        payload: { platformFeeBp: body.platformFeeBp },
+        amountPaise: ALWAYS_APPROVE_PAISE,
+        approvalId: body.approvalId,
+        reason: body.reason,
+      },
+      before: { platformFeeBp: prior?.platformFeeBp ?? null },
+      after: { platformFeeBp: body.platformFeeBp },
+      note: body.reason,
+      requestId,
+    });
+    return updatedStore;
   });
 
   // Best-effort retailer notification — failure must not block the admin action.
@@ -223,7 +266,7 @@ export async function setRetailerFeeOverride(input: {
     deepLink: '/retailer/billing',
   }).catch(() => undefined);
 
-  return ok({ storeId: retailer.storeId, platformFeeBp: store!.platformFeeBp });
+  return ok({ storeId, platformFeeBp: store!.platformFeeBp });
 }
 
 /** Per-retailer payout cadence override. Applies to the retailer's store. */
@@ -239,26 +282,29 @@ export async function setRetailerPayoutCadence(input: {
   });
   if (!retailer?.storeId) throw new Error('Store not found for retailer');
 
-  const priorStore = await db.query.retailerStores.findFirst({
-    where: eq(retailerStores.id, retailer.storeId),
-  });
-  const priorDays = priorStore?.payoutCadenceDays ?? null;
-
-  const [store] = await db
-    .update(retailerStores)
-    .set({ payoutCadenceDays: body.payoutCadenceDays })
-    .where(eq(retailerStores.id, retailer.storeId))
-    .returning();
-
-  await recordAudit({
-    actor: auth,
-    action: 'store.payout_cadence_override',
-    resourceKind: 'retailer_store',
-    resourceId: retailer.storeId,
-    before: { payoutCadenceDays: priorDays },
-    after: { payoutCadenceDays: body.payoutCadenceDays },
-    note: body.reason,
-    requestId,
+  const storeId = retailer.storeId;
+  const store = await db.transaction(async (tx) => {
+    const [prior] = await tx
+      .select({ payoutCadenceDays: retailerStores.payoutCadenceDays })
+      .from(retailerStores)
+      .where(eq(retailerStores.id, storeId))
+      .for('update');
+    const [updatedStore] = await tx
+      .update(retailerStores)
+      .set({ payoutCadenceDays: body.payoutCadenceDays })
+      .where(eq(retailerStores.id, storeId))
+      .returning();
+    await gateMoneyAction(tx, {
+      auth,
+      action: 'store.payout_cadence_override',
+      resourceKind: 'retailer_store',
+      resourceId: storeId,
+      before: { payoutCadenceDays: prior?.payoutCadenceDays ?? null },
+      after: { payoutCadenceDays: body.payoutCadenceDays },
+      note: body.reason,
+      requestId,
+    });
+    return updatedStore;
   });
 
   // Best-effort retailer notification — failure must not block the admin action.
@@ -270,7 +316,7 @@ export async function setRetailerPayoutCadence(input: {
     deepLink: '/retailer/payouts',
   }).catch(() => undefined);
 
-  return ok({ storeId: retailer.storeId, payoutCadenceDays: store!.payoutCadenceDays });
+  return ok({ storeId, payoutCadenceDays: store!.payoutCadenceDays });
 }
 
 export async function getDeliveryWindows() {

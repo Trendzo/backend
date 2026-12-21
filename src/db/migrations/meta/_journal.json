@@ -638,6 +638,111 @@
       "when": 1794650408000,
       "tag": "0089_store_auto_accept_orders",
       "breakpoints": true
+    },
+    {
+      "idx": 91,
+      "version": "7",
+      "when": 1794650409000,
+      "tag": "0090_baseline_gap_loyalty_community",
+      "breakpoints": true
+    },
+    {
+      "idx": 92,
+      "version": "7",
+      "when": 1794650410000,
+      "tag": "0091_money_jobs_and_approvals",
+      "breakpoints": true
+    },
+    {
+      "idx": 93,
+      "version": "7",
+      "when": 1794650411000,
+      "tag": "0092_backfill_delivery_otps",
+      "breakpoints": true
+    },
+    {
+      "idx": 94,
+      "version": "7",
+      "when": 1794650412000,
+      "tag": "0093_settlement_enum_values",
+      "breakpoints": true
+    },
+    {
+      "idx": 95,
+      "version": "7",
+      "when": 1794650413000,
+      "tag": "0094_settlement_core",
+      "breakpoints": true
+    },
+    {
+      "idx": 96,
+      "version": "7",
+      "when": 1794650414000,
+      "tag": "0095_settlement_exceptions",
+      "breakpoints": true
+    },
+    {
+      "idx": 97,
+      "version": "7",
+      "when": 1794650415000,
+      "tag": "0096_payout_manual_rail_controls",
+      "breakpoints": true
+    },
+    {
+      "idx": 98,
+      "version": "7",
+      "when": 1794650416000,
+      "tag": "0097_payout_controls",
+      "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1794650417000,
+      "tag": "0098_promotion_funding",
+      "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "7",
+      "when": 1794650418000,
+      "tag": "0099_document_pdf_storage",
+      "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1794650419000,
+      "tag": "0100_recovery_one_per_refund",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1794650420000,
+      "tag": "0101_driver_cash_shortfall_kind",
+      "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "7",
+      "when": 1794650421000,
+      "tag": "0102_driver_cash_shortfall_once",
+      "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1794650422000,
+      "tag": "0103_gateway_truth_enum_values",
+      "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1794650423000,
+      "tag": "0104_gateway_events",
+      "breakpoints": true
     }
   ]
 }

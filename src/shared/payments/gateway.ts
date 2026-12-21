@@ -1,36 +1,64 @@
 /**
  * §15 — Payment gateway adapter interface. The codebase talks to whatever PSP via this
- * interface; only the adapter knows the wire format. When a real PG arrives, write an
- * implementation, register it in `getGateway()`, and the surrounding flows (capture,
- * refund disbursement, settlement reconciliation) stay untouched.
- *
- * Mock impl is the dev/test fallback; it produces deterministic predictable results
- * so smoke tests don't need network calls. It is selected when `env.PAYMENT_GATEWAY`
- * is unset or set to `'mock'`.
+ * interface; only the adapter knows the wire format. Every money decision (create the
+ * checkout order, verify a capture, refund, reconcile) goes through `getGateway()` — there is
+ * no "is Razorpay on?" branch anywhere else, so what tests exercise is what production runs.
  */
 
-export type CaptureInput = {
+/** A checkout order the customer pays against. */
+export type GatewayOrder = { id: string; amountPaise: number; currency: string };
+
+export type GatewayPaymentStatus = 'created' | 'authorized' | 'captured' | 'refunded' | 'failed';
+
+/** One payment as the gateway itself reports it — the only source of captured-money truth. */
+export type GatewayPayment = {
+  id: string;
+  /** The gateway order this payment was made against; null for a payment outside any order. */
+  orderId: string | null;
+  amountPaise: number;
+  currency: string;
+  status: GatewayPaymentStatus;
+  /** Gateway fee including tax, and the tax part of it (paise). */
+  feePaise: number;
+  taxPaise: number;
+  createdAt: Date;
+  errorCode: string | null;
+  errorDescription: string | null;
+};
+
+export type GatewayRefundStatus = 'pending' | 'processed' | 'failed';
+
+export type GatewayRefund = {
+  id: string;
   paymentId: string;
   amountPaise: number;
-  method: 'upi' | 'card' | 'cod' | 'wallet' | 'gift_card';
-  idempotencyKey: string;
+  status: GatewayRefundStatus;
+  /** The key we stamped on it (`notes.disbursementId`) — how a lost response is recovered. */
+  key: string | null;
+  createdAt: Date;
 };
-
-export type CaptureResult =
-  | { status: 'succeeded'; gatewayRef: string; settledAt: Date }
-  | { status: 'failed'; failureCode: string; failureMessage: string };
 
 export type RefundInput = {
-  disbursementId: string;
-  /** Gateway ref of the source payment we're refunding against. */
+  /** Our stable id for this refund attempt (a disbursement or an orphan id). */
+  key: string;
+  /** Gateway ref of the source payment we're refunding against (`pay_x` or `pay_x#n`). */
   sourceGatewayRef: string;
   amountPaise: number;
-  idempotencyKey: string;
 };
 
+/**
+ * What the gateway told us about a refund request. Three outcomes, because the difference
+ * matters for money:
+ *   accepted  — the gateway took it. `processed` is final; `pending` is in flight and settles
+ *               (or bounces) later via its webhook.
+ *   rejected  — a definitive refusal. Nothing moved; the leg can fail and be re-issued.
+ *   transient — timeout / 5xx / rate limit. We do NOT know whether it was applied, so the leg
+ *               must stay in flight and be re-driven with a lookup-before-send.
+ */
 export type RefundResult =
-  | { status: 'succeeded'; gatewayRef: string; settledAt: Date }
-  | { status: 'failed'; failureCode: string; failureMessage: string };
+  | { status: 'accepted'; gatewayRef: string; gatewayStatus: 'pending' | 'processed'; acceptedAt: Date }
+  | { status: 'rejected'; failureCode: string; failureMessage: string }
+  | { status: 'transient'; failureMessage: string };
 
 /**
  * Parsed line item from a settlement file. All adapters normalize to this shape;
@@ -47,8 +75,19 @@ export type SettlementEntry = {
 
 export interface PaymentGateway {
   readonly name: string;
-  capture(input: CaptureInput): Promise<CaptureResult>;
+  /** Publishable key handed to the client's Checkout. */
+  publishableKey(): string;
+  createOrder(input: {
+    amountPaise: number;
+    receipt: string;
+    notes?: Record<string, string>;
+  }): Promise<GatewayOrder>;
+  fetchPayment(gatewayPaymentId: string): Promise<GatewayPayment | null>;
+  fetchOrderPayments(gatewayOrderId: string): Promise<GatewayPayment[]>;
   refund(input: RefundInput): Promise<RefundResult>;
+  /** The refund already issued for `key` against this payment, if the gateway has one. */
+  findRefund(input: { sourceGatewayRef: string; key: string }): Promise<GatewayRefund | null>;
+  fetchRefund(gatewayRefundId: string): Promise<GatewayRefund | null>;
   /**
    * Parse a settlement file payload (UTF-8 string or Buffer) into normalized entries.
    * Throws on unparseable input — the admin upload route catches and returns 400.
@@ -56,77 +95,37 @@ export interface PaymentGateway {
   parseSettlement(payload: string): SettlementEntry[];
 }
 
-/**
- * Dev/test gateway. Capture + refund both succeed deterministically; settlement parser
- * accepts a small CSV with header `gateway_ref,amount_paise,tx_at,currency` (currency
- * column optional, defaults to INR).
- */
-class MockGateway implements PaymentGateway {
-  readonly name = 'mock';
-
-  async capture(input: CaptureInput): Promise<CaptureResult> {
-    // Deterministic mock — every request succeeds. Real gateways return 'failed' too;
-    // the failure path is exercised separately by tests that hand-write failed payments.
-    return {
-      status: 'succeeded',
-      gatewayRef: `MOCK-CAP-${input.paymentId.slice(-12)}`,
-      settledAt: new Date(),
-    };
-  }
-
-  async refund(input: RefundInput): Promise<RefundResult> {
-    return {
-      status: 'succeeded',
-      gatewayRef: `MOCK-RFD-${input.disbursementId.slice(-12)}`,
-      settledAt: new Date(),
-    };
-  }
-
-  parseSettlement(payload: string): SettlementEntry[] {
-    const lines = payload.trim().split(/\r?\n/);
-    if (lines.length === 0) return [];
-    const header = lines[0]!.toLowerCase().split(',').map((s) => s.trim());
-    const idxRef = header.indexOf('gateway_ref');
-    const idxAmt = header.indexOf('amount_paise');
-    const idxAt = header.indexOf('tx_at');
-    const idxCur = header.indexOf('currency');
-    if (idxRef === -1 || idxAmt === -1 || idxAt === -1) {
-      throw new Error(
-        'Mock CSV requires header columns: gateway_ref, amount_paise, tx_at (currency optional)',
-      );
-    }
-    const entries: SettlementEntry[] = [];
-    for (let i = 1; i < lines.length; i += 1) {
-      const raw = lines[i]!.trim();
-      if (!raw) continue;
-      const cols = raw.split(',').map((s) => s.trim());
-      const ref = cols[idxRef];
-      const amt = Number(cols[idxAmt]);
-      const at = new Date(cols[idxAt]!);
-      const currency = idxCur >= 0 && cols[idxCur] ? cols[idxCur]! : 'INR';
-      if (!ref || !Number.isFinite(amt) || Number.isNaN(at.getTime())) {
-        throw new Error(`Mock CSV row ${i + 1} is malformed`);
-      }
-      entries.push({ gatewayRef: ref, amountPaise: amt, currency, txAt: at });
-    }
-    return entries;
-  }
-}
-
-const mockGateway = new MockGateway();
-
 // razorpay.ts only type-imports from this file, so the value import below is
 // cycle-free at runtime.
+import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { isRazorpayActive, razorpayGateway } from './razorpay.js';
 
 /**
- * Single source of truth for which gateway is active. Razorpay wins whenever its
- * key pair is configured (or when explicitly named); otherwise the mock keeps
- * dev/test flows network-free.
+ * Gateways by name. Razorpay is the only one `src/` knows. Tests register a scriptable
+ * stand-in (test/support/test-gateway.ts) from their setup file, so no mock gateway ships in
+ * the runtime app and none can be selected by configuration.
+ */
+const registry = new Map<string, PaymentGateway>([[razorpayGateway.name, razorpayGateway]]);
+
+/** Test setup only. */
+export function registerGateway(gateway: PaymentGateway): void {
+  registry.set(gateway.name, gateway);
+}
+
+/**
+ * The active gateway: Razorpay whenever its keys are configured, otherwise whatever a test
+ * registered. With neither, fail loudly (503) instead of inventing one.
  */
 export function getGateway(name?: string): PaymentGateway {
-  if (name === 'razorpay' || (name === undefined && isRazorpayActive())) {
-    return razorpayGateway;
+  const resolved =
+    name !== undefined
+      ? registry.get(name)
+      : isRazorpayActive()
+        ? razorpayGateway
+        : [...registry.values()].find((g) => g !== razorpayGateway);
+  if (!resolved) {
+    if (name) throw AppError.validation(`Unknown payment gateway '${name}'`);
+    throw new AppError(503, ErrorCode.PaymentFailed, 'No payment gateway is configured');
   }
-  return mockGateway;
+  return resolved;
 }

@@ -1,13 +1,27 @@
 import { and, desc, eq, sql, sum } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
-import { billingStatements, payouts } from '@/db/schema/index.js';
+import { billingStatements, payouts, settlementExceptions } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { previewCycle, runCycle } from '@/shared/settlement/run-cycle.js';
-import { retryPayout, transitionPayout } from '@/shared/settlement/transition-payout.js';
+import { recordAudit } from '@/shared/audit.js';
+import { casStatus } from '@/shared/db/cas.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
+import { computeCycleAggregate } from '@/shared/settlement/payout-math.js';
+import { findOwedOrderIds, reconstructLegacyPayouts } from '@/shared/settlement/reconstruct.js';
+import { normalizeUtr, retryPayout, transitionPayout } from '@/shared/settlement/transition-payout.js';
 import { runMonthlyClose } from '@/shared/settlement/statement.js';
+import type { Executor } from '@/shared/db/executor.js';
+import { matchBankStatement, parseBankStatementCsv } from '@/shared/settlement/bank-statement.js';
 import type {
+  BankStatementBody,
+  CancelPayoutBody,
+  InitiateBody,
+  ExceptionListQuery,
+  HistoricalRunBody,
+  OwedQuery,
+  ResolveExceptionBody,
   BillingCloseBody,
   BillingStatementsQuery,
   MarkCompleteBody,
@@ -55,8 +69,8 @@ export async function listPayouts(input: { query: z.infer<typeof PayoutListQuery
       amountPaise: Number(p.netPaise),
       status: mapStatus(p.status),
       bankAccountMasked: p.bankAccount ? maskAccount(p.bankAccount.accountNumber) : '—',
-      bankConfirmationRef: p.gatewayPayoutId,
-      retryCount: 0,
+      bankConfirmationRef: p.bankConfirmationRef,
+      retryCount: p.retryCount,
       initiatedAt: p.initiatedAt ? p.initiatedAt.toISOString() : null,
       settledAt: p.completedAt ? p.completedAt.toISOString() : null,
       createdAt: p.createdAt.toISOString(),
@@ -113,8 +127,8 @@ export async function getPayout(id: string) {
     amountPaise: Number(p.netPaise),
     status: mapStatus(p.status),
     bankAccountMasked: p.bankAccount ? maskAccount(p.bankAccount.accountNumber) : '—',
-    bankConfirmationRef: p.gatewayPayoutId,
-    retryCount: 0,
+    bankConfirmationRef: p.bankConfirmationRef,
+    retryCount: p.retryCount,
     initiatedAt: p.initiatedAt ? p.initiatedAt.toISOString() : null,
     settledAt: p.completedAt ? p.completedAt.toISOString() : null,
     statementUrl: p.statementUrl,
@@ -144,22 +158,69 @@ export async function getTailOfCycle() {
 export async function previewPayoutCycle(input: { body: z.infer<typeof PayoutPreviewBody> }) {
   const aggregate = await previewCycle({
     storeId: input.body.storeId,
-    cycleStart: new Date(input.body.cycleStart),
-    cycleEnd: new Date(input.body.cycleEnd),
+    cutoff: new Date(input.body.cutoff),
   });
   return ok(serializeAggregate(aggregate));
+}
+
+type ApprovalInput = { approvalId?: string | undefined; reason?: string | undefined };
+
+/** Payout money actions: second-admin approval above the threshold, audit in the same transaction. */
+function payoutGate<R extends { id: string; storeId: string; netPaise: bigint }>(opts: {
+  auth: AccessTokenPayload;
+  action: string;
+  approval?: { kind: string; payload: (row: R) => Record<string, unknown> } | undefined;
+  input?: ApprovalInput | undefined;
+  note?: string | undefined;
+}) {
+  return (tx: Executor, row: R) =>
+    gateMoneyAction(tx, {
+      auth: opts.auth,
+      action: opts.action,
+      resourceKind: 'payout',
+      resourceId: row.id,
+      ...(opts.approval && {
+        approval: {
+          kind: opts.approval.kind,
+          subjectId: row.id,
+          payload: opts.approval.payload(row),
+          amountPaise: Number(row.netPaise),
+          approvalId: opts.input?.approvalId,
+          reason: opts.input?.reason,
+        },
+      }),
+      after: { storeId: row.storeId, netPaise: Number(row.netPaise) },
+      note: opts.note ?? opts.input?.reason,
+    });
 }
 
 export async function runPayoutCycle(input: {
   body: z.infer<typeof PayoutRunBody>;
   auth: AccessTokenPayload;
 }) {
+  const { body, auth } = input;
+  const cutoff = new Date(body.cutoff);
   const result = await runCycle({
-    storeId: input.body.storeId,
-    cycleStart: new Date(input.body.cycleStart),
-    cycleEnd: new Date(input.body.cycleEnd),
-    bankAccountId: input.body.bankAccountId,
-    actor: { type: 'admin', id: input.auth.sub },
+    storeId: body.storeId,
+    cutoff,
+    bankAccountId: body.bankAccountId,
+    actor: { type: 'admin', id: auth.sub },
+    gate: (tx, aggregate) =>
+      gateMoneyAction(tx, {
+        auth,
+        action: 'payout.run',
+        resourceKind: 'payout',
+        resourceId: body.storeId,
+        approval: {
+          kind: 'payout_run',
+          subjectId: body.storeId,
+          payload: { storeId: body.storeId, cutoff: cutoff.toISOString(), bankAccountId: body.bankAccountId },
+          amountPaise: Number(aggregate.netPaise),
+          approvalId: body.approvalId,
+          reason: body.reason,
+        },
+        after: { cutoff: cutoff.toISOString(), orderCount: aggregate.orderCount, netPaise: Number(aggregate.netPaise) },
+      }),
   });
   if (result.alreadyExisted) {
     throw new AppError(
@@ -174,11 +235,21 @@ export async function runPayoutCycle(input: {
   });
 }
 
-export async function initiatePayout(input: { id: string; auth: AccessTokenPayload }) {
+export async function initiatePayout(input: {
+  id: string;
+  body: z.infer<typeof InitiateBody>;
+  auth: AccessTokenPayload;
+}) {
   const r = await transitionPayout({
     payoutId: input.id,
     toStatus: 'processing',
     actor: { type: 'admin', id: input.auth.sub },
+    gate: payoutGate({
+      auth: input.auth,
+      action: 'payout.initiate',
+      approval: { kind: 'payout_initiate', payload: (p) => ({ payoutId: p.id }) },
+      input: input.body,
+    }),
   });
   return ok(r);
 }
@@ -188,11 +259,19 @@ export async function markPayoutComplete(input: {
   body: z.infer<typeof MarkCompleteBody>;
   auth: AccessTokenPayload;
 }) {
+  const utr = normalizeUtr(input.body.bankConfirmationRef);
   const r = await transitionPayout({
     payoutId: input.id,
     toStatus: 'completed',
-    bankConfirmationRef: input.body.bankConfirmationRef,
+    bankConfirmationRef: utr,
     actor: { type: 'admin', id: input.auth.sub },
+    gate: payoutGate({
+      auth: input.auth,
+      action: 'payout.mark_complete',
+      approval: { kind: 'payout_complete', payload: (p) => ({ payoutId: p.id, utr }) },
+      input: input.body,
+      note: `UTR ${utr}`,
+    }),
   });
   return ok(r);
 }
@@ -207,6 +286,22 @@ export async function markPayoutFailed(input: {
     toStatus: 'failed',
     failureReason: input.body.reason,
     actor: { type: 'admin', id: input.auth.sub },
+    gate: payoutGate({ auth: input.auth, action: 'payout.mark_failed', note: input.body.reason }),
+  });
+  return ok(r);
+}
+
+export async function cancelPayout(input: {
+  id: string;
+  body: z.infer<typeof CancelPayoutBody>;
+  auth: AccessTokenPayload;
+}) {
+  const r = await transitionPayout({
+    payoutId: input.id,
+    toStatus: 'cancelled',
+    reason: input.body.reason,
+    actor: { type: 'admin', id: input.auth.sub },
+    gate: payoutGate({ auth: input.auth, action: 'payout.cancel', note: input.body.reason }),
   });
   return ok(r);
 }
@@ -215,12 +310,45 @@ export async function retryFailedPayout(input: { id: string; auth: AccessTokenPa
   const r = await retryPayout({
     payoutId: input.id,
     actor: { type: 'admin', id: input.auth.sub },
+    gate: payoutGate({ auth: input.auth, action: 'payout.retry' }),
   });
   return ok(r);
 }
 
-export async function closeBillingPeriod(input: { body: z.infer<typeof BillingCloseBody> }) {
-  const r = await runMonthlyClose({ period: input.body.period });
+/** Match a bank statement CSV to completed payouts by UTR + amount. */
+export async function importBankStatement(input: {
+  body: z.infer<typeof BankStatementBody>;
+  auth: AccessTokenPayload;
+}) {
+  const parsed = parseBankStatementCsv(input.body.csv);
+  const matches = await db.transaction(async (tx) => {
+    const m = await matchBankStatement(tx, parsed.rows);
+    await recordAudit(
+      {
+        actor: input.auth,
+        action: 'payout.bank_statement_import',
+        resourceKind: 'payout',
+        after: {
+          lines: parsed.rows.length,
+          matched: m.filter((x) => x.result === 'matched').length,
+          problems: m.filter((x) => !['matched', 'already_matched'].includes(x.result)).length,
+        },
+      },
+      { tx },
+    );
+    return m;
+  });
+  return ok({
+    errors: parsed.errors,
+    results: matches.map((m) => ({ ...m, expectedPaise: m.expectedPaise === undefined ? undefined : Number(m.expectedPaise) })),
+  });
+}
+
+export async function closeBillingPeriod(input: {
+  body: z.infer<typeof BillingCloseBody>;
+  auth: AccessTokenPayload;
+}) {
+  const r = await runMonthlyClose({ period: input.body.period, actor: input.auth });
   return ok({
     period: r.period,
     statementCount: r.statements.length,
@@ -279,13 +407,20 @@ function shapeStatement(row: typeof billingStatements.$inferSelect) {
 function serializeAggregate(a: import('@/shared/settlement/payout-math.js').CycleAggregate) {
   return {
     grossPaise: Number(a.grossPaise),
+    feesWithheldPaise: Number(a.feesWithheldPaise),
+    returnedItemsPaise: Number(a.returnedItemsPaise),
+    discountReimbursementPaise: Number(a.discountReimbursementPaise),
+    storeCashHeldPaise: Number(a.storeCashHeldPaise),
     commissionPaise: Number(a.commissionPaise),
     commissionTaxPaise: Number(a.commissionTaxPaise),
+    tcsPaise: Number(a.tcsPaise),
     refundsHeldPaise: Number(a.refundsHeldPaise),
+    disputeHoldPaise: Number(a.disputeHoldPaise),
     adjustmentsPaise: Number(a.adjustmentsPaise),
     disputeLiabilitiesPaise: Number(a.disputeLiabilitiesPaise),
-    disputeHoldPaise: Number(a.disputeHoldPaise),
-    tcsPaise: Number(a.tcsPaise),
+    recoveriesPaise: Number(a.recoveriesPaise),
+    carriedInPaise: Number(a.carriedInPaise),
+    carriedForwardPaise: Number(a.carriedForwardPaise),
     netPaise: Number(a.netPaise),
     orderCount: a.orderCount,
     includedOrderIds: a.includedOrderIds,
@@ -294,42 +429,151 @@ function serializeAggregate(a: import('@/shared/settlement/payout-math.js').Cycl
   };
 }
 
+/**
+ * Per IST month: what was paid, and whether the month's statements are closed. A month is
+ * `closed` only when every store that had a live payout in it has a closed statement.
+ */
 export async function getBillingConsole() {
-  // Aggregate payouts by year-month bucket.
+  const month = sql<string>`to_char(${payouts.cycleEnd} AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM')`;
+  const live = sql`${payouts.status} NOT IN ('failed', 'superseded', 'cancelled')`;
   const rows = await db
     .select({
-      month: sql<string>`to_char(${payouts.cycleStart}, 'YYYY-MM')`,
+      period: month,
       storesIncluded: sql<number>`COUNT(DISTINCT ${payouts.storeId})::int`,
       totalGrossPaise: sum(payouts.grossPaise),
       totalCommissionPaise: sum(payouts.commissionPaise),
       totalNetPaise: sum(payouts.netPaise),
-      anyPending: sql<boolean>`BOOL_OR(${payouts.status} = 'pending')`,
       anyProcessing: sql<boolean>`BOOL_OR(${payouts.status} = 'processing')`,
     })
     .from(payouts)
-    .groupBy(sql`to_char(${payouts.cycleStart}, 'YYYY-MM')`)
-    .orderBy(desc(sql`to_char(${payouts.cycleStart}, 'YYYY-MM')`));
+    .where(live)
+    .groupBy(month)
+    .orderBy(desc(month));
+
+  const closedByPeriod = new Map(
+    (
+      await db
+        .select({ period: billingStatements.period, n: sql<number>`COUNT(*)::int` })
+        .from(billingStatements)
+        .where(eq(billingStatements.status, 'closed'))
+        .groupBy(billingStatements.period)
+    ).map((r) => [r.period, r.n]),
+  );
 
   return ok(
     rows.map((r) => {
-      const [year, mon] = r.month.split('-');
-      const d = new Date(Number(year), Number(mon) - 1, 1);
-      const period = d.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
-      const status: 'open' | 'closing' | 'closed' = r.anyProcessing
-        ? 'closing'
-        : r.anyPending
-          ? 'open'
-          : 'closed';
+      const closedStores = closedByPeriod.get(r.period) ?? 0;
+      const status: 'open' | 'closing' | 'closed' =
+        closedStores >= r.storesIncluded ? 'closed' : r.anyProcessing ? 'closing' : 'open';
       return {
-        period,
+        period: r.period,
         status,
         storesIncluded: r.storesIncluded,
+        statementsClosed: closedStores,
         totalGrossPaise: Number(r.totalGrossPaise ?? 0),
         totalCommissionPaise: Number(r.totalCommissionPaise ?? 0),
         totalNetPaise: Number(r.totalNetPaise ?? 0),
-        closedAt: status === 'closed' ? null : null,
-        gstReturnStatus: 'pending' as const,
       };
     }),
   );
+}
+
+/** Rebuild which orders legacy payouts paid, and report what cannot be proven. Idempotent. */
+export async function reconstructLegacy(input: { auth: AccessTokenPayload }) {
+  const report = await db.transaction(async (tx) => {
+    const r = await reconstructLegacyPayouts(tx);
+    await recordAudit(
+      { actor: input.auth, action: 'settlement.reconstruct_legacy', resourceKind: 'payout', after: r },
+      { tx },
+    );
+    return r;
+  });
+  return ok(report);
+}
+
+/** What history owes: closed pre-cut-over orders no payout claimed (and no open exception doubts). */
+export async function getOwed(input: { query: z.infer<typeof OwedQuery> }) {
+  const orderIds = await findOwedOrderIds(db, input.query);
+  if (!input.query.storeId) return ok({ orderCount: orderIds.length, orderIds });
+  const agg = await computeCycleAggregate(db, {
+    storeId: input.query.storeId,
+    cutoff: new Date(),
+    orderIds,
+  });
+  return ok({ ...serializeAggregate(agg), orderIds });
+}
+
+export async function listExceptions(input: { query: z.infer<typeof ExceptionListQuery> }) {
+  const rows = await db
+    .select()
+    .from(settlementExceptions)
+    .where(input.query.status ? eq(settlementExceptions.status, input.query.status) : undefined)
+    .orderBy(desc(settlementExceptions.createdAt))
+    .limit(input.query.limit);
+  return ok(
+    rows.map((r) => ({
+      ...r,
+      expectedPaise: Number(r.expectedPaise),
+      foundPaise: Number(r.foundPaise),
+    })),
+  );
+}
+
+export async function resolveException(input: {
+  id: string;
+  body: z.infer<typeof ResolveExceptionBody>;
+  auth: AccessTokenPayload;
+}) {
+  await db.transaction(async (tx) => {
+    const row = await casStatus(tx, settlementExceptions, input.id, 'open', {
+      status: 'resolved',
+      resolutionNote: input.body.note,
+      resolvedBy: input.auth.sub,
+      resolvedAt: new Date(),
+    });
+    await recordAudit(
+      {
+        actor: input.auth,
+        action: 'settlement.exception_resolved',
+        resourceKind: 'settlement_exception',
+        resourceId: row.id,
+        note: input.body.note,
+      },
+      { tx },
+    );
+  });
+  return ok({ id: input.id, status: 'resolved' });
+}
+
+/** Pay owed historical orders. Maker-checker above the configured threshold; audited in the same transaction. */
+export async function runHistoricalSettlement(input: {
+  body: z.infer<typeof HistoricalRunBody>;
+  auth: AccessTokenPayload;
+}) {
+  const { body, auth } = input;
+  const orderIds = [...new Set(body.orderIds)].sort();
+  const result = await runCycle({
+    storeId: body.storeId,
+    cutoff: new Date(),
+    bankAccountId: body.bankAccountId,
+    actor: { type: 'admin', id: auth.sub },
+    only: { kind: 'historical', orderIds },
+    gate: (tx, aggregate) =>
+      gateMoneyAction(tx, {
+        auth,
+        action: 'settlement.historical_run',
+        resourceKind: 'payout',
+        resourceId: body.storeId,
+        approval: {
+          kind: 'historical_settlement',
+          subjectId: body.storeId,
+          payload: { storeId: body.storeId, orderIds, bankAccountId: body.bankAccountId },
+          amountPaise: Number(aggregate.netPaise),
+          approvalId: body.approvalId,
+          reason: body.reason,
+        },
+        after: { orderCount: orderIds.length, netPaise: Number(aggregate.netPaise) },
+      }),
+  });
+  return ok({ payoutId: result.payoutId, aggregate: serializeAggregate(result.aggregate) });
 }

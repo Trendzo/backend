@@ -74,10 +74,3 @@ export const CreateConsumerBody = z.object({
   password: z.string().min(4).max(72).optional(),
   genderPreference: z.enum(['her', 'him', 'unisex']).optional(),
 });
-
-export const MintTestBody = z
-  .object({
-    legalName: z.string().trim().min(1).max(120).optional(),
-    storeId: z.string().optional(),
-  })
-  .default({});

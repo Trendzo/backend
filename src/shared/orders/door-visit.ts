@@ -13,10 +13,10 @@ import {
   orderItems,
   orderTransitions,
   orders,
-  platformConfig,
   returns,
   variants,
 } from '@/db/schema/index.js';
+import { readConfigNumber } from '@/shared/config/read.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { logTransitionMarker, transitionOrder } from './transition.js';
@@ -63,18 +63,6 @@ const NEEDS_EVIDENCE = new Set<DoorDecision>(['refused', 'return_rejected']);
 // one-shot extension match the values used by the dashboard's prior mock.
 const DEFAULT_TRY_ON_WINDOW_SECONDS = 600;
 const DEFAULT_TRY_ON_EXTENSION_SECONDS = 300;
-
-async function readConfigNumber(
-  database: typeof Db,
-  key: string,
-  fallback: number,
-): Promise<number> {
-  const row = await database.query.platformConfig.findFirst({
-    where: eq(platformConfig.key, key),
-  });
-  if (!row) return fallback;
-  return typeof row.value === 'number' ? (row.value as number) : fallback;
-}
 
 export async function openDoor(
   database: typeof Db,
@@ -430,13 +418,6 @@ export async function closeDoor(
       returnIds,
     },
   });
-  if (toStatus === 'delivered') {
-    // Dormant defense: cod+try_and_buy is rejected at quote, but every delivered
-    // path settles a still-pending COD payment to keep the capture invariant.
-    const { settleCodPaymentOnDelivery } = await import('@/shared/payments/settle-cod.js');
-    await settleCodPaymentOnDelivery(database, { orderId }).catch(() => undefined);
-  }
-
   return {
     orderId,
     toStatus,

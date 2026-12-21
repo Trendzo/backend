@@ -13,15 +13,15 @@
  * call won the flip.
  */
 import { and, eq, sql } from 'drizzle-orm';
-import type { db as Db } from '@/db/client.js';
+import { inTransaction, type DbOrTx } from '@/shared/db/executor.js';
 import { orderItems, variants } from '@/db/schema/index.js';
 
 export async function releaseUnfinalizedReservations(
-  database: typeof Db,
+  database: DbOrTx,
   orderId: string,
 ): Promise<{ releasedCount: number }> {
   let releasedCount = 0;
-  await database.transaction(async (tx) => {
+  await inTransaction(database, async (tx) => {
     const items = await tx
       .select({ id: orderItems.id, variantId: orderItems.variantId, qty: orderItems.qty })
       .from(orderItems)

@@ -8,6 +8,7 @@ import { eq } from 'drizzle-orm';
 import { db, pool } from '@/db/client.js';
 import { orders } from '@/db/schema/index.js';
 import { buildApp } from '@/app.js';
+import { captureGatewayPayment } from './helpers/money-kit.js';
 import {
   bearer,
   makeAccount,
@@ -54,7 +55,10 @@ async function place(c: Consumer, deliveryMethod: 'standard' | 'pickup', forStor
     },
   });
   expect(res.statusCode).toBe(200);
-  return data(res).orderId as string;
+  const orderId = data(res).orderId as string;
+  // A UPI order is born pending; the customer's captured payment is what routes it to the store.
+  await captureGatewayPayment(orderId);
+  return orderId;
 }
 
 const setPlacedAt = (id: string, iso: string) =>

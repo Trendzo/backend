@@ -21,6 +21,7 @@ import { db } from '@/db/client.js';
 import { platformConfig } from '@/db/schema/index.js';
 import { env } from '@/config/env.js';
 import { ok } from '@/shared/http/envelope.js';
+import { ORDER_CLOSE_AFTER_DAYS } from '@/shared/returns/returnable.js';
 
 /** Fallbacks mirror the reading code so the app degrades the same way the server does. */
 const D = {
@@ -39,7 +40,6 @@ const D = {
   welcomePoints: 100,
   acceptanceWindowSeconds: 180,
   paymentAbandonMinutes: 30,
-  orderCloseAfterDays: 7,
   pickupNoshowCancelDays: 3,
   holdingWindowDays: 14,
   surge: 1,
@@ -52,7 +52,7 @@ const KEYS = [
   'min_redeemable_points', 'max_redeem_fraction_bp',
   'loyalty_tier_silver_min', 'loyalty_tier_gold_min', 'loyalty_tier_platinum_min',
   'referrer_points', 'referred_points', 'welcome_points',
-  'acceptance_window_seconds', 'payment_abandon_minutes', 'order_close_after_days',
+  'acceptance_window_seconds', 'payment_abandon_minutes',
   'pickup_noshow_cancel_days', 'holding_window_days',
   'base_delivery_fee_table', 'surge_multiplier',
 ];
@@ -155,7 +155,7 @@ const appConfigRoutes: FastifyPluginAsyncZod = async (app) => {
       orderLifecycle: {
         acceptanceWindowSeconds: num('acceptance_window_seconds', D.acceptanceWindowSeconds),
         paymentAbandonMinutes: num('payment_abandon_minutes', D.paymentAbandonMinutes),
-        orderCloseAfterDays: num('order_close_after_days', D.orderCloseAfterDays),
+        orderCloseAfterDays: ORDER_CLOSE_AFTER_DAYS, // derived from the return window, not configurable
         pickupNoshowCancelDays: num('pickup_noshow_cancel_days', D.pickupNoshowCancelDays),
         holdingWindowDays: num('holding_window_days', D.holdingWindowDays),
       },

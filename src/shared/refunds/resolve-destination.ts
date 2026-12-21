@@ -17,8 +17,8 @@
 import { isCodPaymentRef, isRazorpayPaymentRef } from '@/shared/payments/razorpay.js';
 
 export type TenderRail =
-  /** Real gateway refund, or the dev/test simulation of one. */
-  | { destination: 'original_tender'; mode: 'gateway' | 'simulated' }
+  /** A real gateway refund against a captured payment. */
+  | { destination: 'original_tender' }
   /** Physical cash. `handoverId` non-null ⇒ the cash is ALREADY handed; born succeeded. */
   | { destination: 'cash'; handoverId: string | null; amountPaise: number }
   /** No automatic rail exists. Born pending on the admin payout desk. */
@@ -31,15 +31,12 @@ export type ResolveDestinationInput = {
   channel: 'return' | 'cancellation';
   /** Unclaimed cash already handed for these returns, if any. */
   handover: { id: string; availablePaise: number } | null;
-  gatewayActive: boolean;
-  /** `env.NODE_ENV !== 'production'`, injected. */
-  simulationAllowed: boolean;
 };
 
 export function resolveTenderDestination(input: ResolveDestinationInput): TenderRail {
   // 1. The happy path: a real capture we can reverse through the gateway.
-  if (input.gatewayActive && isRazorpayPaymentRef(input.sourceGatewayRef)) {
-    return { destination: 'original_tender', mode: 'gateway' };
+  if (isRazorpayPaymentRef(input.sourceGatewayRef)) {
+    return { destination: 'original_tender' };
   }
 
   const isCod =
@@ -65,16 +62,9 @@ export function resolveTenderDestination(input: ResolveDestinationInput): Tender
     };
   }
 
-  // 5. Mock/legacy prepaid refs. Dev and test only.
-  if (input.simulationAllowed) {
-    return { destination: 'original_tender', mode: 'simulated' };
-  }
-
-  // 6. Production, and no rail can carry this. Park it — never fabricate a success.
+  // 5. No rail can carry this. Park it on the payout desk — never fabricate a success.
   return {
     destination: 'manual_payout',
-    reason: input.gatewayActive
-      ? `Unrefundable source reference '${input.sourceGatewayRef ?? 'none'}'`
-      : 'Payment gateway is not configured — cannot issue an automatic refund',
+    reason: `Unrefundable source reference '${input.sourceGatewayRef ?? 'none'}'`,
   };
 }

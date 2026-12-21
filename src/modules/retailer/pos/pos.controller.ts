@@ -1,3 +1,4 @@
+import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { and, desc, eq, gte, ilike, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -325,14 +326,17 @@ export async function listSales(input: { auth: Auth; query: z.infer<typeof ListS
     orderBy: desc(posSales.completedAt),
     limit: query.limit,
     offset: query.offset,
-    with: { invoice: { columns: { invoiceNumber: true, pdfUrl: true } } },
+    with: { invoice: { columns: { invoiceNumber: true, pdfUrl: true, pdfKey: true } } },
   });
   const countRows = await db
     .select({ count: sql<number>`count(*)::int` })
     .from(posSales)
     .where(and(...filters));
 
-  return ok({ rows: rows.map(shapeSaleRow), total: countRows[0]?.count ?? 0 });
+  const shaped = await Promise.all(
+    rows.map(async (r) => shapeSaleRow(r, r.invoice ? await documentPdfUrl(r.invoice) : null)),
+  );
+  return ok({ rows: shaped, total: countRows[0]?.count ?? 0 });
 }
 
 export async function getSale(input: { auth: Auth; id: string }) {
@@ -343,7 +347,7 @@ export async function getSale(input: { auth: Auth; id: string }) {
       items: true,
       payments: true,
       returnLines: true,
-      invoice: { columns: { id: true, invoiceNumber: true, pdfUrl: true } },
+      invoice: { columns: { id: true, invoiceNumber: true, pdfUrl: true, pdfKey: true } },
     },
   });
   if (!sale) throw new AppError(404, ErrorCode.NotFound, 'Sale not found');
@@ -353,8 +357,12 @@ export async function getSale(input: { auth: Auth; id: string }) {
     db,
     sale.items.map((i) => i.id),
   );
+  const { invoice, ...saleRest } = sale;
   return ok({
-    ...sale,
+    ...saleRest,
+    invoice: invoice
+      ? { id: invoice.id, invoiceNumber: invoice.invoiceNumber, pdfUrl: await documentPdfUrl(invoice) }
+      : null,
     items: sale.items.map((i) => {
       const returnedQty = returned.get(i.id) ?? 0;
       return { ...i, returnedQty, returnableQty: Math.max(0, i.qty - returnedQty) };
@@ -429,7 +437,7 @@ export async function getSaleInvoice(input: { auth: Auth; id: string }) {
   return ok({
     id: sale.invoice.id,
     number: sale.invoice.invoiceNumber,
-    pdfUrl: sale.invoice.pdfUrl,
+    pdfUrl: await documentPdfUrl(sale.invoice),
   });
 }
 
@@ -845,14 +853,15 @@ export async function openDrawer(input: { auth: Auth }) {
 
 function shapeSaleRow(
   row: typeof posSales.$inferSelect & {
-    invoice: { invoiceNumber: string; pdfUrl: string | null } | null;
+    invoice: { invoiceNumber: string } | null;
   },
+  pdfUrl: string | null,
 ) {
   return {
     id: row.id,
     status: row.status,
     invoiceNumber: row.invoice?.invoiceNumber ?? null,
-    pdfUrl: row.invoice?.pdfUrl ?? null,
+    pdfUrl,
     customerName: row.customerNameSnap,
     customerPhone: row.customerPhoneSnap,
     payablePaise: row.payablePaise,

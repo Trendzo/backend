@@ -28,12 +28,9 @@ import { placeOrder } from '@/shared/orders/place-order.js';
 import { placeGroupOrder } from '@/shared/orders/place-group-order.js';
 import { cancelOrder } from '@/shared/orders/cancel.js';
 import { transitionOrder } from '@/shared/orders/transition.js';
-import {
-  createRazorpayOrder,
-  isRazorpayActive,
-  razorpayKeyId,
-  verifyCheckoutSignature,
-} from '@/shared/payments/razorpay.js';
+import { verifyCheckoutSignature } from '@/shared/payments/razorpay.js';
+import { getGateway } from '@/shared/payments/gateway.js';
+import { mintGatewayCheckout } from '@/shared/payments/checkout-order.js';
 import {
   failGatewayCheckout,
   settleGatewayCapture,
@@ -198,9 +195,6 @@ async function assertGatewayOrderOwnership(gatewayOrderId: string, consumerId: s
  */
 export async function verifyPayment(input: { auth: Auth; body: z.infer<typeof VerifyPaymentBody> }) {
   const { body } = input;
-  if (!isRazorpayActive()) {
-    throw new AppError(503, ErrorCode.InternalError, 'Payment gateway is not configured');
-  }
   await assertGatewayOrderOwnership(body.razorpayOrderId, input.auth.sub);
   const okSig = verifyCheckoutSignature({
     razorpayOrderId: body.razorpayOrderId,
@@ -210,11 +204,14 @@ export async function verifyPayment(input: { auth: Auth; body: z.infer<typeof Ve
   if (!okSig) {
     throw new AppError(400, ErrorCode.ValidationError, 'Payment signature verification failed');
   }
-  const r = await settleGatewayCapture(db, {
-    gatewayOrderId: body.razorpayOrderId,
-    razorpayPaymentId: body.razorpayPaymentId,
-  });
-  return ok({ verified: true, orderIds: r.settledOrderIds });
+  // The signature proves the ids belong together, not how much was paid or whether it was
+  // captured — ask the gateway. A payment it cannot find is not settled on the client's word.
+  const payment = await getGateway().fetchPayment(body.razorpayPaymentId);
+  if (!payment) {
+    throw new AppError(409, ErrorCode.PaymentFailed, 'Payment not found at the gateway yet — try again shortly');
+  }
+  const r = await settleGatewayCapture(db, { gatewayOrderId: body.razorpayOrderId, payment });
+  return ok({ verified: r.verdict === 'captured', orderIds: r.settledOrderIds });
 }
 
 /** Checkout dismissed / failed on the device — fail the pending attempt so retry owns it. */
@@ -237,9 +234,6 @@ export async function reportPaymentFailed(input: {
  * Razorpay order, moves payment_failed → pending, returns a new Checkout block.
  */
 export async function retryPayment(input: { auth: Auth; id: string }) {
-  if (!isRazorpayActive()) {
-    throw new AppError(503, ErrorCode.InternalError, 'Payment gateway is not configured');
-  }
   const order = await db.query.orders.findFirst({
     where: and(eq(orders.id, input.id), eq(orders.consumerId, input.auth.sub)),
   });
@@ -259,7 +253,7 @@ export async function retryPayment(input: { auth: Auth; id: string }) {
   });
   if (!last) throw new AppError(409, ErrorCode.InvalidState, 'Order has no payment attempt');
 
-  const rzpOrder = await createRazorpayOrder({
+  const block = await mintGatewayCheckout({
     amountPaise: last.amountPaise,
     receipt: order.id,
     notes: { orderId: order.id, retryOf: last.id },
@@ -278,7 +272,7 @@ export async function retryPayment(input: { auth: Auth; id: string }) {
       method: last.method,
       amountPaise: last.amountPaise,
       status: 'pending',
-      gatewayOrderId: rzpOrder.id,
+      gatewayOrderId: block.gatewayOrderId,
       previousPaymentId: last.id,
       idempotencyKey: `${last.idempotencyKey}#r${Date.now().toString(36)}`,
     });
@@ -293,16 +287,7 @@ export async function retryPayment(input: { auth: Auth; id: string }) {
       metadata: { paymentId: newPaymentId },
     });
   }
-  return ok({
-    orderId: order.id,
-    payment: {
-      gateway: 'razorpay' as const,
-      keyId: razorpayKeyId(),
-      gatewayOrderId: rzpOrder.id,
-      amountPaise: last.amountPaise,
-      currency: 'INR' as const,
-    },
-  });
+  return ok({ orderId: order.id, payment: block });
 }
 
 /**
@@ -311,9 +296,6 @@ export async function retryPayment(input: { auth: Auth; id: string }) {
  * returns a single Checkout block. Mirror of retryPayment for group checkouts.
  */
 export async function retryGroupPayment(input: { auth: Auth; groupId: string }) {
-  if (!isRazorpayActive()) {
-    throw new AppError(503, ErrorCode.InternalError, 'Payment gateway is not configured');
-  }
   const children = await db.query.orders.findMany({
     where: and(eq(orders.groupId, input.groupId), eq(orders.consumerId, input.auth.sub)),
   });
@@ -343,7 +325,7 @@ export async function retryGroupPayment(input: { auth: Auth; groupId: string }) 
   }
   const chargePaise = attempts.reduce((s, a) => s + a.last.amountPaise, 0);
 
-  const rzpOrder = await createRazorpayOrder({
+  const block = await mintGatewayCheckout({
     amountPaise: chargePaise,
     receipt: input.groupId,
     notes: { groupId: input.groupId, retry: 'true' },
@@ -363,7 +345,7 @@ export async function retryGroupPayment(input: { auth: Auth; groupId: string }) 
         method: a.last.method,
         amountPaise: a.last.amountPaise,
         status: 'pending',
-        gatewayOrderId: rzpOrder.id,
+        gatewayOrderId: block.gatewayOrderId,
         previousPaymentId: a.last.id,
         idempotencyKey: `${a.last.idempotencyKey}#r${suffix}`,
       });
@@ -380,16 +362,7 @@ export async function retryGroupPayment(input: { auth: Auth; groupId: string }) 
       }).catch(() => undefined);
     }
   }
-  return ok({
-    groupId: input.groupId,
-    payment: {
-      gateway: 'razorpay' as const,
-      keyId: razorpayKeyId(),
-      gatewayOrderId: rzpOrder.id,
-      amountPaise: chargePaise,
-      currency: 'INR' as const,
-    },
-  });
+  return ok({ groupId: input.groupId, payment: block });
 }
 
 /* ── Return eligibility ───────────────────────────────────────────────────── */
@@ -512,7 +485,7 @@ function shapeOrderDetail(
         id: string;
         destination: string;
         amountPaise: number;
-        status: 'pending' | 'succeeded' | 'failed';
+        status: 'pending' | 'processing' | 'succeeded' | 'failed';
         settledAt: Date | null;
         previousDisbursementId: string | null;
         cashHandover?: { channel: string; handedAt: Date } | null;

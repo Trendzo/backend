@@ -14,6 +14,7 @@ import {
   clubbingDefault,
   promotionAppliedTo,
   promotionDiscountType,
+  promotionFundedBy,
   promotionIssuerType,
   promotionMechanism,
   promotionStatus,
@@ -40,6 +41,8 @@ export const promotions = pgTable(
     mechanism: promotionMechanism('mechanism').notNull(),
     discountType: promotionDiscountType('discount_type').notNull(),
     issuerType: promotionIssuerType('issuer_type').notNull(),
+    // Who pays for the discount. A retailer-issued promotion is always retailer-funded.
+    fundedBy: promotionFundedBy('funded_by').notNull().default('platform'),
     appliedTo: promotionAppliedTo('applied_to').notNull(), // for clubbing classification
     scope: jsonb('scope').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
     config: jsonb('config').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
@@ -78,6 +81,10 @@ export const promotions = pgTable(
         AND (${t.perConsumerLimit} IS NULL OR ${t.perConsumerLimit} >= 0)`,
     ),
     validityGuard: check('promotions_validity_guard', sql`${t.validUntil} > ${t.validFrom}`),
+    fundingGuard: check(
+      'promotions_retailer_funding_guard',
+      sql`${t.issuerType} <> 'retailer' OR ${t.fundedBy} = 'retailer'`,
+    ),
   }),
 );
 

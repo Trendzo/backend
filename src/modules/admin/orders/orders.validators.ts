@@ -20,27 +20,9 @@ export const OrderStatusEnum = z.enum([
 
 export const DeliveryMethodEnum = z.enum(['express', 'standard', 'pickup', 'try_and_buy']);
 export const PaymentMethodEnum = z.enum(['upi', 'card', 'cod', 'wallet', 'gift_card']);
-export const PaymentOutcomeEnum = z.enum(['succeeded', 'failed', 'pending']);
 
 export const IdParam = z.object({ id: z.string() });
 export const StoreIdParam = z.object({ storeId: z.string() });
-
-export const PlaceTestOrderBody = z.object({
-  storeId: z.string().min(1),
-  consumerId: z.string().min(1),
-  addressId: z.string().min(1).optional(),
-  items: z
-    .array(z.object({ variantId: z.string().min(1), qty: z.number().int().positive() }))
-    .min(1),
-  deliveryMethod: DeliveryMethodEnum,
-  paymentMethod: PaymentMethodEnum,
-  paymentOutcome: PaymentOutcomeEnum.default('succeeded'),
-  couponCode: z.string().trim().optional(),
-  voucherCode: z.string().trim().optional(),
-  pointsToRedeem: z.number().int().nonnegative().optional(),
-  applyWallet: z.boolean().optional(),
-  idempotencyKey: z.string().min(1).optional(),
-});
 
 export const ListOrdersQuery = z.object({
   status: OrderStatusEnum.optional(),

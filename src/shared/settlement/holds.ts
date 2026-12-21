@@ -1,26 +1,59 @@
 /**
- * §18 — Dispute holds. Active holds are pulled into the next runCycle and bound to that payout.
- * Release: mark released; if linked to a pending payout, decrement its disputeHoldPaise + netPaise.
+ * §18 — Dispute holds. An active, unattached hold is pulled into the store's next payout run
+ * and withheld from it (the payout records the amount and binds the hold to itself).
+ *
+ * Releasing a hold gives that money back to the retailer:
+ *   - not yet in any payout          → just marked released; the next run simply doesn't withhold it
+ *   - already bound to a payout      → marked released AND a credit adjustment is written so the
+ *     money is paid in the store's next cycle. The bound payout is never rewritten: it may already
+ *     be wired, and one rule for every payout state is easier to audit than a rebalance that
+ *     only works while a payout is still pending. (To release money sooner, void the pending
+ *     payout: its holds go back to unattached.)
+ *
+ * Pass `{ tx }` so a release commits with the decision that caused it.
  */
 import { and, eq } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import { payoutHolds, payouts } from '@/db/schema/index.js';
+import { customerIssues, payoutHolds } from '@/db/schema/index.js';
+import type { Executor } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
+import { recordAdjustment } from './adjustments.js';
 
-export async function createHold(input: {
-  storeId: string;
-  disputeId: string;
-  amountPaise: bigint | number;
-  reason: string;
-  adminId: string;
-}): Promise<{ holdId: string }> {
+export async function createHold(
+  input: {
+    storeId: string;
+    disputeId: string;
+    amountPaise: bigint | number;
+    reason: string;
+    adminId: string;
+  },
+  opts: { tx?: Executor } = {},
+): Promise<{ holdId: string }> {
+  const exec = opts.tx ?? db;
+  const amount = typeof input.amountPaise === 'bigint' ? input.amountPaise : BigInt(input.amountPaise);
+  if (amount <= 0n) {
+    throw new AppError(422, ErrorCode.ValidationError, 'Hold amount must be greater than zero');
+  }
+  // A hold must be about a real dispute of THIS store: otherwise it can never be released
+  // by a decision and silently freezes a retailer's money.
+  const [issue] = await exec
+    .select({ storeId: customerIssues.storeId, status: customerIssues.status })
+    .from(customerIssues)
+    .where(eq(customerIssues.id, input.disputeId))
+    .limit(1);
+  if (!issue || issue.storeId !== input.storeId) {
+    throw new AppError(422, ErrorCode.ValidationError, 'Dispute not found for this store');
+  }
+  if (issue.status === 'decided') {
+    throw new AppError(409, ErrorCode.InvalidState, 'That dispute is already decided');
+  }
   const id = newId('phd');
-  await db.insert(payoutHolds).values({
+  await exec.insert(payoutHolds).values({
     id,
     storeId: input.storeId,
     disputeId: input.disputeId,
-    amountPaise: typeof input.amountPaise === 'bigint' ? input.amountPaise : BigInt(input.amountPaise),
+    amountPaise: amount,
     reason: input.reason,
     status: 'active',
     createdByAdminId: input.adminId,
@@ -28,64 +61,59 @@ export async function createHold(input: {
   return { holdId: id };
 }
 
-export async function releaseHold(input: {
-  holdId: string;
-  reason: string;
-  adminId: string;
-}): Promise<{ holdId: string; rebalancedPayoutId: string | null }> {
-  return await db.transaction(async (tx) => {
-    const hold = await tx.query.payoutHolds.findFirst({
-      where: eq(payoutHolds.id, input.holdId),
-    });
-    if (!hold) throw new AppError(404, ErrorCode.NotFound, 'Hold not found');
-    if (hold.status !== 'active') {
-      throw new AppError(409, ErrorCode.InvalidState, `Hold is '${hold.status}', not 'active'`);
-    }
-
-    await tx
+export async function releaseHold(
+  input: { holdId: string; reason: string; adminId: string },
+  opts: { tx?: Executor } = {},
+): Promise<{ holdId: string; creditAdjustmentId: string | null }> {
+  const run = async (exec: Executor) => {
+    // One statement decides the winner: only one release of a hold can succeed.
+    const [hold] = await exec
       .update(payoutHolds)
       .set({
         status: 'released',
         releasedAt: new Date(),
         releasedReason: input.reason,
+        releasedByAdminId: input.adminId,
       })
-      .where(eq(payoutHolds.id, input.holdId));
-
-    // If bound to a pending payout, decrement that payout's disputeHoldPaise and recompute net.
-    let rebalancedPayoutId: string | null = null;
-    if (hold.payoutId) {
-      const payout = await tx.query.payouts.findFirst({ where: eq(payouts.id, hold.payoutId) });
-      if (payout) {
-        if (payout.status !== 'pending') {
-          throw new AppError(
-            409,
-            ErrorCode.InvalidState,
-            `Cannot rebalance payout ${payout.id}: status is '${payout.status}'`,
-          );
-        }
-        await tx
-          .update(payouts)
-          .set({
-            disputeHoldPaise: payout.disputeHoldPaise - hold.amountPaise,
-            netPaise: payout.netPaise + hold.amountPaise,
-          })
-          .where(eq(payouts.id, payout.id));
-        rebalancedPayoutId = payout.id;
-      }
+      .where(and(eq(payoutHolds.id, input.holdId), eq(payoutHolds.status, 'active')))
+      .returning();
+    if (!hold) {
+      const [current] = await exec.select().from(payoutHolds).where(eq(payoutHolds.id, input.holdId)).limit(1);
+      if (!current) throw new AppError(404, ErrorCode.NotFound, 'Hold not found');
+      throw new AppError(409, ErrorCode.InvalidState, `Hold is '${current.status}', not 'active'`);
     }
-
-    void input.adminId;
-    return { holdId: input.holdId, rebalancedPayoutId };
-  });
+    let creditAdjustmentId: string | null = null;
+    if (hold.payoutId) {
+      const r = await recordAdjustment(
+        {
+          storeId: hold.storeId,
+          direction: 'credit',
+          amountPaise: hold.amountPaise,
+          reason: `Hold ${hold.id} released (${input.reason}); it was withheld from payout ${hold.payoutId}`,
+          adminId: input.adminId,
+        },
+        { tx: exec },
+      );
+      creditAdjustmentId = r.adjustmentId;
+    }
+    return { holdId: hold.id, creditAdjustmentId };
+  };
+  return opts.tx ? run(opts.tx) : db.transaction(run);
 }
 
-/** Helper for the (future) dispute-resolution hook. Releases all active holds on a dispute. */
-export async function autoReleaseHoldsForDispute(disputeId: string, adminId: string): Promise<number> {
-  const active = await db.query.payoutHolds.findMany({
-    where: and(eq(payoutHolds.disputeId, disputeId), eq(payoutHolds.status, 'active')),
-  });
+/** Releases every active hold on a dispute. Joins the caller's transaction when given one. */
+export async function autoReleaseHoldsForDispute(
+  disputeId: string,
+  adminId: string,
+  opts: { tx?: Executor } = {},
+): Promise<number> {
+  const exec = opts.tx ?? db;
+  const active = await exec
+    .select({ id: payoutHolds.id })
+    .from(payoutHolds)
+    .where(and(eq(payoutHolds.disputeId, disputeId), eq(payoutHolds.status, 'active')));
   for (const h of active) {
-    await releaseHold({ holdId: h.id, reason: 'dispute_resolved', adminId });
+    await releaseHold({ holdId: h.id, reason: 'dispute_resolved', adminId }, opts);
   }
   return active.length;
 }

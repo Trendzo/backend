@@ -25,8 +25,6 @@ import type { db as Db } from '@/db/client.js';
 import { refundDisbursements, refundLines, refunds, returns } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
-import { isRazorpayActive } from '@/shared/payments/razorpay.js';
-import { simulatedMoneyAllowed } from '@/shared/payments/simulation-guard.js';
 import { claimCashHandover } from '@/shared/refunds/claim-cash-handover.js';
 import { settleTenderDisbursement } from '@/shared/refunds/disburse-tender.js';
 import { resolveTenderDestination } from '@/shared/refunds/resolve-destination.js';
@@ -181,8 +179,6 @@ export async function createRefundForReturnsTx(
       sourcePaymentMethod: sourcePayment.method,
       channel: 'return',
       handover: null, // resolved per-claim below; presence is decided by claimCashHandover
-      gatewayActive: isRazorpayActive(),
-      simulationAllowed: simulatedMoneyAllowed(),
     });
 
     if (rail.destination === 'cash') {

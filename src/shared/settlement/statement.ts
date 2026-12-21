@@ -5,16 +5,11 @@
  * aggregate the cycle rollups into a `billing_statements` row and render a PDF.
  * Idempotent on (storeId, period) via the unique index.
  */
-import { and, eq, gte, lt } from 'drizzle-orm';
+import { and, count, eq, gte, inArray, lt, notInArray } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import {
-  billingStatements,
-  invoices,
-  orders as ordersTable,
-  payoutAdjustments,
-  payouts,
-  retailerStores,
-} from '@/db/schema/index.js';
+import { billingStatements, payoutOrders, payouts, retailerStores } from '@/db/schema/index.js';
+import { recordAudit } from '@/shared/audit.js';
+import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
@@ -30,23 +25,46 @@ export type CloseResult = {
   }>;
 };
 
-export async function runMonthlyClose(input: { period: string }): Promise<CloseResult> {
-  const match = /^(\d{4})-(\d{2})$/.exec(input.period);
-  if (!match) {
+/** Months are calendar months in IST (UTC+05:30), where the retailers and the books live. */
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+export function istMonthBounds(period: string): { start: Date; end: Date } {
+  const match = /^(\d{4})-(\d{2})$/.exec(period);
+  const month = match ? Number(match[2]) : 0;
+  if (!match || month < 1 || month > 12) {
     throw new AppError(422, ErrorCode.ValidationError, 'period must be YYYY-MM');
   }
   const year = Number(match[1]);
-  const month = Number(match[2]) - 1;
-  const periodStart = new Date(Date.UTC(year, month, 1));
-  const periodEnd = new Date(Date.UTC(year, month + 1, 1));
+  return {
+    start: new Date(Date.UTC(year, month - 1, 1) - IST_OFFSET_MS),
+    end: new Date(Date.UTC(year, month, 1) - IST_OFFSET_MS),
+  };
+}
 
-  // Pull every payout whose cycleEnd lies inside the period.
+/** Payouts that did not (or will not) move money never belong on a statement. */
+const DEAD_PAYOUT_STATUSES = ['failed', 'superseded', 'cancelled'] as const;
+
+/**
+ * Close a month: one immutable statement per store, summed from that month's live payouts
+ * (which are themselves sums of `payout_orders`). A statement that is already closed is
+ * returned untouched; correcting one is a deliberate, audited act, not a re-run.
+ */
+export async function runMonthlyClose(input: {
+  period: string;
+  actor: Pick<AccessTokenPayload, 'kind' | 'sub'>;
+}): Promise<CloseResult> {
+  const { start: periodStart, end: periodEnd } = istMonthBounds(input.period);
+
   const payoutRows = await db
     .select()
     .from(payouts)
-    .where(and(gte(payouts.cycleEnd, periodStart), lt(payouts.cycleEnd, periodEnd)));
+    .where(
+      and(
+        gte(payouts.cycleEnd, periodStart),
+        lt(payouts.cycleEnd, periodEnd),
+        notInArray(payouts.status, [...DEAD_PAYOUT_STATUSES]),
+      ),
+    );
 
-  // Group by storeId.
   const byStore = new Map<string, typeof payoutRows>();
   for (const p of payoutRows) {
     const arr = byStore.get(p.storeId) ?? [];
@@ -57,158 +75,70 @@ export async function runMonthlyClose(input: { period: string }): Promise<CloseR
   const statements: CloseResult['statements'] = [];
 
   for (const [storeId, cyclePayouts] of byStore.entries()) {
-    const store = await db.query.retailerStores.findFirst({
-      where: eq(retailerStores.id, storeId),
-    });
+    const store = await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, storeId) });
     if (!store) continue;
 
-    // Aggregate.
-    let commissionPaise = 0n;
-    let commissionTaxPaise = 0n;
-    let tcsPaise = 0n;
-    let disputeLiabilitiesPaise = 0n;
-    let adjustmentsPaise = 0n;
-    let netPayoutPaise = 0n;
-    for (const p of cyclePayouts) {
-      commissionPaise += p.commissionPaise;
-      commissionTaxPaise += p.commissionTaxPaise;
-      disputeLiabilitiesPaise += p.disputeHoldPaise;
-      adjustmentsPaise += p.adjustmentsPaise;
-      netPayoutPaise += p.netPaise;
-    }
-    // Pull adjudicated dispute outcomes attached to any payout in this period.
-    // payout-math already split them out of `payouts.adjustmentsPaise`, so reading
-    // payoutAdjustments here gives us a clean separate-liability total per §19.
-    const periodPayoutIds = cyclePayouts.map((p) => p.id);
-    const payoutIdSet = new Set(periodPayoutIds);
-    const disputeAdjRows =
-      periodPayoutIds.length === 0
-        ? []
-        : await db
-            .select({
-              direction: payoutAdjustments.direction,
-              amountPaise: payoutAdjustments.amountPaise,
-              payoutId: payoutAdjustments.payoutId,
-            })
-            .from(payoutAdjustments)
-            .where(
-              and(
-                eq(payoutAdjustments.storeId, storeId),
-                eq(payoutAdjustments.kind, 'dispute_liability'),
-              ),
-            );
-    let disputeAdjudicatedPaise = 0n;
-    for (const a of disputeAdjRows) {
-      if (!a.payoutId || !payoutIdSet.has(a.payoutId)) continue;
-      // Liability = debit amount (positive). Credit would mean store gets money back; rare.
-      const liability = a.direction === 'debit' ? a.amountPaise : -a.amountPaise;
-      disputeAdjudicatedPaise += liability;
-    }
-    disputeLiabilitiesPaise += disputeAdjudicatedPaise;
+    const sum = (pick: (p: (typeof cyclePayouts)[number]) => bigint) =>
+      cyclePayouts.reduce((a, p) => a + pick(p), 0n);
+    const figures = {
+      commissionPaise: sum((p) => p.commissionPaise),
+      commissionTaxPaise: sum((p) => p.commissionTaxPaise),
+      addOnFeesPaise: sum((p) => p.feesWithheldPaise),
+      tcsPaise: sum((p) => p.tcsPaise),
+      disputeLiabilitiesPaise: sum((p) => p.disputeLiabilitiesPaise),
+      adjustmentsPaise: sum((p) => p.adjustmentsPaise),
+      netPayoutPaise: sum((p) => p.netPaise),
+    };
+    const [orderCountRow] = await db
+      .select({ n: count() })
+      .from(payoutOrders)
+      .where(inArray(payoutOrders.payoutId, cyclePayouts.map((p) => p.id)));
 
-    // Sum TCS from orders delivered in the period for this store.
-    const ordersForStore = await db
-      .select({
-        tcsRateBpSnap: ordersTable.tcsRateBpSnap,
-        itemsSubtotalPaise: ordersTable.itemsSubtotalPaise,
-      })
-      .from(ordersTable)
-      .where(
-        and(
-          eq(ordersTable.storeId, storeId),
-          eq(ordersTable.status, 'delivered'),
-          gte(ordersTable.deliveredAt, periodStart),
-          lt(ordersTable.deliveredAt, periodEnd),
-        ),
+    const result = await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(billingStatements)
+        .where(and(eq(billingStatements.storeId, storeId), eq(billingStatements.period, input.period)))
+        .limit(1);
+      // Closed statements are immutable.
+      if (existing?.status === 'closed') return { id: existing.id, alreadyExisted: true, net: existing.netPayoutPaise };
+
+      const values = { ...figures, status: 'closed' as const, closedAt: new Date() };
+      let id: string;
+      if (existing) {
+        id = existing.id;
+        await tx.update(billingStatements).set(values).where(eq(billingStatements.id, id));
+      } else {
+        id = newId('bst');
+        await tx
+          .insert(billingStatements)
+          .values({ id, storeId, legalEntityId: store.legalEntityId, period: input.period, ...values });
+      }
+      await recordAudit(
+        {
+          actor: input.actor,
+          action: 'billing.statement_close',
+          resourceKind: 'billing_statement',
+          resourceId: id,
+          after: { period: input.period, storeId, netPayoutPaise: Number(figures.netPayoutPaise) },
+        },
+        { tx },
       );
-    for (const o of ordersForStore) {
-      tcsPaise += BigInt(Math.floor((o.itemsSubtotalPaise * o.tcsRateBpSnap) / 10_000));
-    }
-
-    // Add-on fees: from existing invoices for the store in period (taxable - subtotal not applicable);
-    // simplest accurate signal — sum delivery+handling+convenience from orders.
-    const addOnRows = await db
-      .select({
-        delivery: ordersTable.deliveryFeePaise,
-        handling: ordersTable.handlingFeePaise,
-        convenience: ordersTable.convenienceFeePaise,
-      })
-      .from(ordersTable)
-      .where(
-        and(
-          eq(ordersTable.storeId, storeId),
-          eq(ordersTable.status, 'delivered'),
-          gte(ordersTable.deliveredAt, periodStart),
-          lt(ordersTable.deliveredAt, periodEnd),
-        ),
-      );
-    let addOnFeesPaise = 0n;
-    for (const r of addOnRows) {
-      addOnFeesPaise += BigInt(r.delivery + r.handling + r.convenience);
-    }
-
-    // Upsert statement (idempotent via unique index).
-    const existing = await db.query.billingStatements.findFirst({
-      where: and(eq(billingStatements.storeId, storeId), eq(billingStatements.period, input.period)),
+      return { id, alreadyExisted: false, net: figures.netPayoutPaise };
     });
-    let statementId: string;
-    let alreadyExisted = false;
-    if (existing) {
-      statementId = existing.id;
-      alreadyExisted = true;
-      await db
-        .update(billingStatements)
-        .set({
-          commissionPaise,
-          commissionTaxPaise,
-          addOnFeesPaise,
-          tcsPaise,
-          disputeLiabilitiesPaise,
-          adjustmentsPaise,
-          netPayoutPaise,
-          status: 'closed',
-          closedAt: new Date(),
-        })
-        .where(eq(billingStatements.id, statementId));
-    } else {
-      statementId = newId('bst');
-      await db.insert(billingStatements).values({
-        id: statementId,
-        storeId,
-        legalEntityId: store.legalEntityId,
-        period: input.period,
-        commissionPaise,
-        commissionTaxPaise,
-        addOnFeesPaise,
-        tcsPaise,
-        disputeLiabilitiesPaise,
-        adjustmentsPaise,
-        netPayoutPaise,
-        status: 'closed',
-        closedAt: new Date(),
-      });
-    }
+    statements.push({ storeId, statementId: result.id, alreadyExisted: result.alreadyExisted, netPayoutPaise: result.net });
+    if (result.alreadyExisted) continue;
 
-    statements.push({ storeId, statementId, alreadyExisted, netPayoutPaise });
-
-    // Render PDF (post-commit best-effort).
+    // Render PDF (post-commit best-effort; Phase 5 moves rendering onto the outbox).
     setImmediate(() => {
       void renderAndUploadStatementPdf({
-        statementId,
+        statementId: result.id,
         period: input.period,
         store,
-        commissionPaise,
-        commissionTaxPaise,
-        addOnFeesPaise,
-        tcsPaise,
-        disputeLiabilitiesPaise,
-        adjustmentsPaise,
-        netPayoutPaise,
-        orderCount: ordersForStore.length,
+        ...figures,
+        orderCount: orderCountRow?.n ?? 0,
       }).catch((err) => {
-        console.error(
-          `[settlement] statement PDF render failed for ${statementId}: ${(err as Error).message}`,
-        );
+        console.error(`[settlement] statement PDF render failed for ${result.id}: ${(err as Error).message}`);
       });
     });
   }
@@ -248,7 +178,7 @@ async function renderAndUploadStatementPdf(input: {
     },
     lines: [
       {
-        description: `Commission (period ${input.period}, ${input.orderCount} delivered orders)`,
+        description: `Commission (period ${input.period}, ${input.orderCount} settled orders)`,
         hsn: '9985',
         qty: 1,
         unitPricePaise: n(input.commissionPaise),
@@ -281,4 +211,3 @@ async function renderAndUploadStatementPdf(input: {
   await db.update(billingStatements).set({ pdfUrl: up.url }).where(eq(billingStatements.id, input.statementId));
 }
 
-void invoices;

@@ -10,26 +10,12 @@ import {
   FeeOverrideBody,
   IdParam,
   ListOrdersQuery,
-  PlaceTestOrderBody,
   RerouteBody,
   StoreIdParam,
 } from './orders.validators.js';
 
 const adminOrderRoutes: FastifyPluginAsyncZod = async (app) => {
   app.addHook('preHandler', requireAuth('admin'));
-
-  app.post(
-    '/test-orders',
-    {
-      preHandler: requirePermission('simulate.run'),
-      schema: { body: PlaceTestOrderBody },
-    },
-    async (req) =>
-      ctrl.placeTestOrder({
-        adminId: req.auth?.sub ?? 'admin',
-        body: req.body,
-      }),
-  );
 
   app.get(
     '/orders',

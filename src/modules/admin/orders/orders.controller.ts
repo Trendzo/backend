@@ -1,10 +1,11 @@
 /**
- * Admin order management. Test-order placement, list, detail, cancellation.
+ * Admin order management: list, detail, cancellation, door and routing overrides.
  *
- * Test-order placement bypasses any real payment gateway — the admin chooses the
- * payment outcome on the form so the team can exercise the failure-retry chain
- * without integrating Razorpay yet.
+ * There is deliberately no way to place an order on a customer's behalf with an
+ * admin-declared payment outcome. Orders are placed by the consumer checkout; payment is
+ * confirmed only by the gateway.
  */
+import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { and, asc, desc, eq, inArray, lt, ne, sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -26,11 +27,9 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
-import { newId, IdPrefix } from '@/shared/ids.js';
 import { recordAudit } from '@/shared/audit.js';
 import { cancelOrder as cancelOrderShared } from '@/shared/orders/cancel.js';
 import { closeDoor, extendDoor, openDoor } from '@/shared/orders/door-visit.js';
-import { placeOrder } from '@/shared/orders/place-order.js';
 import { logTransitionMarker } from '@/shared/orders/transition.js';
 import { findExpiredAcceptances, rerouteOrder } from '@/shared/orders/routing.js';
 import { type OrderStatus, transitionsFrom } from '@/shared/orders/state-machine.js';
@@ -40,36 +39,9 @@ import type {
   DoorCloseBody,
   FeeOverrideBody,
   ListOrdersQuery,
-  PlaceTestOrderBody,
   RerouteBody,
 } from './orders.validators.js';
 import type { CancelRequestMarker } from './orders.types.js';
-
-export async function placeTestOrder(input: {
-  adminId: string;
-  body: z.infer<typeof PlaceTestOrderBody>;
-}) {
-  const { adminId, body } = input;
-  const idempotencyKey =
-    body.idempotencyKey ?? newId(IdPrefix.Order).replace(/^ord_/, 'ik_');
-  const result = await placeOrder(db, {
-    consumerId: body.consumerId,
-    storeId: body.storeId,
-    items: body.items,
-    deliveryMethod: body.deliveryMethod,
-    paymentMethod: body.paymentMethod,
-    paymentOutcome: body.paymentOutcome,
-    ...(body.addressId !== undefined && { addressId: body.addressId }),
-    ...(body.couponCode !== undefined && { couponCode: body.couponCode }),
-    ...(body.voucherCode !== undefined && { voucherCode: body.voucherCode }),
-    ...(body.pointsToRedeem !== undefined && { pointsToRedeem: body.pointsToRedeem }),
-    ...(body.applyWallet !== undefined && { applyWallet: body.applyWallet }),
-    idempotencyKey,
-    placedByActorType: 'admin',
-    placedByActorId: adminId,
-  });
-  return ok(result);
-}
 
 export async function listOrders(input: { query: z.infer<typeof ListOrdersQuery> }) {
   const { query } = input;
@@ -393,23 +365,29 @@ export async function cancelOrderHandler(input: {
     actorType: 'admin',
     actorId: adminId,
     reason: body.reason,
+    // The audit row and the "cancel approved" marker (which the cancellation-requests queue reads
+    // to see that a pending request was resolved) commit with the cancel, never apart from it.
+    inTx: async (tx) => {
+      await logTransitionMarker(tx, {
+        orderId,
+        toStatus: 'cancelled',
+        actorType: 'admin',
+        actorId: adminId,
+        reason: 'cancel_approved',
+        metadata: { approvedReason: body.reason },
+      });
+      await recordAudit(
+        {
+          actor: { kind: 'admin', sub: adminId },
+          action: 'order.cancel',
+          resourceKind: 'order',
+          resourceId: orderId,
+          note: body.reason,
+        },
+        { tx },
+      );
+    },
   });
-  // Symmetric audit marker so the cancellation-requests queue can detect
-  // that this order's pending request was resolved by approval. No-throw
-  // because the marker is informational — the cancel above already wrote
-  // the actual status transition.
-  try {
-    await logTransitionMarker(db, {
-      orderId,
-      toStatus: 'cancelled',
-      actorType: 'admin',
-      actorId: adminId,
-      reason: 'cancel_approved',
-      metadata: { approvedReason: body.reason },
-    });
-  } catch {
-    /* marker is auxiliary; cancellation itself succeeded */
-  }
   return ok(result);
 }
 
@@ -430,34 +408,39 @@ export async function setFeeOverride(input: {
   });
   if (!order) throw new AppError(404, ErrorCode.OrderNotFound, 'Order not found');
 
-  const [updated] = await db
-    .update(orders)
-    .set({
-      platformFeeOverridePaise: body.overridePaise,
-      platformFeeOverrideReason: body.reason,
-    })
-    .where(eq(orders.id, orderId))
-    .returning({
-      id: orders.id,
-      platformFeeOverridePaise: orders.platformFeeOverridePaise,
-      platformFeeOverrideReason: orders.platformFeeOverrideReason,
-    });
-
-  await recordAudit({
-    actor: { kind: 'admin', sub: adminId },
-    action: 'order.fee_override',
-    resourceKind: 'order',
-    resourceId: orderId,
-    before: {
-      platformFeeOverridePaise: order.platformFeeOverridePaise,
-      platformFeeOverrideReason: order.platformFeeOverrideReason,
-    },
-    after: {
-      platformFeeOverridePaise: body.overridePaise,
-      platformFeeOverrideReason: body.reason,
-    },
-    note: body.reason,
-    requestId,
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(orders)
+      .set({
+        platformFeeOverridePaise: body.overridePaise,
+        platformFeeOverrideReason: body.reason,
+      })
+      .where(eq(orders.id, orderId))
+      .returning({
+        id: orders.id,
+        platformFeeOverridePaise: orders.platformFeeOverridePaise,
+        platformFeeOverrideReason: orders.platformFeeOverrideReason,
+      });
+    await recordAudit(
+      {
+        actor: { kind: 'admin', sub: adminId },
+        action: 'order.fee_override',
+        resourceKind: 'order',
+        resourceId: orderId,
+        before: {
+          platformFeeOverridePaise: order.platformFeeOverridePaise,
+          platformFeeOverrideReason: order.platformFeeOverrideReason,
+        },
+        after: {
+          platformFeeOverridePaise: body.overridePaise,
+          platformFeeOverrideReason: body.reason,
+        },
+        note: body.reason,
+        requestId,
+      },
+      { tx },
+    );
+    return row;
   });
 
   return ok(updated);
@@ -577,15 +560,17 @@ export async function listInvoices(orderId: string) {
     orderBy: asc(invoices.createdAt),
   });
   return ok(
-    rows.map((r) => ({
-      id: r.id,
-      number: r.invoiceNumber,
-      kind: r.kind,
-      status: r.status,
-      totalPaise: r.grandTotalPaise,
-      pdfUrl: r.pdfUrl,
-      issuedAt: r.issuedAt ? r.issuedAt.toISOString() : null,
-      createdAt: r.createdAt.toISOString(),
-    })),
+    await Promise.all(
+      rows.map(async (r) => ({
+        id: r.id,
+        number: r.invoiceNumber,
+        kind: r.kind,
+        status: r.status,
+        totalPaise: r.grandTotalPaise,
+        pdfUrl: await documentPdfUrl(r),
+        issuedAt: r.issuedAt ? r.issuedAt.toISOString() : null,
+        createdAt: r.createdAt.toISOString(),
+      })),
+    ),
   );
 }

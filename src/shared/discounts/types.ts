@@ -55,6 +55,8 @@ export type EnginePromotion = {
   mechanism: Mechanism;
   discountType: DiscountType;
   appliedTo: AppliedTo;
+  /** Who bears the discount: only platform-funded discounts are reimbursed to the retailer. */
+  fundedBy: 'retailer' | 'platform';
   config: PromotionConfig;
   scope: import('../promotions/schemas.js').Scope;
   stackableWith: string[];
@@ -127,6 +129,8 @@ export type PricingBreakdown = {
   }>;
   retailerPromoDiscountPaise: number;
   platformPromoDiscountPaise: number;
+  /** The part of all discounts the retailer itself bears (retailer-funded promos/coupons). */
+  retailerFundedDiscountPaise: number;
   couponDiscountPaise: number;
   loyaltyDiscountPaise: number;
   shippingSubsidyPaise: number;

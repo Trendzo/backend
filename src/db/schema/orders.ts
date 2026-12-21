@@ -8,6 +8,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  smallint,
   text,
   timestamp,
   uniqueIndex,
@@ -159,6 +160,15 @@ export const orders = pgTable(
 
     // Platform fee captured at placement (basis points snap)
     platformFeeBpSnap: integer('platform_fee_bp_snap').notNull(),
+    /**
+     * Which money rules this order was placed under. 1 = before promotion funding existed:
+     * every discount is reimbursed to the retailer. 2 = `retailerFundedDiscountPaise` says how
+     * much of the discount the retailer bears. One column, so grandfathering is one condition.
+     */
+    moneyRulesVersion: smallint('money_rules_version').notNull().default(2),
+    // Part of retailerPromo + platformPromo + coupon that the retailer funds (promotion.funded_by).
+    // Loyalty points are always platform-funded.
+    retailerFundedDiscountPaise: integer('retailer_funded_discount_paise').notNull().default(0),
     // TCS rate captured at placement so invoices generated later remain reproducible if
     // the platform_config tcs_rate_bp value is edited. Default exists only so the ALTER
     // backfills cleanly — place-order always supplies the live rate.
@@ -215,6 +225,8 @@ export const orders = pgTable(
     packedAt: timestamp('packed_at', { withTimezone: true, mode: 'date' }),
     deliveredAt: timestamp('delivered_at', { withTimezone: true, mode: 'date' }),
     closedAt: timestamp('closed_at', { withTimezone: true, mode: 'date' }),
+    // Stamped when admins were alerted that this delivered order cannot close (once per order).
+    closeAlertNotifiedAt: timestamp('close_alert_notified_at', { withTimezone: true, mode: 'date' }),
     // Stamped by transitionOrder on →returning_to_store. Anchors the return-leg rot
     // sweep; indexable, unlike re-deriving it from order_transitions on every tick.
     returningToStoreAt: timestamp('returning_to_store_at', { withTimezone: true, mode: 'date' }),
@@ -262,6 +274,11 @@ export const orders = pgTable(
     addressPresenceGuard: check(
       'orders_address_presence_guard',
       sql`${t.addressId} IS NOT NULL OR ${t.deliveryMethod} = 'pickup'`,
+    ),
+    retailerFundedDiscountGuard: check(
+      'orders_retailer_funded_discount_guard',
+      sql`${t.retailerFundedDiscountPaise} >= 0
+        AND ${t.retailerFundedDiscountPaise} <= ${t.retailerPromoPaise} + ${t.platformPromoPaise} + ${t.couponPaise}`,
     ),
     // Delivered orders must record when delivery completed.
     deliveredAtGuard: check(

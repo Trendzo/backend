@@ -17,14 +17,15 @@ import { gatewayCaptureOrphans } from '@/db/schema/index.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { getGateway } from '@/shared/payments/gateway.js';
-import { isRazorpayActive } from '@/shared/payments/razorpay.js';
 
 export type OrphanReason =
   | 'already_paid'
   | 'order_not_awaiting_payment'
   | 'duplicate_capture'
   | 'superseded_attempt'
-  | 'order_terminal';
+  | 'order_terminal'
+  | 'amount_mismatch'
+  | 'unknown_gateway_order';
 
 const REASON_TEXT: Record<OrphanReason, string> = {
   already_paid: 'the order was already paid by another attempt',
@@ -32,6 +33,8 @@ const REASON_TEXT: Record<OrphanReason, string> = {
   duplicate_capture: 'a different capture is already recorded against this payment row',
   superseded_attempt: 'this payment attempt was superseded by a retry',
   order_terminal: 'the order had already reached a terminal state',
+  amount_mismatch: 'the captured amount does not match what the checkout was created for',
+  unknown_gateway_order: 'no payment of ours is attached to that gateway order',
 };
 
 export async function recordOrphanCapture(
@@ -99,7 +102,6 @@ export async function attemptOrphanRefund(
     where: eq(gatewayCaptureOrphans.id, orphanId),
   });
   if (!row || row.resolvedAt) return 'open';
-  if (!isRazorpayActive()) return 'open';
 
   await database
     .update(gatewayCaptureOrphans)
@@ -111,13 +113,12 @@ export async function attemptOrphanRefund(
     .where(eq(gatewayCaptureOrphans.id, orphanId));
 
   const result = await getGateway().refund({
-    disbursementId: orphanId,
+    key: orphanId,
     sourceGatewayRef: row.gatewayPaymentId,
     amountPaise: row.amountPaise,
-    idempotencyKey: orphanId,
   });
 
-  if (result.status === 'succeeded') {
+  if (result.status === 'accepted') {
     await database
       .update(gatewayCaptureOrphans)
       .set({
@@ -132,7 +133,7 @@ export async function attemptOrphanRefund(
 
   await database
     .update(gatewayCaptureOrphans)
-    .set({ status: 'refund_failed', failureMessage: result.failureMessage ?? null })
+    .set({ status: 'refund_failed', failureMessage: result.failureMessage })
     .where(eq(gatewayCaptureOrphans.id, orphanId));
   return 'refund_failed';
 }

@@ -17,12 +17,11 @@ import {
   variants,
 } from '@/db/schema/index.js';
 import { compute } from './compute.js';
+import { toEnginePromotion } from './engine-promotion.js';
 import type {
   AppliedTo,
   ClubbingDefaultValue,
   DiscountType,
-  Mechanism,
-  PromotionConfig,
 } from '../promotions/schemas.js';
 import type {
   Cart,
@@ -83,16 +82,7 @@ export async function previewListingEffectivePricing(
     ),
   });
 
-  const enginePromos: EnginePromotion[] = promoRows.map((p) => ({
-    id: p.id,
-    mechanism: p.mechanism as Mechanism,
-    discountType: p.discountType as DiscountType,
-    appliedTo: p.appliedTo as AppliedTo,
-    config: p.config as unknown as PromotionConfig,
-    scope: p.scope as unknown as EnginePromotion['scope'],
-    stackableWith: p.stackableWith,
-    nonStackable: p.nonStackable,
-  }));
+  const enginePromos: EnginePromotion[] = promoRows.map((p) => toEnginePromotion(p));
   const promoNameById = new Map(promoRows.map((p) => [p.id, p.name]));
 
   const clubbingRows = await database.query.clubbingMatrixEntries.findMany();

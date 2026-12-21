@@ -4,10 +4,12 @@ import {
   check,
   index,
   integer,
+  jsonb,
   pgTable,
   primaryKey,
   text,
   timestamp,
+  smallint,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import {
@@ -83,7 +85,9 @@ export const invoices = pgTable(
     tcsRateBpSnap: integer('tcs_rate_bp_snap').notNull().default(100),
     grandTotalPaise: integer('grand_total_paise').notNull(),
 
+    // Legacy public URL (pre-0099 documents). New PDFs are private: see pdfKey.
     pdfUrl: text('pdf_url'),
+    pdfKey: text('pdf_key'),
     status: invoiceStatus('status').notNull().default('draft'),
     issuedAt: timestamp('issued_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
@@ -169,6 +173,7 @@ export const creditNotes = pgTable(
     tcsReversedPaise: integer('tcs_reversed_paise').notNull().default(0),
     grandTotalReversedPaise: integer('grand_total_reversed_paise').notNull(),
     pdfUrl: text('pdf_url'),
+    pdfKey: text('pdf_key'),
 
     issuedAt: timestamp('issued_at', { withTimezone: true, mode: 'date' })
       .notNull()
@@ -226,11 +231,36 @@ export const payouts = pgTable(
       .notNull()
       .references(() => bankAccounts.id),
     status: payoutStatus('status').notNull().default('pending'),
+    /**
+     * 1 = legacy (built by the old delivered-window selector; columns are not decomposable),
+     * 2 = built from `payout_orders`. The component CHECKs apply to version 2 only.
+     */
+    calcVersion: smallint('calc_version').notNull().default(2),
+    // Order fees the platform keeps (delivery + handling + convenience). Never retailer money.
+    feesWithheldPaise: bigint('fees_withheld_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // Customer-paid value of items that were returned: not part of what the store sold.
+    returnedItemsPaise: bigint('returned_items_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // Cash the store itself collected (counter / store-handled COD): already in its hands.
+    storeCashHeldPaise: bigint('store_cash_held_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    tcsPaise: bigint('tcs_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // Signed: dispute-liability adjustments only (credit +, debit -).
+    disputeLiabilitiesPaise: bigint('dispute_liabilities_paise', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
+    // Debits for refunds/returns that landed after the order was already paid.
+    recoveriesPaise: bigint('recoveries_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // A negative cycle pays 0 and hands its shortfall to the next one via these two columns.
+    carriedInPaise: bigint('carried_in_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    carriedForwardPaise: bigint('carried_forward_paise', { mode: 'bigint' })
+      .notNull()
+      .default(sql`0`),
     statementUrl: text('statement_url'),
     gatewayPayoutId: text('gateway_payout_id'),
     // §18 — bank reconciliation metadata (set on mark-complete).
     bankConfirmationRef: text('bank_confirmation_ref'),
     bankConfirmedAt: timestamp('bank_confirmed_at', { withTimezone: true, mode: 'date' }),
+    // An imported bank statement line matched this payout's UTR and amount (proof money moved).
+    statementMatchedAt: timestamp('statement_matched_at', { withTimezone: true, mode: 'date' }),
     // §18 — failure reason + retry chain.
     failureReason: text('failure_reason'),
     retryCount: integer('retry_count').notNull().default(0),
@@ -253,6 +283,125 @@ export const payouts = pgTable(
     completedAtGuard: check(
       'payouts_completed_at_guard',
       sql`${t.status} <> 'completed' OR ${t.completedAt} IS NOT NULL`,
+    ),
+    // net_paise is what is wired (never negative); carried_forward_paise is the shortfall a
+    // negative cycle hands on, so net - carried_forward is the signed sum of the components.
+    netComponentsGuard: check(
+      'payouts_v2_net_components_guard',
+      sql`${t.calcVersion} < 2
+        OR (
+          ${t.netPaise} >= 0
+          AND ${t.carriedForwardPaise} >= 0
+          AND (${t.netPaise} = 0 OR ${t.carriedForwardPaise} = 0)
+          AND ${t.netPaise} - ${t.carriedForwardPaise} =
+              ${t.grossPaise} - ${t.feesWithheldPaise} - ${t.returnedItemsPaise} + ${t.discountReimbursementPaise}
+              - ${t.storeCashHeldPaise} - ${t.commissionPaise} - ${t.commissionTaxPaise} - ${t.tcsPaise}
+              - ${t.refundsHeldPaise} - ${t.disputeHoldPaise} + ${t.adjustmentsPaise}
+              + ${t.disputeLiabilitiesPaise} - ${t.recoveriesPaise} - ${t.carriedInPaise}
+        )`,
+    ),
+    bankRefUniq: uniqueIndex('payouts_bank_ref_uniq')
+      .on(t.bankConfirmationRef)
+      .where(sql`${t.bankConfirmationRef} IS NOT NULL AND ${t.calcVersion} >= 2`),
+    bankRefGuard: check(
+      'payouts_v2_bank_ref_guard',
+      sql`${t.calcVersion} < 2
+        OR (
+          (${t.bankConfirmationRef} IS NULL OR ${t.bankConfirmationRef} ~ '^[A-Z0-9]{12,22}$')
+          AND (${t.status} <> 'completed' OR ${t.netPaise} = 0 OR ${t.bankConfirmationRef} IS NOT NULL)
+        )`,
+    ),
+    // One live payout per (store, cycle end); failed/superseded/cancelled ones free the slot.
+    liveCycleEndUniq: uniqueIndex('payouts_store_cycle_end_live_uniq')
+      .on(t.storeId, t.cycleEnd)
+      .where(sql`${t.calcVersion} >= 2 AND ${t.status} NOT IN ('failed', 'superseded', 'cancelled')`),
+    // A failed payout can be retried once.
+    previousPayoutUniq: uniqueIndex('payouts_previous_payout_uniq')
+      .on(t.previousPayoutId)
+      .where(sql`${t.previousPayoutId} IS NOT NULL AND ${t.calcVersion} >= 2`),
+  }),
+);
+
+/**
+ * History that could not be proven during reconstruction of legacy payouts (see
+ * shared/settlement/reconstruct.ts): a payout whose orders do not add up to its gross, or an
+ * order that two payouts both claim. Reported for an admin; never acted on automatically.
+ */
+export const settlementExceptions = pgTable(
+  'settlement_exceptions',
+  {
+    id: text('id').primaryKey(),
+    kind: text('kind').notNull(),
+    payoutId: text('payout_id')
+      .notNull()
+      .references(() => payouts.id),
+    storeId: text('store_id')
+      .notNull()
+      .references(() => retailerStores.id),
+    expectedPaise: bigint('expected_paise', { mode: 'bigint' }).notNull(),
+    foundPaise: bigint('found_paise', { mode: 'bigint' }).notNull(),
+    orderIds: jsonb('order_ids').$type<string[]>().notNull(),
+    status: text('status').notNull().default('open'),
+    resolutionNote: text('resolution_note'),
+    resolvedBy: text('resolved_by'),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true, mode: 'date' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (t) => ({
+    kindPayoutUniq: uniqueIndex('settlement_exceptions_kind_payout_uniq').on(t.kind, t.payoutId),
+    storeStatusIdx: index('settlement_exceptions_store_status_idx').on(t.storeId, t.status),
+    kindGuard: check(
+      'settlement_exceptions_kind_guard',
+      sql`${t.kind} IN ('reconstruction_mismatch', 'duplicate_payment')`,
+    ),
+    statusGuard: check(
+      'settlement_exceptions_status_guard',
+      sql`(${t.status} = 'open' AND ${t.resolvedAt} IS NULL)
+        OR (${t.status} = 'resolved' AND ${t.resolvedAt} IS NOT NULL AND ${t.resolutionNote} IS NOT NULL)`,
+    ),
+  }),
+);
+
+/**
+ * Which payout paid which order. PRIMARY KEY (order_id) is the double-payment guard: an order
+ * can belong to one payout, ever. Figures are the order's settlement at payout time, so a
+ * payout is exactly the sum of its rows and a statement can be rebuilt from them.
+ */
+export const payoutOrders = pgTable(
+  'payout_orders',
+  {
+    orderId: text('order_id')
+      .primaryKey()
+      .references(() => orders.id),
+    payoutId: text('payout_id')
+      .notNull()
+      .references(() => payouts.id),
+    storeId: text('store_id')
+      .notNull()
+      .references(() => retailerStores.id),
+    calcVersion: smallint('calc_version').notNull().default(2),
+    grossPaise: bigint('gross_paise', { mode: 'bigint' }).notNull(),
+    feesWithheldPaise: bigint('fees_withheld_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    returnedItemsPaise: bigint('returned_items_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    reimbursementPaise: bigint('reimbursement_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    storeCashHeldPaise: bigint('store_cash_held_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    commissionPaise: bigint('commission_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    commissionTaxPaise: bigint('commission_tax_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    tcsPaise: bigint('tcs_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    refundsPaise: bigint('refunds_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    netPaise: bigint('net_paise', { mode: 'bigint' }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (t) => ({
+    payoutIdx: index('payout_orders_payout_idx').on(t.payoutId),
+    storeIdx: index('payout_orders_store_idx').on(t.storeId),
+    netGuard: check(
+      'payout_orders_v2_net_guard',
+      sql`${t.calcVersion} < 2
+        OR ${t.netPaise} =
+           ${t.grossPaise} - ${t.feesWithheldPaise} - ${t.returnedItemsPaise} + ${t.reimbursementPaise}
+           - ${t.storeCashHeldPaise} - ${t.commissionPaise} - ${t.commissionTaxPaise} - ${t.tcsPaise}
+           - ${t.refundsPaise}`,
     ),
   }),
 );
@@ -311,6 +460,7 @@ export const postPayoutRecoveries = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (t) => ({
+    refundUniq: uniqueIndex('post_payout_recoveries_refund_uniq').on(t.refundId),
     storeStatusIdx: index('post_payout_recoveries_store_status_idx').on(t.storeId, t.status),
   }),
 );
@@ -334,8 +484,17 @@ export const earlyDisbursementRequests = pgTable(
     decidedAt: timestamp('decided_at', { withTimezone: true, mode: 'date' }),
     decidedByAccountId: text('decided_by_account_id'),
     decisionNote: text('decision_note'),
+    // The payout this request produced. One request, one payout.
+    payoutId: text('payout_id').references(() => payouts.id),
   },
   (t) => ({
+    amountPositive: check('early_disbursement_amount_positive', sql`${t.amountPaise} > 0`),
+    payoutUniq: uniqueIndex('early_disbursement_payout_uniq')
+      .on(t.payoutId)
+      .where(sql`${t.payoutId} IS NOT NULL`),
+    oneOpenPerStore: uniqueIndex('early_disbursement_one_open_per_store')
+      .on(t.storeId)
+      .where(sql`${t.status} IN ('pending', 'approved')`),
     storeStatusIdx: index('early_disbursement_requests_store_status_idx').on(t.storeId, t.status),
   }),
 );
@@ -441,8 +600,10 @@ export const payoutHolds = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     releasedAt: timestamp('released_at', { withTimezone: true, mode: 'date' }),
     releasedReason: text('released_reason'),
+    releasedByAdminId: text('released_by_admin_id'),
   },
   (t) => ({
+    amountPositive: check('payout_holds_amount_positive', sql`${t.amountPaise} > 0`),
     storeStatusIdx: index('payout_holds_store_status_idx').on(t.storeId, t.status),
     disputeIdx: index('payout_holds_dispute_idx').on(t.disputeId),
   }),
@@ -474,6 +635,7 @@ export const payoutAdjustments = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (t) => ({
+    amountPositive: check('payout_adjustments_amount_positive', sql`${t.amountPaise} > 0`),
     storePayoutIdx: index('payout_adjustments_store_payout_idx').on(t.storeId, t.payoutId),
     kindIdx: index('payout_adjustments_kind_idx').on(t.kind),
   }),

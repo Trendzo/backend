@@ -1,7 +1,8 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, ne } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import { adminAccounts, disputes, orders, returns } from '@/db/schema/index.js';
+import { recordAudit } from '@/shared/audit.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
@@ -166,19 +167,38 @@ export async function decideDispute(input: {
     );
   }
 
-  const [updated] = await db
-    .update(disputes)
-    .set({
-      status: 'decided',
-      decision: input.body.decision,
-      decisionNote: input.body.decisionNote,
-      decidedByAdminId: input.auth.sub,
-      decidedAt: new Date(),
-    })
-    .where(eq(disputes.id, dispute.id))
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    // First decision wins; a concurrent second one finds no row and is refused.
+    const [won] = await tx
+      .update(disputes)
+      .set({
+        status: 'decided',
+        decision: input.body.decision,
+        decisionNote: input.body.decisionNote,
+        decidedByAdminId: input.auth.sub,
+        decidedAt: new Date(),
+      })
+      .where(and(eq(disputes.id, dispute.id), ne(disputes.status, 'decided')))
+      .returning();
+    if (!won) {
+      throw new AppError(409, ErrorCode.DisputeAlreadyDecided, 'Dispute has already been decided');
+    }
+    await recordAudit(
+      {
+        actor: input.auth,
+        action: 'dispute.decide',
+        resourceKind: 'dispute',
+        resourceId: dispute.id,
+        before: { status: dispute.status },
+        after: { status: 'decided', decision: input.body.decision },
+        note: input.body.decisionNote,
+      },
+      { tx },
+    );
+    return won;
+  });
 
-  return ok(withTargetKind(updated!));
+  return ok(withTargetKind(updated));
 }
 
 export async function escalateDispute(input: {

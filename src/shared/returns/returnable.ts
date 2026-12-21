@@ -18,6 +18,17 @@ export type OrderItemOutcome = (typeof orderItems.$inferSelect)['outcome'];
 
 export const RETURN_WINDOW_DAYS = 7;
 
+/**
+ * An order auto-closes (and so becomes payable) this long after delivery: the return window
+ * plus one day, so a return opened on the last day is decided before the sweep looks. Derived,
+ * not configured: a separate knob could only ever drift below the window and let an order close
+ * (and be paid) while the customer could still return it.
+ */
+export const ORDER_CLOSE_AFTER_DAYS = RETURN_WINDOW_DAYS + 1;
+
+/** A delivered order still open this long after delivery is stuck (an undecided return / issue). */
+export const DELIVERED_STUCK_AFTER_DAYS = ORDER_CLOSE_AFTER_DAYS + 3;
+
 export const RETURNABLE_ITEM_OUTCOMES = new Set<OrderItemOutcome>([
   'delivered_kept', // standard delivery, goods with the customer
   'at_door_kept', // Try-and-Buy keep

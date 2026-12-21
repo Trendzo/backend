@@ -274,6 +274,8 @@ export async function createPromotion(input: { auth: Auth; body: z.infer<typeof 
       mechanism: input.body.mechanism,
       discountType: input.body.discountType,
       issuerType: 'retailer',
+      // A retailer's own promotion is paid for by the retailer.
+      fundedBy: 'retailer',
       appliedTo,
       scope: (input.body.scope ?? {}) as Record<string, unknown>,
       config: validatedConfig as unknown as Record<string, unknown>,

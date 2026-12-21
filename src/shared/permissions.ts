@@ -102,6 +102,9 @@ export const ADMIN_ACTIONS = [
   'invoicing.numbering.edit',
   'invoicing.gst_returns.generate',
   'post_payout_recovery.manage',
+  // Maker-checker: see pending money approvals / approve or reject another admin's request.
+  'money_approvals.view',
+  'money_approvals.decide',
   // Misc admin
   'community.moderate',
   'consumers.view',

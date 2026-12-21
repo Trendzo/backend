@@ -1,4 +1,4 @@
-import { and, between, count, desc, eq, gt, isNull, sum } from 'drizzle-orm';
+import { and, between, count, desc, eq, notInArray } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
@@ -16,6 +16,8 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
+import { computeAwaitingClose } from '@/shared/settlement/payout-math.js';
+import { previewCycle } from '@/shared/settlement/run-cycle.js';
 import type { LimitQuery } from './settlement.validators.js';
 
 type Auth = AccessTokenPayload;
@@ -54,7 +56,7 @@ function shapePayoutRow(
     netPaise: Number(p.netPaise),
     status: mapStatus(p.status),
     bankAccountMasked: bankAccount ? maskAccount(bankAccount.accountNumber) : '—',
-    bankConfirmationRef: p.gatewayPayoutId,
+    bankConfirmationRef: p.bankConfirmationRef,
     retryCount: 0,
     initiatedAt: p.initiatedAt ? p.initiatedAt.toISOString() : null,
     settledAt: p.completedAt ? p.completedAt.toISOString() : null,
@@ -187,122 +189,60 @@ export async function getBillingStatement(input: { auth: Auth; id: string }) {
 }
 
 /**
- * §18 — Outstanding payable + next scheduled payout date for the retailer dashboard.
- * Outstanding = sum of delivered orders' netLine since the last paid cycleEnd.
+ * §18 — What the retailer will be paid and when. "Payable now" is exactly what an admin run
+ * with a cut-off of this instant would pay (same function, same rows); "awaiting return
+ * window" is delivered orders that become payable once they close.
  */
 export async function getUpcomingPayout(input: { auth: Auth }) {
   const storeId = await getStoreId(input.auth.sub);
   const store = await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, storeId) });
   if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
 
-  const lastPaid = await db.query.payouts.findFirst({
-    where: and(eq(payouts.storeId, storeId), eq(payouts.status, 'completed')),
-    orderBy: desc(payouts.cycleEnd),
-  });
-  const sinceDate = lastPaid?.cycleEnd ?? new Date(0);
+  const [lastLive] = await db
+    .select({ cycleEnd: payouts.cycleEnd })
+    .from(payouts)
+    .where(and(eq(payouts.storeId, storeId), notInArray(payouts.status, ['failed', 'superseded', 'cancelled'])))
+    .orderBy(desc(payouts.cycleEnd))
+    .limit(1);
+  const sinceDate = lastLive?.cycleEnd ?? new Date(0);
   const nextCycleDate = new Date(sinceDate.getTime() + store.payoutCadenceDays * 24 * 60 * 60 * 1000);
 
-  // Pending orders contributing to upcoming payout.
-  const pendingOrders = await db
-    .select({
-      id: orders.id,
-      grandTotalPaise: orders.grandTotalPaise,
-      itemsSubtotalPaise: orders.itemsSubtotalPaise,
-      retailerPromoPaise: orders.retailerPromoPaise,
-      platformPromoPaise: orders.platformPromoPaise,
-      couponPaise: orders.couponPaise,
-      pointsRedeemedPaise: orders.pointsRedeemedPaise,
-      platformFeeBpSnap: orders.platformFeeBpSnap,
-      tcsRateBpSnap: orders.tcsRateBpSnap,
-      deliveredAt: orders.deliveredAt,
-    })
-    .from(orders)
-    .where(
-      and(
-        eq(orders.storeId, storeId),
-        eq(orders.status, 'delivered'),
-        gt(orders.deliveredAt, sinceDate),
-      ),
-    );
-
-  let outstandingGrossPaise = 0n;
-  let outstandingReimbursementPaise = 0n;
-  let outstandingCommissionPaise = 0n;
-  let outstandingTcsPaise = 0n;
-  const orderBreakdown: Array<{
-    orderId: string;
-    gross: number;
-    discountReimbursement: number;
-    commission: number;
-    tcs: number;
-    net: number;
-  }> = [];
-  for (const o of pendingOrders) {
-    const gross = BigInt(o.grandTotalPaise);
-    // Mirrors payout-math.ts: grandTotalPaise is already net of every discount, so the
-    // platform-funded portion is added back. This preview and the actual payout have to
-    // agree — a retailer seeing one number here and being paid another is worse than
-    // showing nothing.
-    const reimbursement = BigInt(
-      o.retailerPromoPaise + o.platformPromoPaise + o.couponPaise + o.pointsRedeemedPaise,
-    );
-    const commission = BigInt(Math.floor((o.itemsSubtotalPaise * o.platformFeeBpSnap) / 10_000));
-    const tcs = BigInt(Math.floor((o.itemsSubtotalPaise * o.tcsRateBpSnap) / 10_000));
-    outstandingGrossPaise += gross;
-    outstandingReimbursementPaise += reimbursement;
-    outstandingCommissionPaise += commission;
-    outstandingTcsPaise += tcs;
-    orderBreakdown.push({
-      orderId: o.id,
-      gross: Number(gross),
-      discountReimbursement: Number(reimbursement),
-      commission: Number(commission),
-      tcs: Number(tcs),
-      net: Number(gross + reimbursement - commission - tcs),
-    });
-  }
-
-  // Active holds for store.
-  const [holdSumRow] = await db
-    .select({ total: sum(payoutHolds.amountPaise) })
-    .from(payoutHolds)
-    .where(and(eq(payoutHolds.storeId, storeId), eq(payoutHolds.status, 'active')));
-  const heldPaise = Number(holdSumRow?.total ?? 0);
-
-  // Unattached adjustments.
-  const unattachedAdj = await db
-    .select({ direction: payoutAdjustments.direction, amount: payoutAdjustments.amountPaise })
-    .from(payoutAdjustments)
-    .where(and(eq(payoutAdjustments.storeId, storeId), isNull(payoutAdjustments.payoutId)));
-  let pendingAdjustmentsPaise = 0n;
-  for (const a of unattachedAdj) {
-    pendingAdjustmentsPaise += a.direction === 'credit' ? a.amount : -a.amount;
-  }
-
-  const outstandingPayable =
-    Number(
-      outstandingGrossPaise +
-        outstandingReimbursementPaise -
-        outstandingCommissionPaise -
-        outstandingTcsPaise,
-    ) -
-    heldPaise +
-    Number(pendingAdjustmentsPaise);
+  const payable = await previewCycle({ storeId, cutoff: new Date() });
+  const awaiting = await computeAwaitingClose(db, storeId);
 
   return ok({
     storeId,
     nextCycleDate: nextCycleDate.toISOString(),
     payoutCadenceDays: store.payoutCadenceDays,
-    outstandingPayable,
-    grossPaise: Number(outstandingGrossPaise),
+    /** Signed: negative means the store owes the platform and the shortfall carries forward. */
+    outstandingPayable: Number(payable.rawNetPaise),
+    grossPaise: Number(payable.grossPaise),
+    feesWithheldPaise: Number(payable.feesWithheldPaise),
+    returnedItemsPaise: Number(payable.returnedItemsPaise),
     /** Platform-funded discounts added back, so promotions never come out of the retailer. */
-    discountReimbursementPaise: Number(outstandingReimbursementPaise),
-    commissionPaise: Number(outstandingCommissionPaise),
-    tcsPaise: Number(outstandingTcsPaise),
-    heldPaise,
-    pendingAdjustmentsPaise: Number(pendingAdjustmentsPaise),
-    orderBreakdown,
-    orderCount: orderBreakdown.length,
+    discountReimbursementPaise: Number(payable.discountReimbursementPaise),
+    storeCashHeldPaise: Number(payable.storeCashHeldPaise),
+    commissionPaise: Number(payable.commissionPaise),
+    commissionTaxPaise: Number(payable.commissionTaxPaise),
+    tcsPaise: Number(payable.tcsPaise),
+    refundsPaise: Number(payable.refundsHeldPaise),
+    heldPaise: Number(payable.disputeHoldPaise),
+    pendingAdjustmentsPaise: Number(payable.adjustmentsPaise + payable.disputeLiabilitiesPaise),
+    recoveriesPaise: Number(payable.recoveriesPaise),
+    carriedInPaise: Number(payable.carriedInPaise),
+    orderBreakdown: payable.orders.map(({ orderId, settlement: s }) => ({
+      orderId,
+      gross: s.grossPaise,
+      discountReimbursement: s.reimbursementPaise,
+      commission: s.commissionPaise,
+      tcs: s.tcsPaise,
+      net: s.netPaise,
+    })),
+    orderCount: payable.orderCount,
+    awaitingReturnWindow: {
+      orderCount: awaiting.orders.length,
+      netPaise: Number(awaiting.totals.netPaise),
+    },
   });
 }
 

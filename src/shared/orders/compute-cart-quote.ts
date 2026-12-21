@@ -24,6 +24,7 @@ import type { Cart, CartLine, ClubbingRule } from '@/shared/discounts/types.js';
 import {
   computeQuote,
   resolveExplicitPromotions,
+  type PreAllocatedShare,
   type QuoteContext,
   type RejectedCode,
 } from './compute-quote.js';
@@ -35,12 +36,7 @@ export type CartQuoteBucket = {
   items: CartItem[];
   /** Final per-store quote WITH this bucket's pre-allocated coupon/points share applied. */
   quote: QuoteContext;
-  preAllocated: {
-    couponPaise: number;
-    pointsPaise: number;
-    couponPromotionId?: string;
-    voucherCodeId?: string;
-  };
+  preAllocated: PreAllocatedShare;
 };
 
 export type CartQuoteResult = {
@@ -238,6 +234,7 @@ export async function computeCartQuote(
       couponPaise,
       pointsPaise,
       ...(couponPromotionId !== undefined && couponPaise > 0 && { couponPromotionId }),
+      ...(couponPromo !== undefined && couponPaise > 0 && { couponFundedBy: couponPromo.fundedBy }),
       ...(resolved.voucherCodeId !== undefined && couponPaise > 0 && { voucherCodeId: resolved.voucherCodeId }),
     };
     const quote = await computeQuote(database, {

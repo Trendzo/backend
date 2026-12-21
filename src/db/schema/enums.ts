@@ -30,6 +30,9 @@ export const driverCashEntryKind = pgEnum('driver_cash_entry_kind', [
   // Subtractive: the driver handed cash back to a consumer at a reverse pickup, so both
   // his cash-in-hand and his liability to the platform fall.
   'refund_paid',
+  // Informational, never counted in what the driver owes: a COD delivery collected less than was
+  // due. The gap is flagged for ops to chase; the 'collected' row carries the cash actually taken.
+  'shortfall',
 ]);
 export const driverCashDepositStatus = pgEnum('driver_cash_deposit_status', [
   'pending',
@@ -415,6 +418,9 @@ export const refundDisbursementStatus = pgEnum('refund_disbursement_status', [
   'pending',
   'succeeded',
   'failed',
+  // Claimed for a gateway call, or accepted by the gateway and not yet final. Appended (not in
+  // lifecycle order) because ALTER TYPE ... ADD VALUE can only append, and schema-parity compares order.
+  'processing',
 ]);
 /** Who physically handed the cash for a `cash` disbursement. */
 export const refundCashChannel = pgEnum('refund_cash_channel', [
@@ -430,6 +436,10 @@ export const gatewayCaptureOrphanReason = pgEnum('gateway_capture_orphan_reason'
   'duplicate_capture',
   'superseded_attempt',
   'order_terminal',
+  // Captured, but not for the amount/currency the gateway order was minted for.
+  'amount_mismatch',
+  // Captured against a gateway order none of our payment rows carry.
+  'unknown_gateway_order',
 ]);
 export const gatewayCaptureOrphanStatus = pgEnum('gateway_capture_orphan_status', [
   'open',
@@ -482,6 +492,11 @@ export const payoutStatus = pgEnum('payout_status', [
   'processing',
   'completed',
   'failed',
+  // A failed payout that has been retried: the retry row carries the money now, the
+  // original is terminal so it can never be retried a second time.
+  'superseded',
+  // A pending payout voided before any transfer. Its orders, holds and adjustments return.
+  'cancelled',
 ]);
 
 // ===== Promotions =====
@@ -510,6 +525,11 @@ export const promotionIssuerType = pgEnum('promotion_issuer_type', [
   'retailer',
   'system',
 ]);
+/**
+ * Who bears the cost of a promotion's discount. The retailer is reimbursed for the discounts it
+ * did NOT fund (settlement); a retailer-funded discount stays its own cost.
+ */
+export const promotionFundedBy = pgEnum('promotion_funded_by', ['retailer', 'platform']);
 export const promotionAppliedTo = pgEnum('promotion_applied_to', [
   'retailer_promo',
   'platform_promo',
@@ -590,6 +610,8 @@ export const earlyDisbursementStatus = pgEnum('early_disbursement_status', [
   'pending',
   'approved',
   'rejected',
+  // The approved request has produced its payout. Terminal: one request, one payout.
+  'executed',
 ]);
 
 export const payoutHoldStatus = pgEnum('payout_hold_status', ['active', 'released']);
@@ -597,6 +619,9 @@ export const payoutAdjustmentDirection = pgEnum('payout_adjustment_direction', [
 export const payoutAdjustmentKind = pgEnum('payout_adjustment_kind', [
   'manual',
   'dispute_liability',
+  // A cycle whose deductions exceeded what the store earned: the shortfall is a debit
+  // on the store's next payout, never a lost cycle.
+  'carry_forward',
 ]);
 export const billingStatementStatus = pgEnum('billing_statement_status', [
   'open',
@@ -733,6 +758,8 @@ export const paymentReconDiscrepancyKind = pgEnum('payment_recon_discrepancy_kin
   'missing_in_settlement',
   'status_mismatch',
   'duplicate',
+  'currency_mismatch',
+  'chargeback',
 ]);
 
 // ===== Home CMS =====
@@ -743,3 +770,17 @@ export const paymentReconDiscrepancyKind = pgEnum('payment_recon_discrepancy_kin
 export const cmsGender = pgEnum('cms_gender', ['her', 'him', 'all']);
 export const cmsMediaKind = pgEnum('cms_media_kind', ['image', 'video']);
 
+
+// Transactional outbox for post-commit money work (shared/jobs/outbox.ts).
+export const moneyJobStatus = pgEnum('money_job_status', ['pending', 'running', 'succeeded', 'dead']);
+
+// Maker-checker approvals (shared/approvals). `consumed` = the approved action ran;
+// `withdrawn` = superseded by a newer request for the same subject.
+export const moneyApprovalStatus = pgEnum('money_approval_status', [
+  'pending',
+  'approved',
+  'rejected',
+  'expired',
+  'consumed',
+  'withdrawn',
+]);
