@@ -14,6 +14,7 @@ import { ok } from '@/shared/http/envelope.js';
 import { assertDeliveryOtp } from '@/shared/orders/delivery-otp.js';
 import { transitionOrder } from '@/shared/orders/transition.js';
 import { arriveOrderAtStore } from '@/shared/orders/arrive-at-store.js';
+import { loadCodDue } from '@/shared/payments/settle-cod.js';
 import { completeDelivery } from '@/shared/orders/complete-delivery.js';
 import {
   openDoor,
@@ -62,15 +63,6 @@ async function loadAssignedOrder(orderId: string, driverId: string) {
   return order;
 }
 
-/**
- * The cash the driver must collect at the door: the order total less whatever the wallet already
- * covered, and only for COD. This is the figure the server will insist on at delivery, so the app
- * shows and sends exactly it (the grand total would over-ask a wallet + COD order).
- */
-function codDuePaise(o: { paymentMethod: string; grandTotalPaise: number; walletAppliedPaise: number }): number {
-  return o.paymentMethod === 'cod' ? Math.max(o.grandTotalPaise - o.walletAppliedPaise, 0) : 0;
-}
-
 function actorOf(auth: Auth): { type: 'delivery_agent'; id: string } {
   return { type: 'delivery_agent', id: auth.sub };
 }
@@ -104,7 +96,6 @@ export async function listDeliveries(input: {
       deliveryMethod: true,
       paymentMethod: true,
       grandTotalPaise: true,
-      walletAppliedPaise: true,
       codCollectedPaise: true,
       // Store snapshot (name/addr) + customer snapshot (name/phone/addr + coords for maps).
       storeNameSnap: true,
@@ -142,7 +133,11 @@ export async function listDeliveries(input: {
       },
     },
   });
-  return ok(rows.map((r) => ({ ...r, codDuePaise: codDuePaise(r) })));
+  // The cash to collect is read from the pending payment (the row delivery settles against), so
+  // the app is told exactly the amount the server will accept — wallet, points or a group split
+  // can all make it differ from the grand total.
+  const due = await loadCodDue(db, rows.map((r) => r.id));
+  return ok(rows.map((r) => ({ ...r, codDuePaise: due.get(r.id) ?? 0 })));
 }
 
 export async function getDelivery(input: { auth: Auth; id: string }) {
@@ -158,7 +153,7 @@ export async function getDelivery(input: { auth: Auth; id: string }) {
   if (!order) throw new AppError(404, ErrorCode.OrderNotFound, 'Order not found');
   return ok({
     ...order,
-    codDuePaise: codDuePaise(order),
+    codDuePaise: (await loadCodDue(db, [order.id])).get(order.id) ?? 0,
     availableTransitions: transitionsFrom(order.status as OrderStatus),
   });
 }

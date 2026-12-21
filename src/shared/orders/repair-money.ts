@@ -19,7 +19,8 @@
  */
 import { and, eq, exists, inArray, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
-import { orders, payments } from '@/db/schema/index.js';
+import { orders, payments, payoutOrders } from '@/db/schema/index.js';
+import type { Tx } from '@/shared/db/executor.js';
 import { restoreRedeemedPointsOnCancel } from '@/shared/loyalty/grant.js';
 import { codGatewayRef } from '@/shared/payments/settle-cod.js';
 import {
@@ -28,6 +29,14 @@ import {
   type CancellationRefund,
 } from '@/shared/refunds/create-cancellation-refund.js';
 
+export type RepairStep = 'cod' | 'refund' | 'points';
+
+/** The order ids a run may touch. A real run is bound to the plan a second admin approved. */
+export type RepairPlan = Record<RepairStep, string[]>;
+
+/** Called inside each order's transaction after it was repaired, so its audit row commits with it. */
+export type RepairHook = (tx: Tx, done: { orderId: string; step: RepairStep; detail: Record<string, unknown> }) => Promise<void>;
+
 export type RepairReport = {
   dryRun: boolean;
   /**
@@ -35,8 +44,25 @@ export type RepairReport = {
    * is written: when the cash was actually collected is unknowable now, and inventing a liability
    * against a driver is worse than leaving a gap ops can see. `assignedAgentId` is listed so any
    * driver who really did hold this cash can be reconciled by hand.
+   *
+   * `codCollectedPaise` is recorded ONLY for store-held cash. Settlement nets it off the store's
+   * payout, and for a driver-held order the store never had that cash, so recording it there would
+   * under-pay the store (`driverHeld` rows keep it at 0, exactly like a driver delivery whose cash
+   * sits in the driver's ledger).
    */
-  codSettled: Array<{ orderId: string; paymentId: string; amountPaise: number; assignedAgentId: string | null }>;
+  codSettled: Array<{
+    orderId: string;
+    paymentId: string;
+    amountPaise: number;
+    assignedAgentId: string | null;
+    driverHeld: boolean;
+  }>;
+  /**
+   * Store-held COD that was already paid out to the store as if the store had not held the cash.
+   * Not touched: changing the order's money truth now would not recover anything, and a payout
+   * recovery needs a decision (an adjustment through the payout controls). Listed so ops can make it.
+   */
+  needsReview: Array<{ orderId: string; reason: 'cod_cash_already_paid_out'; cashPaise: number }>;
   cancelRefunds: Array<{ orderId: string; refundId: string; totalRefundPaise: number }>;
   pointsRestored: Array<{ orderId: string; points: number }>;
   failed: Array<{ orderId: string; step: 'cod' | 'refund' | 'points'; error: string }>;
@@ -64,12 +90,22 @@ async function inRepairTx<T>(database: typeof Db, dryRun: boolean, work: (tx: Pa
 
 export async function repairStrandedOrderMoney(
   database: typeof Db,
-  opts: { dryRun: boolean },
+  opts: { dryRun: boolean; scope?: RepairPlan; onRepaired?: RepairHook },
 ): Promise<RepairReport> {
   const { dryRun } = opts;
+  const scope = opts.scope && {
+    cod: new Set(opts.scope.cod),
+    refund: new Set(opts.scope.refund),
+    points: new Set(opts.scope.points),
+  };
+  const inScope = (step: RepairStep, orderId: string) => !scope || scope[step].has(orderId);
+  const done: RepairHook = async (tx, d) => {
+    if (!dryRun) await opts.onRepaired?.(tx, d);
+  };
   const report: RepairReport = {
     dryRun,
     codSettled: [],
+    needsReview: [],
     cancelRefunds: [],
     pointsRestored: [],
     failed: [],
@@ -83,6 +119,7 @@ export async function repairStrandedOrderMoney(
       assignedAgentId: orders.assignedAgentId,
       paymentId: payments.id,
       amountPaise: payments.amountPaise,
+      paidOut: sql<boolean>`exists (select 1 from ${payoutOrders} where ${payoutOrders.orderId} = ${orders.id})`,
     })
     .from(orders)
     .innerJoin(payments, eq(payments.orderId, orders.id))
@@ -94,6 +131,17 @@ export async function repairStrandedOrderMoney(
       ),
     );
   for (const row of stuckCod) {
+    if (!inScope('cod', row.orderId)) continue;
+    // Same rule as `settleCodOnDelivery`: a driver holds the cash when one was assigned.
+    const driverHeld = row.assignedAgentId !== null;
+    if (!driverHeld && row.paidOut) {
+      report.needsReview.push({
+        orderId: row.orderId,
+        reason: 'cod_cash_already_paid_out',
+        cashPaise: row.amountPaise,
+      });
+      continue;
+    }
     try {
       await inRepairTx(database, dryRun, async (tx) => {
         await tx.select({ id: orders.id }).from(orders).where(eq(orders.id, row.orderId)).for('update');
@@ -107,12 +155,20 @@ export async function repairStrandedOrderMoney(
           .where(and(eq(payments.id, row.paymentId), eq(payments.status, 'pending')))
           .returning({ id: payments.id });
         if (!flipped) return;
-        await tx.update(orders).set({ codCollectedPaise: row.amountPaise }).where(eq(orders.id, row.orderId));
+        if (!driverHeld) {
+          await tx.update(orders).set({ codCollectedPaise: row.amountPaise }).where(eq(orders.id, row.orderId));
+        }
         report.codSettled.push({
           orderId: row.orderId,
           paymentId: row.paymentId,
           amountPaise: row.amountPaise,
           assignedAgentId: row.assignedAgentId,
+          driverHeld,
+        });
+        await done(tx, {
+          orderId: row.orderId,
+          step: 'cod',
+          detail: { paymentId: row.paymentId, amountPaise: row.amountPaise, driverHeld },
         });
       });
     } catch (err) {
@@ -140,14 +196,23 @@ export async function repairStrandedOrderMoney(
     );
   const toFinish: CancellationRefund[] = [];
   for (const o of paidCancelled) {
+    if (!inScope('refund', o.id)) continue;
     try {
-      const refund = await inRepairTx(database, dryRun, (tx) =>
-        createRefundForCancellationTx(tx, {
+      const refund = await inRepairTx(database, dryRun, async (tx) => {
+        const made = await createRefundForCancellationTx(tx, {
           orderId: o.id,
           reason: 'order_cancelled:repair',
           actor: { type: 'system', id: 'system' },
-        }),
-      );
+        });
+        if (made) {
+          await done(tx, {
+            orderId: o.id,
+            step: 'refund',
+            detail: { refundId: made.refundId, totalRefundPaise: made.totalRefundPaise },
+          });
+        }
+        return made;
+      });
       if (refund) {
         report.cancelRefunds.push({
           orderId: o.id,
@@ -173,10 +238,15 @@ export async function repairStrandedOrderMoney(
     .from(orders)
     .where(and(eq(orders.status, 'cancelled'), sql`${orders.pointsRedeemedPaise} > 0`));
   for (const o of redeemedCancelled) {
+    if (!inScope('points', o.id)) continue;
     try {
-      const { restoredPoints } = await inRepairTx(database, dryRun, (tx) =>
-        restoreRedeemedPointsOnCancel(tx, o.id),
-      );
+      const { restoredPoints } = await inRepairTx(database, dryRun, async (tx) => {
+        const r = await restoreRedeemedPointsOnCancel(tx, o.id);
+        if (r.restoredPoints > 0) {
+          await done(tx, { orderId: o.id, step: 'points', detail: { points: r.restoredPoints } });
+        }
+        return r;
+      });
       if (restoredPoints > 0) report.pointsRestored.push({ orderId: o.id, points: restoredPoints });
     } catch (err) {
       report.failed.push({ orderId: o.id, step: 'points', error: (err as Error).message });

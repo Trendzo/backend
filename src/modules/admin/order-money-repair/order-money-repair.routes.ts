@@ -10,7 +10,7 @@ const adminOrderMoneyRepairRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/orders/repair-money',
     { preHandler: requirePermission('payouts.initiate'), schema: { body: RepairOrderMoneyBody } },
-    async (req) => ctrl.repairOrderMoney({ auth: getAuth(req), body: req.body }),
+    async (req) => ctrl.repairOrderMoney({ auth: getAuth(req), body: req.body, requestId: req.id }),
   );
 };
 

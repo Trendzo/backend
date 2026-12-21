@@ -13,9 +13,9 @@
  * No gateway exists — refs are synthesized (`COD-…` door, `COUNTER-…` pickup),
  * matching the simulated-tender pattern used across the codebase.
  */
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { driverCashLedger, orders, payments } from '@/db/schema/index.js';
-import type { DbOrTx, Tx } from '@/shared/db/executor.js';
+import type { DbOrTx, Executor, Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
@@ -43,6 +43,24 @@ const MIN_REASON_LENGTH = 3;
 export function codGatewayRef(paymentId: string, deliveryMethod: string): string {
   const prefix = deliveryMethod === 'pickup' ? 'COUNTER' : 'COD';
   return `${prefix}-${paymentId.slice(4, 16)}`;
+}
+
+/**
+ * The cash currently due per order: the amount of its latest PENDING payment (grand total less
+ * whatever the wallet covered, however that was split). This is the same row `settleCodOnDelivery`
+ * settles against, so what the driver app is told to collect is, by construction, what the server
+ * will accept. Orders with nothing pending (prepaid, wallet-covered, already settled) are absent.
+ */
+export async function loadCodDue(exec: Executor, orderIds: string[]): Promise<Map<string, number>> {
+  const due = new Map<string, number>();
+  if (orderIds.length === 0) return due;
+  const rows = await exec
+    .select({ orderId: payments.orderId, amountPaise: payments.amountPaise })
+    .from(payments)
+    .where(and(inArray(payments.orderId, orderIds), eq(payments.status, 'pending')))
+    .orderBy(desc(payments.initiatedAt));
+  for (const r of rows) if (!due.has(r.orderId)) due.set(r.orderId, r.amountPaise);
+  return due;
 }
 
 const invalid = (message: string) => new AppError(422, ErrorCode.CodCollectionInvalid, message);

@@ -37,6 +37,7 @@ const MONEY_CONTROLLERS = [
   'disputes/disputes',
   'issues/issues',
   'money-approvals/money-approvals',
+  'order-money-repair/order-money-repair',
 ];
 
 /** Not yet on `recordAudit(..., { tx })`. Value = the plan phase that rewrites it. */

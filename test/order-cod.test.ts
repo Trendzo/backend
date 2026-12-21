@@ -127,6 +127,31 @@ describe('COD settles inside the delivery transaction', () => {
     expect((await ledgerOf(o.orderId)).map((l) => [l.entryKind, l.amountPaise])).toEqual([['collected', o.due]]);
   });
 
+  it('the driver app is told the exact due amount (wallet + COD), and delivering with it works', async () => {
+    const w = await createMoneyWorld(app);
+    await db
+      .insert(consumerWallets)
+      .values({ id: newId(IdPrefix.WalletTx).replace(/^wtx_/, 'wlt_'), consumerId: w.consumerId, balancePaise: 1_000, version: 0 });
+    const o = await codOutForDelivery(w, { driver: true, applyWallet: true });
+    const list = await app.inject({ method: 'GET', url: '/api/v1/driver/deliveries', headers: auth(o.driverToken!) });
+    expect(list.statusCode, list.body).toBe(200);
+    const row = (body(list).data as Array<{ id: string; codDuePaise: number; grandTotalPaise: number }>).find(
+      (d) => d.id === o.orderId,
+    );
+    expect(row!.codDuePaise).toBe(o.due);
+    expect(row!.codDuePaise).toBeLessThan(row!.grandTotalPaise); // the grand total would be refused
+    const one = await app.inject({
+      method: 'GET',
+      url: `/api/v1/driver/deliveries/${o.orderId}`,
+      headers: auth(o.driverToken!),
+    });
+    expect((body(one).data as { codDuePaise: number }).codDuePaise).toBe(o.due);
+
+    expect((await driverDeliver(o.driverToken!, o.orderId, { otp: o.otp, codCollectedPaise: row!.grandTotalPaise })).statusCode).toBe(422);
+    const ok = await driverDeliver(o.driverToken!, o.orderId, { otp: o.otp, codCollectedPaise: row!.codDuePaise });
+    expect(ok.statusCode, ok.body).toBe(200);
+  });
+
   it('a rolled-back delivery settles nothing: payment stays pending, no ledger, status unchanged', async () => {
     const o = await codOutForDelivery(world);
     await expect(
