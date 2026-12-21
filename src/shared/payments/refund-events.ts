@@ -10,11 +10,12 @@
  * the refund id — and then acknowledged with an admin alert, because Razorpay disables a webhook that
  * keeps failing.
  */
-import { and, eq, inArray, isNull, or } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import { gatewayCaptureOrphans, refundDisbursements } from '@/db/schema/index.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
-import { failTenderLeg, markLegSucceeded } from '@/shared/refunds/tender-leg.js';
+import { orphanIdFromRefundKey } from '@/shared/payments/orphan-capture.js';
+import { alertPaidOnFailedLeg, failTenderLeg, markLegSucceeded } from '@/shared/refunds/tender-leg.js';
 
 export type RefundEvent = {
   outcome: 'processed' | 'failed';
@@ -30,6 +31,8 @@ const UNMATCHED_RETRY_WINDOW_MS = 60 * 60_000;
 
 export async function handleRefundEvent(event: RefundEvent): Promise<void> {
   const keys = event.noteKey ? [event.noteKey] : [];
+  // An orphan's refund key may carry a generation suffix; its row is found by the bare id.
+  const orphanKeys = keys.map(orphanIdFromRefundKey);
 
   const [leg] = await db
     .select({ id: refundDisbursements.id, refundId: refundDisbursements.refundId, status: refundDisbursements.status })
@@ -46,16 +49,8 @@ export async function handleRefundEvent(event: RefundEvent): Promise<void> {
     if (event.outcome === 'processed') {
       const done = await markLegSucceeded(db, leg.id, event.refundId, new Date());
       // The gateway paid a refund we had already failed: a successor leg exists (or was paid), so the
-      // customer may now be refunded twice. This is the double-pay signal — a human must look.
-      if (!done && leg.status === 'failed') {
-        await notifyAllAdmins({
-          kind: 'system',
-          title: 'Refund paid on a leg we had failed — possible double refund',
-          body: `Refund ${leg.refundId}: Razorpay processed ${event.refundId}, but its leg ${leg.id} was already failed and re-queued. Check the successor before it is sent.`,
-          deepLink: '/admin/refunds',
-          payload: { refundId: leg.refundId, disbursementId: leg.id, gatewayRefundId: event.refundId },
-        }).catch(() => undefined);
-      }
+      // customer may now be refunded twice. A human must look.
+      if (!done && leg.status === 'failed') await alertPaidOnFailedLeg(db, leg.id, event.refundId);
       return;
     }
     try {
@@ -93,7 +88,7 @@ export async function handleRefundEvent(event: RefundEvent): Promise<void> {
     .where(
       or(
         eq(gatewayCaptureOrphans.gatewayRefundRef, event.refundId),
-        keys.length > 0 ? inArray(gatewayCaptureOrphans.id, keys) : undefined,
+        orphanKeys.length > 0 ? inArray(gatewayCaptureOrphans.id, orphanKeys) : undefined,
       ),
     )
     .limit(1);
@@ -126,6 +121,7 @@ export async function handleRefundEvent(event: RefundEvent): Promise<void> {
         status: 'refund_failed',
         resolvedAt: null,
         failureMessage: `razorpay refund.failed ${event.refundId}`,
+        refundGeneration: sql`${gatewayCaptureOrphans.refundGeneration} + 1`,
       })
       .where(
         and(

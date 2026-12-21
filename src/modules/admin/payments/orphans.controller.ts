@@ -14,7 +14,7 @@ import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { probeGatewayRefund } from '@/shared/payments/gateway-refund.js';
-import { attemptOrphanRefund } from '@/shared/payments/orphan-capture.js';
+import { attemptOrphanRefund, orphanRefundKey } from '@/shared/payments/orphan-capture.js';
 import type { ListOrphansQuery, ResolveOrphanBody } from './orphans.validators.js';
 
 type Auth = AccessTokenPayload;
@@ -69,7 +69,7 @@ export async function resolveOrphan(input: {
   // would leave an admin free to refund the customer again elsewhere. Ask the gateway first.
   if (orphan.attempts > 0 || orphan.gatewayRefundRef) {
     const probe = await probeGatewayRefund({
-      key: orphan.id,
+      key: orphanRefundKey(orphan),
       sourceGatewayRef: orphan.gatewayPaymentId,
       gatewayRef: orphan.gatewayRefundRef,
     });

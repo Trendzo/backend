@@ -20,6 +20,7 @@ import {
 } from '@/db/schema/index.js';
 import { cancelOrder } from '@/shared/orders/cancel.js';
 import { attemptOrphanRefund, recordOrphanCapture } from '@/shared/payments/orphan-capture.js';
+import { forceFailDisbursementTx, resolveGatewayConfirmation } from '@/shared/refunds/force-fail.js';
 import { syncInFlightRefunds } from '@/shared/refunds/sync-in-flight.js';
 import { settleTenderLeg } from '@/shared/refunds/tender-leg.js';
 import { auth, createMoneyWorld, drainJobs, placeOrder, retireOutboxBacklog, signedWebhook, type MoneyWorld } from './helpers/money-kit.js';
@@ -244,5 +245,72 @@ describe('the double-pay signal is raised, not swallowed', () => {
     expect(after.some((n) => n.title.includes('possible double refund')), 'an alert was raised').toBe(true);
     expect(after.length).toBeGreaterThan(before.length);
     void world;
+  });
+});
+
+describe('a decision made on stale facts is void', () => {
+  it('a send that begins AFTER the gateway was asked voids a force-fail decided on "nothing there"', async () => {
+    const { world, refund, leg } = await cancelledPaidOrder();
+    await db
+      .update(refundDisbursements)
+      .set({ status: 'processing', claimedAt: new Date(Date.now() - 3_600_000), attempts: 1 })
+      .where(eq(refundDisbursements.id, leg.id));
+    const input = { disbursementId: leg.id, reason: 'dead claim', actor: { type: 'admin' as const, id: world.adminId } };
+
+    const confirmation = await resolveGatewayConfirmation(db, input);
+    expect(confirmation.gatewayConfirmed).toBe(true);
+
+    // The outbox reclaims the dead claim and starts a send while the admin's transaction is pending.
+    await db.update(refundDisbursements).set({ claimedAt: new Date(), attempts: 2 }).where(eq(refundDisbursements.id, leg.id));
+
+    await expect(
+      db.transaction((tx) => forceFailDisbursementTx(tx, { ...input, ...confirmation })),
+    ).rejects.toMatchObject({ httpStatus: 409 });
+    expect((await legRow(leg.id))!.status).toBe('processing');
+    expect(await legsOf(refund.id)).toHaveLength(1);
+  });
+});
+
+describe('an orphan whose refund bounced can be refunded again', () => {
+  it('retry after a refund.failed sends a NEW refund — the bounced one is not found and re-reported', async () => {
+    const world = await createMoneyWorld(app);
+    const { orderId } = await placeOrder(world, { awaitingPayment: true });
+    testGateway.script.refund.push('accept_pending');
+    const { orphanId } = await recordOrphanCapture(db, {
+      gatewayOrderId: 'order_z',
+      gatewayPaymentId: `pay_bounce_${Date.now()}`,
+      orderId,
+      amountPaise: 7_000,
+      reason: 'order_terminal',
+    });
+    await drainJobs();
+    const held = (await db.query.gatewayCaptureOrphans.findFirst({ where: eq(gatewayCaptureOrphans.id, orphanId) }))!;
+    expect(held.status).toBe('refund_initiated');
+
+    testGateway.refunds.get(held.gatewayRefundRef!)!.status = 'failed';
+    const failed = await refundEvent('refund.failed', { id: held.gatewayRefundRef, payment_id: held.gatewayPaymentId, notes: { disbursementId: orphanId } });
+    expect(failed.statusCode).toBe(200);
+    expect((await db.query.gatewayCaptureOrphans.findFirst({ where: eq(gatewayCaptureOrphans.id, orphanId) }))!.status).toBe('refund_failed');
+
+    const outcome = await attemptOrphanRefund(db, orphanId);
+    expect(outcome).toBe('refunded');
+    expect(testGateway.refundRequests).toHaveLength(2);
+    expect(new Set(testGateway.refundRequests.map((r) => r.key)).size, 'a distinct key per attempt').toBe(2);
+  });
+
+  it('a refund that bounces twice is retryable twice', async () => {
+    const world = await createMoneyWorld(app);
+    const { orderId } = await placeOrder(world, { awaitingPayment: true });
+    testGateway.script.refund.push('reject', 'reject');
+    const { orphanId } = await recordOrphanCapture(db, {
+      gatewayOrderId: 'order_w',
+      gatewayPaymentId: `pay_twice_${Date.now()}`,
+      orderId,
+      amountPaise: 3_000,
+      reason: 'order_terminal',
+    });
+    await drainJobs();
+    expect(await attemptOrphanRefund(db, orphanId)).toBe('refund_failed');
+    expect(await attemptOrphanRefund(db, orphanId)).toBe('refunded');
   });
 });

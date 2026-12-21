@@ -136,7 +136,7 @@ export async function forceFail(input: {
   const actor = { type: 'admin' as const, id: input.auth.sub };
   // Ask the gateway BEFORE the transaction (network stays out of it): only its own word that the
   // refund bounced lets a leg that already succeeded be failed.
-  const gatewayConfirmed = await resolveGatewayConfirmation(db, {
+  const confirmation = await resolveGatewayConfirmation(db, {
     disbursementId: leg.id,
     reason: input.body.reason,
     actor,
@@ -157,14 +157,14 @@ export async function forceFail(input: {
         reason: input.body.reason,
       },
       before: { status: leg.status, destination: leg.destination },
-      after: { gatewayConfirmed },
+      after: { gatewayConfirmed: confirmation.gatewayConfirmed },
       requestId: input.requestId,
     });
     return forceFailDisbursementTx(tx, {
       disbursementId: leg.id,
       reason: input.body.reason,
       actor,
-      gatewayConfirmed,
+      ...confirmation,
     });
   });
   return ok(r);

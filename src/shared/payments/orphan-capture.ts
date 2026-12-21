@@ -46,6 +46,19 @@ const REASON_TEXT: Record<OrphanReason, string> = {
   unknown_gateway_order: 'no payment of ours is attached to that gateway order',
 };
 
+/**
+ * The key an orphan's refund is stamped with at the gateway. Generation 0 is the bare id (what every
+ * refund sent before generations existed carries); later generations append `:g<n>`.
+ */
+export function orphanRefundKey(o: { id: string; refundGeneration: number }): string {
+  return o.refundGeneration === 0 ? o.id : `${o.id}:g${o.refundGeneration}`;
+}
+
+/** The orphan id inside a refund key we stamped (`<id>` or `<id>:g<n>`). */
+export function orphanIdFromRefundKey(key: string): string {
+  return key.replace(/:g\d+$/, '');
+}
+
 /** A claim older than the outbox's visibility timeout belongs to a dead executor. */
 const STALE_CLAIM_MS = 10 * 60_000;
 
@@ -145,14 +158,14 @@ export async function attemptOrphanRefund(database: typeof Db, orphanId: string)
     // ask how it ended instead of trusting the webhook to arrive.
     const held = await database.query.gatewayCaptureOrphans.findFirst({
       where: eq(gatewayCaptureOrphans.id, orphanId),
-      columns: { id: true, status: true, gatewayRefundRef: true, amountPaise: true, gatewayPaymentId: true },
+      columns: { id: true, status: true, gatewayRefundRef: true, amountPaise: true, gatewayPaymentId: true, refundGeneration: true },
     });
     if (held?.status === 'refund_initiated' && held.gatewayRefundRef) return syncInFlightOrphan(database, held);
     return 'skipped';
   }
 
   const outcome = await sendGatewayRefund({
-    key: row.id,
+    key: orphanRefundKey(row),
     sourceGatewayRef: row.gatewayPaymentId,
     amountPaise: row.amountPaise,
   });
@@ -171,7 +184,12 @@ export async function attemptOrphanRefund(database: typeof Db, orphanId: string)
   if (outcome.kind === 'rejected') {
     await database
       .update(gatewayCaptureOrphans)
-      .set({ status: 'refund_failed', failureMessage: outcome.message })
+      .set({
+        status: 'refund_failed',
+        failureMessage: outcome.message,
+        // Whatever the gateway holds under this key is finished; the next try starts afresh.
+        refundGeneration: sql`${gatewayCaptureOrphans.refundGeneration} + 1`,
+      })
       .where(eq(gatewayCaptureOrphans.id, row.id));
     return 'refund_failed';
   }
@@ -182,7 +200,13 @@ export async function attemptOrphanRefund(database: typeof Db, orphanId: string)
   return 'indeterminate';
 }
 
-type HeldOrphan = { id: string; gatewayRefundRef: string | null; amountPaise: number; gatewayPaymentId: string };
+type HeldOrphan = {
+  id: string;
+  gatewayRefundRef: string | null;
+  amountPaise: number;
+  gatewayPaymentId: string;
+  refundGeneration: number;
+};
 
 /**
  * An orphan refund the gateway accepted but had not finished: ask how it ended. Never sends.
@@ -192,7 +216,7 @@ export async function syncInFlightOrphan(
   database: typeof Db,
   orphan: HeldOrphan,
 ): Promise<'refunded' | 'in_flight' | 'refund_failed'> {
-  const probe = await probeGatewayRefund({ key: orphan.id, sourceGatewayRef: null, gatewayRef: orphan.gatewayRefundRef });
+  const probe = await probeGatewayRefund({ key: orphanRefundKey(orphan), sourceGatewayRef: null, gatewayRef: orphan.gatewayRefundRef });
   if (probe.kind !== 'found') return 'in_flight';
   if (probe.refund.status === 'processed') {
     await database
@@ -204,7 +228,11 @@ export async function syncInFlightOrphan(
   if (probe.refund.status !== 'failed') return 'in_flight';
   const [moved] = await database
     .update(gatewayCaptureOrphans)
-    .set({ status: 'refund_failed', failureMessage: `gateway reports refund ${orphan.gatewayRefundRef} failed` })
+    .set({
+      status: 'refund_failed',
+      failureMessage: `gateway reports refund ${orphan.gatewayRefundRef} failed`,
+      refundGeneration: sql`${gatewayCaptureOrphans.refundGeneration} + 1`,
+    })
     .where(and(eq(gatewayCaptureOrphans.id, orphan.id), eq(gatewayCaptureOrphans.status, 'refund_initiated')))
     .returning({ id: gatewayCaptureOrphans.id });
   if (moved) {
@@ -231,6 +259,7 @@ export async function syncInFlightOrphans(
       gatewayRefundRef: gatewayCaptureOrphans.gatewayRefundRef,
       amountPaise: gatewayCaptureOrphans.amountPaise,
       gatewayPaymentId: gatewayCaptureOrphans.gatewayPaymentId,
+      refundGeneration: gatewayCaptureOrphans.refundGeneration,
     })
     .from(gatewayCaptureOrphans)
     .where(

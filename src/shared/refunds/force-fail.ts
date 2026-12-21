@@ -27,6 +27,14 @@ export type ForceFailInput = {
   gatewayConfirmed?: boolean;
 };
 
+/**
+ * What the gateway was asked about: the leg as it stood when it was probed. Handed to the transaction
+ * so a decision taken on "nothing there" is void if the leg moved (an executor began a send) since.
+ */
+export type LegObservation = { status: string; attempts: number };
+
+export type GatewayConfirmation = { gatewayConfirmed: boolean; observed: LegObservation };
+
 export type ForceFailResult = {
   disbursementId: string;
   refundId: string;
@@ -36,13 +44,14 @@ export type ForceFailResult = {
 /** Run inside the caller's transaction (so an audit row can commit with it). */
 export async function forceFailDisbursementTx(
   tx: Tx,
-  input: ForceFailInput & { gatewayConfirmed: boolean },
+  input: ForceFailInput & GatewayConfirmation,
 ): Promise<ForceFailResult> {
   const r = await failTenderLeg(tx, {
     disbursementId: input.disbursementId,
     reason: input.reason,
     actor: input.actor,
     gatewayConfirmed: input.gatewayConfirmed,
+    observed: input.observed,
   });
   return { disbursementId: input.disbursementId, refundId: r.refundId, retryDisbursementId: r.retryDisbursementId };
 }
@@ -55,14 +64,15 @@ export async function forceFailDisbursementTx(
  * fail — the answer is `false` and `failTenderLeg` refuses with a 409. A leg whose send is happening
  * right now is refused outright. If the gateway cannot be asked, nothing is decided.
  */
-export async function resolveGatewayConfirmation(database: typeof Db, input: ForceFailInput): Promise<boolean> {
-  if (input.gatewayConfirmed) return true;
+export async function resolveGatewayConfirmation(database: typeof Db, input: ForceFailInput): Promise<GatewayConfirmation> {
   const d = await database.query.refundDisbursements.findFirst({
     where: eq(refundDisbursements.id, input.disbursementId),
     with: { sourcePayment: { columns: { gatewayRef: true } } },
   });
   if (!d) throw new AppError(404, ErrorCode.DisbursementNotFound, 'Disbursement not found');
-  if (!legMayHaveReachedGateway(d)) return false;
+  const observed = { status: d.status, attempts: d.attempts };
+  if (input.gatewayConfirmed) return { gatewayConfirmed: true, observed };
+  if (!legMayHaveReachedGateway(d)) return { gatewayConfirmed: false, observed };
   if (legClaimIsFresh(d)) {
     throw new AppError(409, ErrorCode.InvalidState, 'This refund is being sent to the gateway right now — try again in a few minutes');
   }
@@ -74,11 +84,11 @@ export async function resolveGatewayConfirmation(database: typeof Db, input: For
   if (probe.kind === 'unreachable') {
     throw new AppError(502, ErrorCode.PaymentFailed, `Could not confirm with the gateway (${probe.message}) — nothing was changed`);
   }
-  if (probe.kind === 'absent') return true;
-  return probe.refund.status === 'failed';
+  if (probe.kind === 'absent') return { gatewayConfirmed: true, observed };
+  return { gatewayConfirmed: probe.refund.status === 'failed', observed };
 }
 
 export async function forceFailDisbursement(database: typeof Db, input: ForceFailInput): Promise<ForceFailResult> {
-  const gatewayConfirmed = await resolveGatewayConfirmation(database, input);
-  return database.transaction((tx) => forceFailDisbursementTx(tx, { ...input, gatewayConfirmed }));
+  const confirmation = await resolveGatewayConfirmation(database, input);
+  return database.transaction((tx) => forceFailDisbursementTx(tx, { ...input, ...confirmation }));
 }

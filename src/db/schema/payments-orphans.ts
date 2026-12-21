@@ -44,6 +44,11 @@ export const gatewayCaptureOrphans = pgTable(
     gatewayRefundRef: text('gateway_refund_ref'),
     failureMessage: text('failure_message'),
     attempts: integer('attempts').notNull().default(0),
+    /**
+     * Bumped on every definitive refund failure. The refund's key at the gateway carries it, so a retry
+     * after a bounce is a new refund rather than a lookup that finds the failed one again.
+     */
+    refundGeneration: integer('refund_generation').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true, mode: 'date' }),
     resolvedAt: timestamp('resolved_at', { withTimezone: true, mode: 'date' }),

@@ -16,7 +16,7 @@
  * desk. Auto-queueing it would loop forever against a gateway that keeps refusing (a payment that
  * is already fully refunded, say).
  */
-import { and, eq, inArray, lt, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { payments, refundDisbursements } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -169,15 +169,20 @@ export async function settleTenderLeg(database: typeof Db, disbursementId: strin
 
   if (outcome.kind === 'accepted') {
     if (outcome.final) {
-      await markLegSucceeded(database, leg.id, outcome.gatewayRef, outcome.at);
+      const done = await markLegSucceeded(database, leg.id, outcome.gatewayRef, outcome.at);
+      if (!done) await alertPaidOnFailedLeg(database, leg.id, outcome.gatewayRef);
       return 'succeeded';
     }
     // In flight at the gateway: remember its refund id (so the webhook can find the leg) and stay
     // 'processing'. Not succeeded — the customer's money is not back yet.
-    await database
+    const [recorded] = await database
       .update(refundDisbursements)
       .set({ gatewayRef: outcome.gatewayRef })
-      .where(eq(refundDisbursements.id, leg.id));
+      .where(and(eq(refundDisbursements.id, leg.id), eq(refundDisbursements.status, 'processing')))
+      .returning({ id: refundDisbursements.id });
+    // The leg left 'processing' while the gateway was accepting it (failed under our feet): the money
+    // is on its way and no longer tracked by this leg.
+    if (!recorded) await alertPaidOnFailedLeg(database, leg.id, outcome.gatewayRef);
     await rollUpRefundStatus(database, leg.refundId);
     return 'processing';
   }
@@ -208,6 +213,25 @@ export async function settleTenderLeg(database: typeof Db, disbursementId: strin
     .set({ status: 'pending', claimedAt: null, failureMessage: outcome.message })
     .where(and(eq(refundDisbursements.id, leg.id), eq(refundDisbursements.status, 'processing'), sql`${refundDisbursements.gatewayRef} IS NULL`));
   return 'indeterminate';
+}
+
+/**
+ * The gateway holds (or paid) a refund for a leg we no longer treat as live — it was failed and a
+ * successor may pay the customer a second time. A human must look; nothing here blocks the successor.
+ */
+export async function alertPaidOnFailedLeg(database: DbOrTx, legId: string, gatewayRefundId: string): Promise<void> {
+  const leg = await database.query.refundDisbursements.findFirst({
+    where: eq(refundDisbursements.id, legId),
+    columns: { refundId: true, status: true },
+  });
+  if (!leg || leg.status !== 'failed') return;
+  await notifyAllAdmins({
+    kind: 'system',
+    title: 'Refund paid on a leg we had failed — possible double refund',
+    body: `Refund ${leg.refundId}: the gateway holds refund ${gatewayRefundId} for leg ${legId}, which was already failed and re-queued. Check the successor before it is sent.`,
+    deepLink: '/admin/refunds',
+    payload: { refundId: leg.refundId, disbursementId: legId, gatewayRefundId },
+  }).catch(() => undefined);
 }
 
 /**
@@ -267,7 +291,8 @@ export async function syncInFlightLegs(
       and(
         eq(refundDisbursements.status, 'processing'),
         sql`${refundDisbursements.gatewayRef} IS NOT NULL`,
-        lt(refundDisbursements.claimedAt, cutoff),
+        // A NULL claim time is a leg that began before claims were stamped; it is as stale as any.
+        or(isNull(refundDisbursements.claimedAt), lt(refundDisbursements.claimedAt, cutoff)),
       ),
     )
     .limit(opts.limit ?? 100);
@@ -322,6 +347,11 @@ export async function failTenderLeg(
      * not exist) — the only licence to fail a leg that may have reached it.
      */
     gatewayConfirmed: boolean;
+    /**
+     * What the confirmation was decided on. If the leg is no longer in that state, the decision is
+     * stale — an executor may have started a send since — and nothing is failed.
+     */
+    observed?: { status: string; attempts: number };
   },
 ): Promise<{ refundId: string; retryDisbursementId: string }> {
   const d = await tx.query.refundDisbursements.findFirst({
@@ -331,6 +361,9 @@ export async function failTenderLeg(
   if (!d) throw new AppError(404, ErrorCode.DisbursementNotFound, 'Disbursement not found');
   if (d.status === 'failed') {
     throw new AppError(409, ErrorCode.DisbursementAlreadyTerminal, 'Disbursement is already failed');
+  }
+  if (input.observed && (input.observed.status !== d.status || input.observed.attempts !== d.attempts)) {
+    throw new AppError(409, ErrorCode.DisbursementAlreadyTerminal, 'The refund changed while it was being confirmed with the gateway — check it and try again');
   }
   if (legMayHaveReachedGateway(d) && !input.gatewayConfirmed) {
     throw new AppError(
