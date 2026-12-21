@@ -62,6 +62,15 @@ async function loadAssignedOrder(orderId: string, driverId: string) {
   return order;
 }
 
+/**
+ * The cash the driver must collect at the door: the order total less whatever the wallet already
+ * covered, and only for COD. This is the figure the server will insist on at delivery, so the app
+ * shows and sends exactly it (the grand total would over-ask a wallet + COD order).
+ */
+function codDuePaise(o: { paymentMethod: string; grandTotalPaise: number; walletAppliedPaise: number }): number {
+  return o.paymentMethod === 'cod' ? Math.max(o.grandTotalPaise - o.walletAppliedPaise, 0) : 0;
+}
+
 function actorOf(auth: Auth): { type: 'delivery_agent'; id: string } {
   return { type: 'delivery_agent', id: auth.sub };
 }
@@ -95,6 +104,7 @@ export async function listDeliveries(input: {
       deliveryMethod: true,
       paymentMethod: true,
       grandTotalPaise: true,
+      walletAppliedPaise: true,
       codCollectedPaise: true,
       // Store snapshot (name/addr) + customer snapshot (name/phone/addr + coords for maps).
       storeNameSnap: true,
@@ -132,7 +142,7 @@ export async function listDeliveries(input: {
       },
     },
   });
-  return ok(rows);
+  return ok(rows.map((r) => ({ ...r, codDuePaise: codDuePaise(r) })));
 }
 
 export async function getDelivery(input: { auth: Auth; id: string }) {
@@ -148,6 +158,7 @@ export async function getDelivery(input: { auth: Auth; id: string }) {
   if (!order) throw new AppError(404, ErrorCode.OrderNotFound, 'Order not found');
   return ok({
     ...order,
+    codDuePaise: codDuePaise(order),
     availableTransitions: transitionsFrom(order.status as OrderStatus),
   });
 }
