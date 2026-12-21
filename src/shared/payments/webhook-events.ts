@@ -7,13 +7,11 @@
  *   payment.captured / order.paid → settleGatewayCapture (verified against the payload's amount,
  *                                    currency and status; mismatches are orphaned and refunded)
  *   payment.failed                → failGatewayCheckout
- *   refund.failed                 → fail the matching refund leg and chain a retryable successor
- *   refund.processed              → nothing (the leg was recorded when the gateway accepted it)
+ *   refund.failed / .processed    → the gateway's verdict on a refund leg or an orphan refund
+ *                                    (refund-events.ts)
  */
-import { and, eq, like } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import { refundDisbursements } from '@/db/schema/index.js';
-import { notifyAllAdmins } from '@/shared/notify-admins.js';
+import { handleRefundEvent } from '@/shared/payments/refund-events.js';
 import { toGatewayPayment } from '@/shared/payments/razorpay.js';
 import { failGatewayCheckout, settleGatewayCapture } from '@/shared/payments/settle-gateway.js';
 
@@ -35,17 +33,16 @@ export type RzpWebhookPayload = {
         error_description?: string | null;
       };
     };
-    refund?: { entity?: { id?: string; payment_id?: string; status?: string } };
+    refund?: {
+      entity?: {
+        id?: string;
+        payment_id?: string;
+        status?: string;
+        notes?: Record<string, unknown> | unknown[] | null;
+      };
+    };
   };
 };
-
-/**
- * An event about a refund we cannot match to a leg is retried for this long — the webhook can
- * arrive before our own row records the gateway's refund id — and then acknowledged with an admin
- * alert. Razorpay disables a webhook that fails for 24h, so a permanently unmatched event (a refund
- * raised from the Razorpay dashboard, say) must not be allowed to keep failing.
- */
-const UNMATCHED_RETRY_WINDOW_MS = 60 * 60_000;
 
 export async function handleRazorpayEvent(parsed: RzpWebhookPayload): Promise<void> {
   switch (parsed.event) {
@@ -86,49 +83,18 @@ export async function handleRazorpayEvent(parsed: RzpWebhookPayload): Promise<vo
       });
       return;
     }
-    case 'refund.failed': {
+    case 'refund.failed':
+    case 'refund.processed': {
       const r = parsed.payload?.refund?.entity;
       if (!r?.id) return;
-      /**
-       * A refund Razorpay accepted and then failed asynchronously. It goes through the same
-       * force-fail path an admin would use: it fails the leg, chains a retryable successor and
-       * re-derives the parent status from the legs — so the customer never keeps reading "Refund
-       * complete" for money that bounced. Backed by the partial unique on gateway_ref.
-       */
-      const row = await db.query.refundDisbursements.findFirst({
-        where: and(eq(refundDisbursements.gatewayRef, r.id), like(refundDisbursements.gatewayRef, 'rfnd_%')),
-        columns: { id: true, refundId: true },
+      const notes = r.notes && !Array.isArray(r.notes) ? r.notes : {};
+      const noteKey = typeof notes.disbursementId === 'string' ? notes.disbursementId : null;
+      await handleRefundEvent({
+        outcome: parsed.event === 'refund.failed' ? 'failed' : 'processed',
+        refundId: r.id,
+        noteKey,
+        ageMs: Date.now() - (parsed.created_at ?? Date.now() / 1000) * 1000,
       });
-      if (!row) {
-        const ageMs = Date.now() - (parsed.created_at ?? Date.now() / 1000) * 1000;
-        if (ageMs < UNMATCHED_RETRY_WINDOW_MS) {
-          throw new Error(`refund.failed ${r.id} matches no refund leg yet`);
-        }
-        await notifyAllAdmins({
-          kind: 'system',
-          title: 'Razorpay refund failed — no matching refund leg',
-          body: `Razorpay reported refund ${r.id} as failed, but no refund of ours carries that id.`,
-          payload: { gatewayRefundId: r.id },
-        }).catch(() => undefined);
-        return;
-      }
-      try {
-        const { forceFailDisbursement } = await import('@/shared/refunds/force-fail.js');
-        await forceFailDisbursement(db, {
-          disbursementId: row.id,
-          reason: `razorpay refund.failed ${r.id}`,
-          actor: { type: 'system', id: 'razorpay-webhook' },
-        });
-        await notifyAllAdmins({
-          kind: 'system',
-          title: 'Gateway refund failed — needs retry',
-          body: `Refund ${row.refundId}: Razorpay reported refund ${r.id} as failed`,
-          payload: { refundId: row.refundId, disbursementId: row.id, gatewayRefundId: r.id },
-        }).catch(() => undefined);
-      } catch (err) {
-        // A replay of a leg that is already failed is a clean no-op.
-        if ((err as { code?: string }).code !== 'disbursement_already_terminal') throw err;
-      }
       return;
     }
     default:

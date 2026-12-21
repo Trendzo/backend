@@ -4,12 +4,12 @@
  * else is refunded, never applied and never dropped.
  */
 import { eq } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
 import { gatewayCaptureOrphans, payments } from '@/db/schema/index.js';
 import { settleGatewayCapture } from '@/shared/payments/settle-gateway.js';
-import { createMoneyWorld, orderRow, placeOrder } from './helpers/money-kit.js';
+import { createMoneyWorld, drainJobs, orderRow, placeOrder, retireOutboxBacklog } from './helpers/money-kit.js';
 import { testGateway } from './support/test-gateway.js';
 
 let app: ReturnType<typeof buildApp>;
@@ -17,6 +17,7 @@ beforeAll(async () => {
   app = buildApp();
   await app.ready();
 });
+beforeEach(retireOutboxBacklog);
 afterAll(async () => {
   await app.close();
   await pool.end();
@@ -58,6 +59,7 @@ describe('capture verification', () => {
     const payment = testGateway.capture({ gatewayOrderId, amountPaise: amountOf(pay.amountPaise), currency });
 
     const r = await settleGatewayCapture(db, { gatewayOrderId, payment });
+    await drainJobs();
 
     expect(r.verdict).toBe('amount_mismatch');
     expect(r.settledOrderIds).toEqual([]);
@@ -102,6 +104,7 @@ describe('capture verification', () => {
     const payment = testGateway.capture({ gatewayOrderId: 'order_nobody_owns_this', amountPaise: 12_345 });
 
     const r = await settleGatewayCapture(db, { gatewayOrderId: 'order_nobody_owns_this', payment });
+    await drainJobs();
 
     expect(r.verdict).toBe('unknown_order');
     const orphans = await orphansOf(payment.id);

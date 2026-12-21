@@ -19,7 +19,6 @@ import { IdPrefix, newId } from '@/shared/ids.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
 import {
   createRefundForReturnsTx,
-  settleRefundPostCommit,
 } from '@/shared/refunds/create-refund.js';
 import { applyAcceptedReturnStockEffect } from '@/shared/returns/restock.js';
 import { recomputeAfterPartialReturn } from '@/shared/orders/recompute-on-return.js';
@@ -108,9 +107,8 @@ export async function verifyReturn(
         actor: input.actor,
       });
     });
-    // Network + cross-module effects only — never throws, so a gateway hiccup cannot
-    // undo an accept that is already durable.
-    if (post) await settleRefundPostCommit(database, post);
+    // The gateway leg, loyalty credit-back and credit note were queued in the accept transaction
+    // (outbox), so a gateway hiccup can neither undo this accept nor be forgotten.
     await recomputeAfterPartialReturn(database, order.id).catch(() => undefined);
     await finalizeReturnedOrder(database, order.id, input.actor).catch(() => undefined);
     return {

@@ -249,8 +249,6 @@ async function settleOnePaymentRow(
       orderId: decision.orderId,
       amountPaise: row.amountPaise,
       reason: decision.reason,
-    }).catch((err) => {
-      console.error(`[gateway-settle] orphan record ${row.id}: ${(err as Error).message}`);
     });
     return { orderId: decision.orderId, paymentId: row.id, payment: 'orphan', reason: decision.reason };
   }

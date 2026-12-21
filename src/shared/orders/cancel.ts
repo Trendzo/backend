@@ -10,8 +10,9 @@
  * order was cancelled first and the refund attempted after, with the failure swallowed — the
  * customer's money was stranded behind a console line.
  *
- * Only the network-touching tail — settling the tender leg, earned-points claw-back, the credit
- * note, the push — runs after commit (`finishCancellationRefund`).
+ * The network-touching tail — the gateway leg, earned-points claw-back, the credit note, the push —
+ * is queued as outbox jobs in this same transaction (`queueRefundEffects`), so it is neither lost
+ * nor run twice.
  *
  * Promo/voucher redemption counters are deliberately NOT reverted on cancel:
  * `promotion_redemptions` rows are the immutable consumption audit (same stance
@@ -26,7 +27,6 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { restoreRedeemedPointsOnCancel } from '@/shared/loyalty/grant.js';
 import {
   createRefundForCancellationTx,
-  finishCancellationRefund,
 } from '@/shared/refunds/create-cancellation-refund.js';
 import { failPendingPaymentsOnCancel } from '@/shared/payments/settle-cod.js';
 import { releaseUnfinalizedReservations } from './release-reservations.js';
@@ -105,8 +105,6 @@ export async function cancelOrder(
 
     return { previousStatus, refund };
   });
-
-  if (refund) await finishCancellationRefund(database, refund);
 
   return { orderId: input.orderId, previousStatus, refundId: refund?.refundId ?? null };
 }

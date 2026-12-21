@@ -1,22 +1,31 @@
 /**
- * Record — and where possible automatically refund — a captured payment that no order
- * can accept.
+ * Record — and refund — a captured payment that no order can accept.
  *
- * The gateway can hand us a capture with nowhere to go: the abandonment sweep already
- * cancelled and refunded the order, the consumer paid twice, the row was superseded by
- * a retry. The old handler only `console.error`'d "recon owns it", so the money sat at
- * Razorpay until somebody happened to upload a settlement file.
+ * The gateway can hand us a capture with nowhere to go: the abandonment sweep already cancelled and
+ * refunded the order, the consumer paid twice, the row was superseded by a retry, the amount did not
+ * match, the gateway order is not ours at all. Each such capture is an ORPHAN, recorded once per
+ * (capture, payment row) and refunded through the outbox — the same executor, lookup-before-send
+ * and state machine as an order refund, so a re-drive can never pay it back twice.
  *
- * Deliberately NOT modelled as a `refunds` row: there is no order-level refund to
- * attach it to, and inventing one would corrupt `alreadyRefundedPaise` in the refund
- * basis and silently block a legitimate future refund on that order.
+ * Deliberately NOT modelled as a `refunds` row: there is no order-level refund to attach it to, and
+ * inventing one would corrupt `alreadyRefundedPaise` in the refund basis and silently block a
+ * legitimate future refund on that order.
+ *
+ *     open ──claim──▶ refund_initiated ──accepted+final──▶ refunded
+ *       ▲                  │   └─accepted, in flight─▶ (stays refund_initiated, ref recorded;
+ *       │                  │                          refund.processed finishes it)
+ *       └─indeterminate────┤
+ *                          └─rejected / refund.failed─▶ refund_failed  (admin desk: retry / resolve)
  */
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { gatewayCaptureOrphans } from '@/db/schema/index.js';
+import { inTransaction, type DbOrTx } from '@/shared/db/executor.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import { enqueueJob } from '@/shared/jobs/outbox.js';
+import { MoneyJobKind } from '@/shared/jobs/kinds.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
-import { getGateway } from '@/shared/payments/gateway.js';
+import { sendGatewayRefund } from '@/shared/payments/gateway-refund.js';
 
 export type OrphanReason =
   | 'already_paid'
@@ -37,8 +46,11 @@ const REASON_TEXT: Record<OrphanReason, string> = {
   unknown_gateway_order: 'no payment of ours is attached to that gateway order',
 };
 
+/** A claim older than the outbox's visibility timeout belongs to a dead executor. */
+const STALE_CLAIM_MS = 10 * 60_000;
+
 export async function recordOrphanCapture(
-  database: typeof Db,
+  database: DbOrTx,
   input: {
     gatewayOrderId: string;
     gatewayPaymentId: string;
@@ -49,24 +61,32 @@ export async function recordOrphanCapture(
   },
 ): Promise<{ orphanId: string; created: boolean }> {
   const id = newId(IdPrefix.GatewayCaptureOrphan);
-  // The unique index on gateway_payment_id is what makes webhook replays free.
-  const [inserted] = await database
-    .insert(gatewayCaptureOrphans)
-    .values({
-      id,
-      gatewayOrderId: input.gatewayOrderId,
-      gatewayPaymentId: input.gatewayPaymentId,
-      paymentId: input.paymentId ?? null,
-      orderId: input.orderId ?? null,
-      amountPaise: input.amountPaise,
-      reason: input.reason,
-    })
-    .onConflictDoNothing({ target: gatewayCaptureOrphans.gatewayPaymentId })
-    .returning({ id: gatewayCaptureOrphans.id });
+  const orphanKey = `${input.gatewayPaymentId}|${input.paymentId ?? ''}`;
 
-  if (!inserted) {
+  // The orphan row and its refund job commit together: "recorded but never queued" cannot happen.
+  const created = await inTransaction(database, async (tx) => {
+    const [inserted] = await tx
+      .insert(gatewayCaptureOrphans)
+      .values({
+        id,
+        orphanKey,
+        gatewayOrderId: input.gatewayOrderId,
+        gatewayPaymentId: input.gatewayPaymentId,
+        paymentId: input.paymentId ?? null,
+        orderId: input.orderId ?? null,
+        amountPaise: input.amountPaise,
+        reason: input.reason,
+      })
+      .onConflictDoNothing({ target: gatewayCaptureOrphans.orphanKey })
+      .returning({ id: gatewayCaptureOrphans.id });
+    if (!inserted) return null;
+    await enqueueJob(tx, { kind: MoneyJobKind.OrphanRefund, subjectId: inserted.id });
+    return inserted.id;
+  });
+
+  if (!created) {
     const existing = await database.query.gatewayCaptureOrphans.findFirst({
-      where: eq(gatewayCaptureOrphans.gatewayPaymentId, input.gatewayPaymentId),
+      where: eq(gatewayCaptureOrphans.orphanKey, orphanKey),
       columns: { id: true },
     });
     return { orphanId: existing?.id ?? id, created: false };
@@ -78,62 +98,77 @@ export async function recordOrphanCapture(
     body: `₹${(input.amountPaise / 100).toFixed(2)} captured as ${input.gatewayPaymentId} — ${REASON_TEXT[input.reason]}.`,
     deepLink: '/admin/payment-reconciliation',
     payload: {
-      orphanId: inserted.id,
+      orphanId: created,
       gatewayOrderId: input.gatewayOrderId,
       gatewayPaymentId: input.gatewayPaymentId,
       orderId: input.orderId ?? null,
     },
   }).catch(() => undefined);
 
-  await attemptOrphanRefund(database, inserted.id);
-  return { orphanId: inserted.id, created: true };
+  return { orphanId: created, created: true };
 }
 
-/**
- * Push the money back through the gateway. Only ever attempted against a real
- * gateway — a mock/inactive gateway leaves the row `open` for the admin desk rather
- * than stamping a fake reference on real money.
- */
-export async function attemptOrphanRefund(
-  database: typeof Db,
-  orphanId: string,
-): Promise<'refunded' | 'refund_failed' | 'open'> {
-  const row = await database.query.gatewayCaptureOrphans.findFirst({
-    where: eq(gatewayCaptureOrphans.id, orphanId),
-  });
-  if (!row || row.resolvedAt) return 'open';
+export type OrphanRefundOutcome = 'refunded' | 'in_flight' | 'refund_failed' | 'indeterminate' | 'skipped';
 
-  await database
+/**
+ * Push the money back. Claims the orphan (compare-and-swap), sends once via lookup-before-send,
+ * and records the outcome. `indeterminate` releases the claim so the outbox retry can take it.
+ */
+export async function attemptOrphanRefund(database: typeof Db, orphanId: string): Promise<OrphanRefundOutcome> {
+  const [row] = await database
     .update(gatewayCaptureOrphans)
     .set({
       status: 'refund_initiated',
-      attempts: row.attempts + 1,
+      attempts: sql`${gatewayCaptureOrphans.attempts} + 1`,
       lastAttemptAt: new Date(),
     })
-    .where(eq(gatewayCaptureOrphans.id, orphanId));
+    .where(
+      and(
+        eq(gatewayCaptureOrphans.id, orphanId),
+        isNull(gatewayCaptureOrphans.resolvedAt),
+        or(
+          eq(gatewayCaptureOrphans.status, 'open'),
+          eq(gatewayCaptureOrphans.status, 'refund_failed'),
+          // A dead executor's claim — and only one with no gateway refund id (one with an id was
+          // accepted and is waiting on the webhook, not on us).
+          and(
+            eq(gatewayCaptureOrphans.status, 'refund_initiated'),
+            isNull(gatewayCaptureOrphans.gatewayRefundRef),
+            lt(gatewayCaptureOrphans.lastAttemptAt, new Date(Date.now() - STALE_CLAIM_MS)),
+          ),
+        ),
+      ),
+    )
+    .returning();
+  if (!row) return 'skipped';
 
-  const result = await getGateway().refund({
-    key: orphanId,
+  const outcome = await sendGatewayRefund({
+    key: row.id,
     sourceGatewayRef: row.gatewayPaymentId,
     amountPaise: row.amountPaise,
   });
 
-  if (result.status === 'accepted') {
+  if (outcome.kind === 'accepted') {
     await database
       .update(gatewayCaptureOrphans)
       .set({
-        status: 'refunded',
-        gatewayRefundRef: result.gatewayRef,
-        resolvedAt: new Date(),
+        gatewayRefundRef: outcome.gatewayRef,
         failureMessage: null,
+        ...(outcome.final ? { status: 'refunded' as const, resolvedAt: new Date() } : {}),
       })
-      .where(eq(gatewayCaptureOrphans.id, orphanId));
-    return 'refunded';
+      .where(eq(gatewayCaptureOrphans.id, row.id));
+    return outcome.final ? 'refunded' : 'in_flight';
   }
-
+  if (outcome.kind === 'rejected') {
+    await database
+      .update(gatewayCaptureOrphans)
+      .set({ status: 'refund_failed', failureMessage: outcome.message })
+      .where(eq(gatewayCaptureOrphans.id, row.id));
+    return 'refund_failed';
+  }
   await database
     .update(gatewayCaptureOrphans)
-    .set({ status: 'refund_failed', failureMessage: result.failureMessage })
-    .where(eq(gatewayCaptureOrphans.id, orphanId));
-  return 'refund_failed';
+    .set({ status: 'open', failureMessage: outcome.message })
+    .where(and(eq(gatewayCaptureOrphans.id, row.id), eq(gatewayCaptureOrphans.status, 'refund_initiated')));
+  return 'indeterminate';
 }

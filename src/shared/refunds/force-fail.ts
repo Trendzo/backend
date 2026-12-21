@@ -1,88 +1,77 @@
 /**
- * Admin force-fail a refund disbursement. Used to test the retry chain since the simulated
- * gateway always succeeds at creation time. Reverses any wallet credit if the destination
- * was wallet, then writes a fresh disbursement with `previousDisbursementId` chain.
+ * Force-fail a refund leg and chain a retryable successor. A thin, guarded entry point over
+ * `failTenderLeg` (tender-leg.ts), which every failure path shares:
+ *
+ *   - the gateway's `refund.failed` webhook           → `gatewayConfirmed: true`
+ *   - an admin on the retry desk                      → verified against the gateway first
+ *
+ * An admin may NOT fail a gateway leg that already succeeded on their say-so: the successor would
+ * send the same money a second time. For a succeeded gateway leg the gateway is asked; only if it
+ * confirms the refund is `failed` does the leg fail. Pending / processing legs (a stuck attempt the
+ * admin has verified at the gateway) and wallet legs (reversed in the same transaction) may be failed.
  */
 import { eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { refundDisbursements } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
-import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
-import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
+import { getGateway } from '@/shared/payments/gateway.js';
+import { failTenderLeg } from '@/shared/refunds/tender-leg.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
+import type { Tx } from '@/shared/db/executor.js';
 
-export async function forceFailDisbursement(
-  database: typeof Db,
-  input: {
-    disbursementId: string;
-    reason: string;
-    actor: { type: ActorType; id: string };
-  },
-): Promise<{
+export type ForceFailInput = {
+  disbursementId: string;
+  reason: string;
+  actor: { type: ActorType; id: string };
+  /** The caller is the gateway's own failure webhook, which is its own proof. */
+  gatewayConfirmed?: boolean;
+};
+
+export type ForceFailResult = {
   disbursementId: string;
   refundId: string;
   retryDisbursementId: string;
-}> {
+};
+
+/**
+ * Does the gateway itself say this leg's refund failed? Asked BEFORE the transaction (network out
+ * of the transaction). Returns true only on a positive confirmation.
+ */
+async function gatewayConfirmsBounce(gatewayRef: string | null): Promise<boolean> {
+  if (!gatewayRef) return false;
+  const refund = await getGateway().fetchRefund(gatewayRef);
+  return refund?.status === 'failed';
+}
+
+/** Run inside the caller's transaction (so an audit row can commit with it). */
+export async function forceFailDisbursementTx(
+  tx: Tx,
+  input: ForceFailInput & { gatewayConfirmed: boolean },
+): Promise<ForceFailResult> {
+  const r = await failTenderLeg(tx, {
+    disbursementId: input.disbursementId,
+    reason: input.reason,
+    actor: input.actor,
+    gatewayConfirmed: input.gatewayConfirmed,
+  });
+  return { disbursementId: input.disbursementId, refundId: r.refundId, retryDisbursementId: r.retryDisbursementId };
+}
+
+/** Resolve whether this force-fail has the gateway's backing. Network call; run before the tx. */
+export async function resolveGatewayConfirmation(database: typeof Db, input: ForceFailInput): Promise<boolean> {
+  if (input.gatewayConfirmed) return true;
   const d = await database.query.refundDisbursements.findFirst({
     where: eq(refundDisbursements.id, input.disbursementId),
-    with: { refund: { with: { order: true } } },
+    columns: { status: true, destination: true, gatewayRef: true },
   });
-  if (!d) {
-    throw new AppError(404, ErrorCode.DisbursementNotFound, 'Disbursement not found');
+  if (!d) throw new AppError(404, ErrorCode.DisbursementNotFound, 'Disbursement not found');
+  if (d.status === 'succeeded' && d.destination === 'original_tender') {
+    return gatewayConfirmsBounce(d.gatewayRef);
   }
-  if (d.status === 'failed') {
-    throw new AppError(
-      409,
-      ErrorCode.DisbursementAlreadyTerminal,
-      'Disbursement is already failed',
-    );
-  }
+  return false;
+}
 
-  const order = d.refund.order;
-  const newPendingId = newId(IdPrefix.RefundDisbursement);
-
-  await database.transaction(async (tx) => {
-    // Mark this disbursement as failed.
-    await tx
-      .update(refundDisbursements)
-      .set({ status: 'failed', settledAt: new Date() })
-      .where(eq(refundDisbursements.id, input.disbursementId));
-
-    // If the failed disbursement was a wallet credit AND it was succeeded, reverse the wallet.
-    if (d.destination === 'wallet' && d.status === 'succeeded') {
-      await applyWalletDelta(tx, {
-        consumerId: order.consumerId,
-        deltaPaise: -d.amountPaise,
-        kind: 'adjustment',
-        refOrderId: order.id,
-        refRefundId: d.refundId,
-        note: `Reversal of disbursement ${input.disbursementId} (force-fail)`,
-        insufficientMessage: 'Wallet balance would go negative on reversal',
-      });
-    }
-
-    // Insert a fresh pending disbursement chained back.
-    await tx.insert(refundDisbursements).values({
-      id: newPendingId,
-      refundId: d.refundId,
-      destination: d.destination,
-      sourcePaymentId: d.sourcePaymentId,
-      amountPaise: d.amountPaise,
-      status: 'pending',
-      gatewayRef: null,
-      previousDisbursementId: input.disbursementId,
-    });
-
-    // Roll up parent refund status over the leaves — the failed leg is now superseded
-    // by the fresh pending one, so this reads 'processing' (or 'partially_disbursed'
-    // when a sibling leg already landed), never a stale 'succeeded'.
-    await rollUpRefundStatus(tx, d.refundId);
-  });
-
-  return {
-    disbursementId: input.disbursementId,
-    refundId: d.refundId,
-    retryDisbursementId: newPendingId,
-  };
+export async function forceFailDisbursement(database: typeof Db, input: ForceFailInput): Promise<ForceFailResult> {
+  const gatewayConfirmed = await resolveGatewayConfirmation(database, input);
+  return database.transaction((tx) => forceFailDisbursementTx(tx, { ...input, gatewayConfirmed }));
 }

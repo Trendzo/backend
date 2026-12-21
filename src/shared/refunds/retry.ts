@@ -1,39 +1,50 @@
 /**
- * Admin retry of a pending disbursement (created by force-fail or manual).
- * Wallet legs credit immediately; original-tender legs go through the active
- * gateway (real Razorpay refund when configured, simulated otherwise).
+ * Admin retry of a pending refund leg (a successor raised by a failure, or a leg waiting on a rail).
+ *
+ *   wallet        — credited here, behind a compare-and-swap on the leg: the flip happens FIRST and
+ *                   only the winner credits, so a double click (or two admins) credits once.
+ *   original_tender — handed to the same executor the outbox uses (`settleTenderLeg`), which claims
+ *                   the leg and looks the refund up before sending; the real outcome is returned.
+ *
+ * The outcome is reported as it is — `succeeded`, `processing` (the gateway has it, in flight),
+ * `failed`, `indeterminate` (the gateway did not answer; the leg stays pending and can be retried).
+ * It used to report `succeeded` unconditionally.
  */
-import { eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
-import { payments, refundDisbursements } from '@/db/schema/index.js';
+import { refundDisbursements } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
-import { settleTenderDisbursement } from '@/shared/refunds/disburse-tender.js';
+import { settleTenderLeg, type TenderLegOutcome } from '@/shared/refunds/tender-leg.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
+import type { Tx } from '@/shared/db/executor.js';
+
+export type RetryOutcome = TenderLegOutcome | 'credited';
 
 export async function retryDisbursement(
   database: typeof Db,
-  input: {
-    disbursementId: string;
-    actor: { type: ActorType; id: string };
-  },
-): Promise<{ disbursementId: string; refundId: string; outcome: 'succeeded' }> {
+  input: { disbursementId: string; actor: { type: ActorType; id: string } },
+): Promise<{ disbursementId: string; refundId: string; destination: string; outcome: RetryOutcome }> {
   const d = await database.query.refundDisbursements.findFirst({
     where: eq(refundDisbursements.id, input.disbursementId),
     with: { refund: { with: { order: true } } },
   });
   if (!d) throw new AppError(404, ErrorCode.DisbursementNotFound, 'Disbursement not found');
   if (d.status !== 'pending') {
-    throw new AppError(
-      409,
-      ErrorCode.DisbursementAlreadyTerminal,
-      `Cannot retry disbursement in '${d.status}' status`,
-    );
+    throw new AppError(409, ErrorCode.DisbursementAlreadyTerminal, `Cannot retry disbursement in '${d.status}' status`);
   }
+  const base = { disbursementId: d.id, refundId: d.refundId, destination: d.destination };
 
-  await database.transaction(async (tx) => {
-    if (d.destination === 'wallet') {
+  if (d.destination === 'wallet') {
+    await database.transaction(async (tx: Tx) => {
+      // Flip first: only the caller that moves the leg pending → succeeded may credit the wallet.
+      const [won] = await tx
+        .update(refundDisbursements)
+        .set({ status: 'succeeded', settledAt: new Date() })
+        .where(and(eq(refundDisbursements.id, d.id), inArray(refundDisbursements.status, ['pending'])))
+        .returning({ id: refundDisbursements.id });
+      if (!won) throw new AppError(409, ErrorCode.DisbursementAlreadyTerminal, 'Disbursement was already retried');
       await applyWalletDelta(tx, {
         consumerId: d.refund.order.consumerId,
         deltaPaise: d.amountPaise,
@@ -42,35 +53,22 @@ export async function retryDisbursement(
         refRefundId: d.refundId,
         note: `Refund retry ${d.id}`,
       });
-      await tx
-        .update(refundDisbursements)
-        .set({ status: 'succeeded', settledAt: new Date() })
-        .where(eq(refundDisbursements.id, input.disbursementId));
-    }
-
-    // Roll up over the leaf disbursements, which now sees the flip above.
-    // (Tender legs settle post-tx via the gateway; their own settle re-rolls-up.)
-    await rollUpRefundStatus(tx, d.refundId);
-  });
-
-  // Original-tender leg: real gateway refund when active (simulated otherwise).
-  if (d.destination === 'original_tender') {
-    const source = d.sourcePaymentId
-      ? await database.query.payments.findFirst({
-          where: eq(payments.id, d.sourcePaymentId),
-          columns: { gatewayRef: true },
-        })
-      : null;
-    const outcome = await settleTenderDisbursement(database, {
-      refundId: d.refundId,
-      disbursementId: d.id,
-      amountPaise: d.amountPaise,
-      sourceGatewayRef: source?.gatewayRef ?? null,
+      await rollUpRefundStatus(tx, d.refundId);
     });
-    if (outcome === 'failed') {
-      throw new AppError(502, ErrorCode.PaymentFailed, 'Gateway refund failed — see admin alerts');
-    }
+    return { ...base, outcome: 'credited' };
   }
 
-  return { disbursementId: input.disbursementId, refundId: d.refundId, outcome: 'succeeded' };
+  if (d.destination === 'original_tender') {
+    const outcome = await settleTenderLeg(database, d.id);
+    if (outcome === 'failed') {
+      throw new AppError(502, ErrorCode.PaymentFailed, 'Gateway refund failed — a new retry leg is waiting on the desk');
+    }
+    if (outcome === 'indeterminate') {
+      throw new AppError(502, ErrorCode.PaymentFailed, 'The gateway did not answer — the refund was not sent twice; retry in a moment');
+    }
+    return { ...base, outcome };
+  }
+
+  // cash / manual_payout settle through the payout desk, not here.
+  throw new AppError(409, ErrorCode.InvalidState, `A '${d.destination}' leg is settled on the payout desk`);
 }

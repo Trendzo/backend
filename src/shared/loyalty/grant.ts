@@ -218,7 +218,28 @@ export async function creditBackOnRefund(input: {
   }
 
   let clawedBackPoints = 0;
+  let alreadyApplied = false;
   await db.transaction(async (tx) => {
+    // Idempotent per refund: this runs from the outbox, which may deliver a job again after the
+    // work committed but before the job was marked done. The credit and the claw-back commit
+    // together, so either marker proves the whole step ran.
+    const done = await tx
+      .select({ id: loyaltyTransactions.id })
+      .from(loyaltyTransactions)
+      .where(
+        and(
+          eq(loyaltyTransactions.refOrderId, order.id),
+          inArray(loyaltyTransactions.note, [
+            `Refund credit ${input.refundId}`,
+            `Earn claw-back on refund ${input.refundId}`,
+          ]),
+        ),
+      )
+      .limit(1);
+    if (done.length > 0) {
+      alreadyApplied = true;
+      return;
+    }
     if (creditedPoints > 0) {
       await applyLoyaltyDelta(tx, {
         consumerId: order.consumerId,
@@ -245,5 +266,6 @@ export async function creditBackOnRefund(input: {
     }
   });
 
+  if (alreadyApplied) return { creditedPoints: 0, clawedBackPoints: 0 };
   return { creditedPoints, clawedBackPoints };
 }

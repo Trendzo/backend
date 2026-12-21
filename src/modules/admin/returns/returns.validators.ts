@@ -34,7 +34,10 @@ export const ListRefundsQuery = z.object({
 });
 
 export const ForceFailBody = z.object({
-  reason: z.string().trim().min(3).max(300),
+  /** Why the leg is being failed. It is also the stated reason the maker-checker gate requires. */
+  reason: z.string().trim().min(5).max(300),
+  /** Second admin's approval, required at/above the configured threshold. */
+  approvalId: z.string().min(1).optional(),
 });
 
 export const ListHeldQuery = z.object({

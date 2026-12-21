@@ -1,6 +1,7 @@
 /**
- * CHARACTERIZATION TESTS: payments, refunds and the Razorpay webhook (audit PAY-F1, PAY-F4). The webhook
- * acknowledgement findings (PAY-F1, PAY-F8) moved to test/webhook-events.test.ts.
+ * CHARACTERIZATION TESTS: payments, refunds and the Razorpay webhook (audit PAY-F1). The webhook
+ * acknowledgement findings (PAY-F1, PAY-F8) moved to test/webhook-events.test.ts and the refund-leg
+ * findings (PAY-F2..F5) to test/refund-legs.test.ts.
  * Pin today's behaviour, defects included; rewrite deliberately when a phase fixes one.
  */
 import { eq } from 'drizzle-orm';
@@ -8,10 +9,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
-import { orders, payments, refundDisbursements, refunds } from '@/db/schema/index.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
+import { orders, payments } from '@/db/schema/index.js';
 import { sweepStalePayments } from '@/shared/orders/lifecycle-sweeps.js';
-import { forceFailDisbursement } from '@/shared/refunds/force-fail.js';
 import { createMoneyWorld, orderRow, placeOrder, signedWebhook } from '../helpers/money-kit.js';
 
 let app: ReturnType<typeof buildApp>;
@@ -60,42 +59,3 @@ describe('PAY-F1: abandonment sweep decides from OUR database only', () => {
   });
 });
 
-describe('PAY-F4: force-fail has no guard against a gateway refund that already landed', () => {
-  it('accepts a SUCCEEDED gateway leg: fails it and queues a second pending leg for the same money', async () => {
-    const world = await createMoneyWorld(app);
-    const { orderId } = await placeOrder(world, {});
-    const pay = await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) });
-    const refundId = newId(IdPrefix.Refund);
-    await db.insert(refunds).values({
-      id: refundId,
-      orderId,
-      totalRefundPaise: pay!.amountPaise,
-      status: 'succeeded',
-      reason: 'characterization',
-    });
-    const legId = newId(IdPrefix.RefundDisbursement);
-    await db.insert(refundDisbursements).values({
-      id: legId,
-      refundId,
-      destination: 'original_tender',
-      sourcePaymentId: pay!.id,
-      amountPaise: pay!.amountPaise,
-      status: 'succeeded',
-      gatewayRef: 'rfnd_kit_1',
-      settledAt: new Date(),
-    });
-
-    const out = await forceFailDisbursement(db, {
-      disbursementId: legId,
-      reason: 'ignored: the reason is not persisted anywhere',
-      actor: { type: 'admin', id: world.adminId },
-    });
-
-    const legs = await db.select().from(refundDisbursements).where(eq(refundDisbursements.refundId, refundId));
-    const original = legs.find((l) => l.id === legId)!;
-    const retry = legs.find((l) => l.id === out.retryDisbursementId)!;
-    expect(original.status).toBe('failed'); // money Razorpay already sent
-    expect(retry.status).toBe('pending'); // and a second leg that will send it again
-    expect(retry.amountPaise).toBe(original.amountPaise);
-  });
-});

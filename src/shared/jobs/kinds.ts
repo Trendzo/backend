@@ -12,6 +12,16 @@ export const MoneyJobKind = {
   OrderCommissionInvoice: 'order.commission_invoice',
   /** Tell the admins a COD delivery collected less than was due. Subject: order id. */
   OrderCodShortfall: 'order.cod_shortfall',
+  /** Send one refund leg to its rail (gateway) or park it on the payout desk. Subject: disbursement id. */
+  RefundTenderLeg: 'refund.tender_leg',
+  /** Refund a captured payment that no order can accept. Subject: orphan id. */
+  OrphanRefund: 'orphan.refund',
+  /** Restore redeemed points / claw back earned points for a refund. Subject: refund id. */
+  RefundLoyaltyCreditBack: 'refund.loyalty_credit_back',
+  /** Issue the credit note for a refund. Subject: refund id. */
+  RefundCreditNote: 'refund.credit_note',
+  /** Tell the customer a refund is on its way. Subject: refund id. */
+  RefundConsumerNotify: 'refund.consumer_notify',
 } as const;
 
 export type MoneyJobKindValue = (typeof MoneyJobKind)[keyof typeof MoneyJobKind];

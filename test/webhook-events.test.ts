@@ -210,7 +210,7 @@ describe('refund.failed that matches no leg', () => {
 
     expect(res.statusCode).toBe(200);
     expect(spies.notifyAllAdmins).toHaveBeenCalledWith(
-      expect.objectContaining({ title: expect.stringContaining('no matching refund leg') }),
+      expect.objectContaining({ title: expect.stringContaining('no matching refund') }),
     );
   });
 });

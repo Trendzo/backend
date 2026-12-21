@@ -1,7 +1,7 @@
 /**
  * Which rail does this refund's non-wallet portion travel on?
  *
- * The decision used to be made at SETTLEMENT time, inside `settleTenderDisbursement`,
+ * The decision used to be made at SETTLEMENT time, inside the old tender settler,
  * as a single `if (razorpayActive && ref.startsWith('pay_'))`. Everything that failed
  * that test — every COD refund, every mock-gateway ref, in production as much as in
  * dev — fell off the end into a fabricated success: status 'succeeded', a made-up

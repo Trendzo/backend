@@ -14,7 +14,10 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { openReturn } from '@/shared/returns/open-return.js';
 import { verifyReturn } from '@/shared/returns/verify-return.js';
-import { forceFailDisbursement } from '@/shared/refunds/force-fail.js';
+import { recordAudit } from '@/shared/audit.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
+import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
+import { forceFailDisbursementTx, resolveGatewayConfirmation } from '@/shared/refunds/force-fail.js';
 import { retryDisbursement } from '@/shared/refunds/retry.js';
 import {
   listPayoutDesk,
@@ -121,21 +124,65 @@ export async function getRefund(id: string) {
 
 export async function forceFail(input: {
   dId: string;
-  adminId: string;
+  auth: AccessTokenPayload;
+  requestId?: string;
   body: z.infer<typeof ForceFailBody>;
 }) {
-  const r = await forceFailDisbursement(db, {
-    disbursementId: input.dId,
+  const leg = await db.query.refundDisbursements.findFirst({
+    where: eq(refundDisbursements.id, input.dId),
+    columns: { id: true, refundId: true, amountPaise: true, destination: true, status: true },
+  });
+  if (!leg) throw new AppError(404, ErrorCode.DisbursementNotFound, 'Disbursement not found');
+  const actor = { type: 'admin' as const, id: input.auth.sub };
+  // Ask the gateway BEFORE the transaction (network stays out of it): only its own word that the
+  // refund bounced lets a leg that already succeeded be failed.
+  const gatewayConfirmed = await resolveGatewayConfirmation(db, {
+    disbursementId: leg.id,
     reason: input.body.reason,
-    actor: { type: 'admin', id: input.adminId },
+    actor,
+  });
+  const r = await db.transaction(async (tx) => {
+    // Maker-checker + audit commit with the failure, or neither does.
+    await gateMoneyAction(tx, {
+      auth: input.auth,
+      action: 'refund.force_fail',
+      resourceKind: 'refund_disbursement',
+      resourceId: leg.id,
+      approval: {
+        kind: 'refund_force_fail',
+        subjectId: leg.id,
+        payload: { disbursementId: leg.id },
+        amountPaise: leg.amountPaise,
+        approvalId: input.body.approvalId,
+        reason: input.body.reason,
+      },
+      before: { status: leg.status, destination: leg.destination },
+      after: { gatewayConfirmed },
+      requestId: input.requestId,
+    });
+    return forceFailDisbursementTx(tx, {
+      disbursementId: leg.id,
+      reason: input.body.reason,
+      actor,
+      gatewayConfirmed,
+    });
   });
   return ok(r);
 }
 
-export async function retryDisb(input: { dId: string; adminId: string }) {
+export async function retryDisb(input: { dId: string; auth: AccessTokenPayload; requestId?: string }) {
+  await recordAudit({
+    actor: input.auth,
+    action: 'refund.retry_disbursement',
+    resourceKind: 'refund_disbursement',
+    resourceId: input.dId,
+    before: null,
+    after: null,
+    ...(input.requestId ? { requestId: input.requestId } : {}),
+  });
   const r = await retryDisbursement(db, {
     disbursementId: input.dId,
-    actor: { type: 'admin', id: input.adminId },
+    actor: { type: 'admin', id: input.auth.sub },
   });
   return ok(r);
 }

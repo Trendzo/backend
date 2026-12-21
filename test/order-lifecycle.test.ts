@@ -45,7 +45,7 @@ import {
   variants,
 } from '@/db/schema/index.js';
 import { signAccessToken } from '@/shared/auth/jwt.js';
-import { captureGatewayPayment, signedWebhook } from './helpers/money-kit.js';
+import { captureGatewayPayment, drainJobs, signedWebhook } from './helpers/money-kit.js';
 import { testGateway } from './support/test-gateway.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { computeDriverCashTotals } from '@/shared/driver-cash/balance.js';
@@ -372,6 +372,8 @@ describe('WS1 — cancellation refunds', () => {
     });
     expect(cancel.statusCode).toBe(200);
     expect(data(cancel).refundId).toBeTruthy();
+    // The gateway leg is an outbox job queued by the cancel itself.
+    await drainJobs();
 
     const order = await orderRow(orderId);
     expect(order.status).toBe('cancelled');

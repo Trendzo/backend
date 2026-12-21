@@ -105,6 +105,12 @@ export const refundDisbursements = pgTable(
       .notNull()
       .defaultNow(),
     settledAt: timestamp('settled_at', { withTimezone: true, mode: 'date' }),
+    /** When the leg was claimed for a gateway call (status 'processing'); a stale claim is reclaimable. */
+    claimedAt: timestamp('claimed_at', { withTimezone: true, mode: 'date' }),
+    /** Gateway calls made for this leg. */
+    attempts: integer('attempts').notNull().default(0),
+    failureCode: text('failure_code'),
+    failureMessage: text('failure_message'),
   },
   (t) => ({
     refundStatusIdx: index('refund_disbursements_refund_status_idx').on(t.refundId, t.status),
@@ -138,6 +144,9 @@ export const refundDisbursements = pgTable(
     payoutDeskIdx: index('refund_disbursements_payout_desk_idx')
       .on(t.destination, t.initiatedAt)
       .where(sql`${t.status} = 'pending'`),
+    processingIdx: index('refund_disbursements_processing_idx')
+      .on(t.claimedAt)
+      .where(sql`${t.status} = 'processing'`),
     pendingSweepIdx: index('refund_disbursements_pending_sweep_idx')
       .on(t.initiatedAt)
       .where(sql`${t.status} = 'pending'`),

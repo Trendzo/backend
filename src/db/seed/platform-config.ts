@@ -215,19 +215,9 @@ export const PLATFORM_CONFIG_DEFAULTS: readonly ConfigRow[] = [
     description: 'Alert when an order sits in returning_to_store this long without arriving',
   },
   {
-    key: 'refund_disbursement_stale_minutes',
-    value: 15,
-    description: 'Retry an original-tender refund disbursement stuck in pending',
-  },
-  {
     key: 'paid_not_routed_minutes',
     value: 5,
     description: 'Finish routing an order whose payment is captured but which never advanced',
-  },
-  {
-    key: 'orphan_capture_retry_minutes',
-    value: 60,
-    description: 'Re-attempt the gateway refund for a captured payment with no order to accept it',
   },
   {
     key: 'pickup_slot_grace_after_minutes',
