@@ -118,7 +118,7 @@ export async function issueCommissionInvoiceForPayout(input: {
       storeId: store.id,
       source: { payoutId: payout.id },
       seller: { name: platform.name, address: platform.address, gstin: platform.gstin, stateCode: platform.stateCode },
-      recipient: { name: store.legalName, address: store.address, gstin: store.gstin },
+      recipient: { name: store.legalName, address: store.address, gstin: store.gstin, stateCode: store.stateCode },
       taxSplitKind: intra ? 'intra_state' : 'inter_state',
       lines,
     });

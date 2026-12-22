@@ -827,6 +827,13 @@
       "when": 1794650446000,
       "tag": "0116_terms_tax_documents_clause",
       "breakpoints": true
+    },
+    {
+      "idx": 118,
+      "version": "7",
+      "when": 1794650447000,
+      "tag": "0117_invoice_place_of_supply",
+      "breakpoints": true
     }
   ]
 }

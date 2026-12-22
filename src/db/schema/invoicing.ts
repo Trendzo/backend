@@ -89,6 +89,8 @@ export const invoices = pgTable(
     // Rounding to the whole rupee (counter bills). 0 for online orders, which are exact to the paisa.
     roundOffPaise: integer('round_off_paise').notNull().default(0),
     taxSplitKind: taxSplitKind('tax_split_kind').notNull(),
+    /** State code the supply is made in: the seller's own state within the state, the buyer's state across states. */
+    placeOfSupply: text('place_of_supply'),
     cgstPaise: integer('cgst_paise').notNull().default(0),
     sgstPaise: integer('sgst_paise').notNull().default(0),
     igstPaise: integer('igst_paise').notNull().default(0),
@@ -146,6 +148,10 @@ export const invoices = pgTable(
     // GST split must match jurisdiction — same invariant as orders. Legacy documents folded TCS into
     // the total; documents issued under rules 2 do not (TCS is a memo: it is withheld from the seller's
     // payout, never charged to the buyer), and their total is exactly taxable + tax + round-off.
+    placeOfSupplySplit: check(
+      'invoices_place_of_supply_split',
+      sql`(${t.taxSplitKind} = 'intra_state' AND ${t.placeOfSupply} = ${t.storeStateCodeSnap}) OR ${t.taxSplitKind} = 'inter_state'`,
+    ),
     gstSplitGuard: check(
       'invoices_gst_split_guard',
       sql`${t.calcVersion} < 2 AND (

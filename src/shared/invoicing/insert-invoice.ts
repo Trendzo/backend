@@ -8,6 +8,7 @@
  */
 import { invoiceLines, invoices } from '@/db/schema/index.js';
 import type { Executor } from '@/shared/db/executor.js';
+import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { computeTcs } from '@/shared/money/tcs.js';
 import { enqueueJob } from '@/shared/jobs/outbox.js';
@@ -72,6 +73,11 @@ export async function insertInvoice(
   const igstPaise = sum((l) => l.igstPaise);
   const roundOffPaise = draft.roundOffPaise ?? 0;
   const tcsRateBpSnap = draft.tcsRateBpSnap ?? 0;
+  // Within the state the supply is made in the seller's state; across states, in the buyer's.
+  const placeOfSupply = draft.taxSplitKind === 'intra_state' ? draft.seller.stateCode : draft.recipient.stateCode;
+  if (!placeOfSupply) {
+    throw new AppError(409, ErrorCode.InvalidState, 'The place of supply of an inter-state invoice is unknown: the buyer\'s state was not recorded');
+  }
 
   const { fiscalYear, sequenceNo, number } = await nextDocumentNumber(tx, {
     legalEntityId: draft.legalEntityId,
@@ -104,6 +110,7 @@ export async function insertInvoice(
     platformFundedPaise: draft.platformFundedPaise ?? 0,
     roundOffPaise,
     taxSplitKind: draft.taxSplitKind,
+    placeOfSupply,
     cgstPaise,
     sgstPaise,
     igstPaise,

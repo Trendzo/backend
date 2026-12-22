@@ -14,7 +14,7 @@
  * Fails closed: a document in the period that has no lines (issued before lines existed) stops the report instead
  * of silently under-reporting. The repair job writes those lines.
  */
-import { and, eq, gte, inArray, lt, notExists, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, isNotNull, lt, notExists, sql } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import { creditNoteLines, creditNotes, invoiceLines, invoices } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -28,7 +28,11 @@ export const SELLER_KINDS = ['tax_invoice', 'supplementary_invoice', 'pos_tax_in
  * Whose return it is. A seller's return holds their sales to customers. ClosetX's own return holds the commission
  * invoices it issues to sellers, under its own GSTIN.
  */
-export type GstScope = { kind: 'seller'; storeId: string } | { kind: 'platform' };
+export type GstScope =
+  | { kind: 'seller'; storeId: string }
+  | { kind: 'platform' }
+  /** Every seller's online supplies: what ClosetX, as the e-commerce operator, collects tax at source on. */
+  | { kind: 'operator' };
 
 export type GstFact = {
   doc: 'invoice' | 'credit_note';
@@ -36,11 +40,14 @@ export type GstFact = {
   series: string;
   sequenceNo: number;
   documentNumber: string;
+  /** The seller the document was issued for. */
+  sellerGstin: string;
   /** For a credit note: the invoice it reverses. */
   parentNumber: string | null;
   documentDate: Date;
   buyerGstin: string | null;
-  storeStateCode: string;
+  /** State the supply is made in: what the portal checks the tax heads against. */
+  placeOfSupply: string;
   taxSplitKind: 'intra_state' | 'inter_state';
   hsn: string;
   rateBp: number;
@@ -54,6 +61,14 @@ export type GstFact = {
 
 const UNCLASSIFIED_HSN = '(unclassified)';
 
+/** The invoice's place of supply; a return cannot be filed without it. */
+function placeOf(inv: { placeOfSupply: string | null; invoiceNumber: string }): string {
+  if (!inv.placeOfSupply) {
+    throw new AppError(409, ErrorCode.InvalidState, `Invoice ${inv.invoiceNumber} has no place of supply recorded, so it cannot be filed`);
+  }
+  return inv.placeOfSupply;
+}
+
 /** An online order is sold through ClosetX; everything else (counter sale, commission invoice) is the issuer's own supply. */
 const channelOf = (inv: { orderId: string | null }): 'online' | 'counter' => (inv.orderId ? 'online' : 'counter');
 
@@ -62,7 +77,9 @@ export async function loadGstFacts(input: { scope: GstScope; start: Date; end: D
   const invoiceScope =
     scope.kind === 'seller'
       ? and(eq(invoices.storeId, scope.storeId), eq(invoices.status, 'issued'), inArray(invoices.kind, [...SELLER_KINDS]))
-      : and(eq(invoices.legalEntityId, PLATFORM_ENTITY_ID), eq(invoices.status, 'issued'), eq(invoices.kind, 'commission_invoice'));
+      : scope.kind === 'operator'
+        ? and(eq(invoices.status, 'issued'), inArray(invoices.kind, [...SELLER_KINDS]), isNotNull(invoices.orderId))
+        : and(eq(invoices.legalEntityId, PLATFORM_ENTITY_ID), eq(invoices.status, 'issued'), eq(invoices.kind, 'commission_invoice'));
 
   const missingInvoiceLines = await db
     .select({ id: invoices.id })
@@ -119,10 +136,11 @@ export async function loadGstFacts(input: { scope: GstScope; start: Date; end: D
       series: inv.series,
       sequenceNo: inv.sequenceNo,
       documentNumber: inv.invoiceNumber,
+      sellerGstin: inv.storeGstinSnap,
       parentNumber: null,
       documentDate: inv.issuedAt!,
       buyerGstin: inv.consumerGstinSnap,
-      storeStateCode: inv.storeStateCodeSnap,
+      placeOfSupply: placeOf(inv),
       taxSplitKind: inv.taxSplitKind,
       hsn: line.hsn ?? UNCLASSIFIED_HSN,
       rateBp: line.gstRateBp,
@@ -140,10 +158,11 @@ export async function loadGstFacts(input: { scope: GstScope; start: Date; end: D
       series: cn.series,
       sequenceNo: cn.sequenceNo,
       documentNumber: cn.creditNoteNumber,
+      sellerGstin: inv.storeGstinSnap,
       parentNumber: inv.invoiceNumber,
       documentDate: cn.issuedAt,
       buyerGstin: inv.consumerGstinSnap,
-      storeStateCode: inv.storeStateCodeSnap,
+      placeOfSupply: placeOf(inv),
       taxSplitKind: inv.taxSplitKind,
       hsn: line.hsn ?? UNCLASSIFIED_HSN,
       rateBp: line.gstRateBp,
@@ -182,9 +201,6 @@ function group<K extends string, T>(facts: GstFact[], keyOf: (f: GstFact) => K, 
   return [...rows.values()];
 }
 
-/** The two-digit state at the start of a GSTIN is the place of supply of a registered buyer. */
-const stateOfGstin = (gstin: string) => gstin.slice(0, 2);
-
 export type Gstr1 = ReturnType<typeof buildGstr1>;
 
 export function buildGstr1(facts: GstFact[], opts: { ecoGstin: string | null }) {
@@ -195,7 +211,7 @@ export function buildGstr1(facts: GstFact[], opts: { ecoGstin: string | null }) 
   const b2b = group(
     counter.filter((f) => f.doc === 'invoice' && f.buyerGstin),
     (f) => `${f.documentNumber}|${f.rateBp}`,
-    (f) => ({ gstin: f.buyerGstin!, invoiceNumber: f.documentNumber, invoiceDate: istDate(f.documentDate), placeOfSupply: stateOfGstin(f.buyerGstin!), rateBp: f.rateBp, ...zero() }),
+    (f) => ({ gstin: f.buyerGstin!, invoiceNumber: f.documentNumber, invoiceDate: istDate(f.documentDate), placeOfSupply: f.placeOfSupply, rateBp: f.rateBp, ...zero() }),
     (row, f) => add(row, f),
   );
 
@@ -203,15 +219,15 @@ export function buildGstr1(facts: GstFact[], opts: { ecoGstin: string | null }) 
   const cdnr = group(
     counter.filter((f) => f.doc === 'credit_note' && f.buyerGstin),
     (f) => `${f.documentNumber}|${f.rateBp}`,
-    (f) => ({ gstin: f.buyerGstin!, noteNumber: f.documentNumber, noteDate: istDate(f.documentDate), invoiceNumber: f.parentNumber!, placeOfSupply: stateOfGstin(f.buyerGstin!), rateBp: f.rateBp, ...zero() }),
+    (f) => ({ gstin: f.buyerGstin!, noteNumber: f.documentNumber, noteDate: istDate(f.documentDate), invoiceNumber: f.parentNumber!, placeOfSupply: f.placeOfSupply, rateBp: f.rateBp, ...zero() }),
     (row, f) => add(row, f),
   );
 
   // Table 7: counter sales to unregistered buyers, by place of supply and rate, net of their credit notes.
   const b2cs = group(
     counter.filter((f) => !f.buyerGstin),
-    (f) => `${f.taxSplitKind === 'intra_state' ? f.storeStateCode : 'inter-state'}|${f.rateBp}`,
-    (f) => ({ placeOfSupply: f.taxSplitKind === 'intra_state' ? f.storeStateCode : 'inter-state', rateBp: f.rateBp, ...zero() }),
+    (f) => `${f.placeOfSupply}|${f.rateBp}`,
+    (f) => ({ placeOfSupply: f.placeOfSupply, rateBp: f.rateBp, ...zero() }),
     (row, f) => add(row, f),
   );
 

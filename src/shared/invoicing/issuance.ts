@@ -126,7 +126,13 @@ export async function issueInvoiceForOrder(input: {
       source: { orderId: order.id },
       heldItemId: kind === 'supplementary_invoice' ? input.heldItemId! : null,
       seller: { name: store.legalName, address: store.address, gstin: store.gstin, stateCode: store.stateCode },
-      recipient: { name: order.consumerNameSnap, address: buildBillingAddress(order), gstin: order.buyerGstin },
+      recipient: {
+        name: order.consumerNameSnap,
+        address: buildBillingAddress(order),
+        gstin: order.buyerGstin,
+        // Across states the supply is made where the order was delivered.
+        ...(order.addressStateCodeSnap ? { stateCode: order.addressStateCodeSnap } : {}),
+      },
       taxSplitKind: order.taxSplitKind,
       lines: lineRows.map((li) => orderItemInvoiceLine(order, li)),
       platformFundedPaise: lineRows.reduce((s, li) => s + orderItemPlatformFundedPaise(order, li), 0),

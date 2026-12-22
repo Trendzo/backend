@@ -57,6 +57,8 @@ export async function insertPosInvoice(
       name: data.customerName?.trim() || 'Walk-in customer',
       address: data.customerPhone?.trim() || 'Counter sale',
       gstin: data.customerGstin ?? null,
+      // The state a registered buyer is in is the first two digits of their GSTIN.
+      ...(data.customerGstin ? { stateCode: data.customerGstin.trim().slice(0, 2) } : {}),
     },
     taxSplitKind: data.taxSplitKind,
     lines: data.lines.map((l, i) => ({

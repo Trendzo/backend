@@ -8,8 +8,8 @@
  * published terms exactly once.
  */
 import { readFileSync } from 'node:fs';
-import { and, eq, inArray, sql } from 'drizzle-orm';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { and, eq, sql } from 'drizzle-orm';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
 import {
@@ -43,6 +43,10 @@ afterAll(async () => {
   await pool.end();
 });
 beforeEach(retireOutboxBacklog);
+// The fixtures remove documents on purpose. Put the database back for the files that run after this one.
+afterEach(async () => {
+  await repairDocuments(db, { dryRun: false });
+});
 
 class Rollback extends Error {}
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -204,18 +208,25 @@ describe('the tax-documents clause in the Retailer Terms', () => {
   it('migration 0116 publishes the clause on top of the latest published terms, once', async () => {
     const migration = readFileSync(new URL('../src/db/migrations/0116_terms_tax_documents_clause.sql', import.meta.url), 'utf8');
     await rolledBack(async (tx) => {
-      const before = 'Retailer Terms\n\n1. Marketplace.\n7. Changes.\n\nBy accepting you agree.';
-      await tx.insert(retailerTerms).values({ id: 'tver_mig_test', kind: 'terms', label: 'Version 1', shortText: before, createdByAdminId: 'admin', createdAt: new Date('2020-01-01T00:00:00Z') });
-      const latest = async () => (await tx.select().from(retailerTerms).where(eq(retailerTerms.kind, 'terms')).orderBy(sql`created_at desc, id desc`).limit(1))[0]!;
+      // The fixture is dated far ahead so it is the "latest published terms" whatever else the shared database holds.
+      const before = 'Retailer Terms for the 0116 test\n\n1. Marketplace.\n7. Changes.\n\nBy accepting you agree.';
+      await tx.insert(retailerTerms).values({ id: 'tver_mig_test', kind: 'terms', label: 'Version 1', shortText: before, createdByAdminId: 'admin', createdAt: new Date('2099-01-01T00:00:00Z') });
+      const published = () => tx.select().from(retailerTerms).where(eq(retailerTerms.createdByAdminId, 'system'));
+
       await tx.execute(sql.raw(migration));
-      const after = await latest();
-      expect(after.id).not.toBe('tver_mig_test');
-      expect(after.shortText).toContain(TAX_DOCUMENTS_CLAUSE);
-      expect(after.shortText.indexOf('7. Changes.')).toBeLessThan(after.shortText.indexOf('8. Tax documents.'));
-      expect(after.shortText.indexOf('8. Tax documents.')).toBeLessThan(after.shortText.indexOf('By accepting'));
-      await tx.execute(sql.raw(migration)); // again: the clause is already there
-      const rows = await tx.select({ id: retailerTerms.id }).from(retailerTerms).where(and(eq(retailerTerms.kind, 'terms'), inArray(retailerTerms.createdByAdminId, ['system'])));
-      expect(rows).toHaveLength(1);
+      const [made] = await published();
+      expect(made).toBeTruthy();
+      expect(made!.shortText).toContain('Retailer Terms for the 0116 test'); // it was built on the fixture, not on some other row
+      expect(made!.shortText).toContain(TAX_DOCUMENTS_CLAUSE);
+      const at = (needle: string) => made!.shortText.indexOf(needle);
+      expect(at('7. Changes.')).toBeGreaterThan(-1);
+      expect(at('7. Changes.')).toBeLessThan(at('8. Tax documents.'));
+      expect(at('8. Tax documents.')).toBeLessThan(at('By accepting'));
+
+      // A later run, once the new version is the latest, adds nothing.
+      await tx.update(retailerTerms).set({ createdAt: new Date('2100-01-01T00:00:00Z') }).where(eq(retailerTerms.id, made!.id));
+      await tx.execute(sql.raw(migration));
+      expect(await published()).toHaveLength(1);
     });
   });
 });

@@ -5,11 +5,14 @@
  */
 import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ensureInvoiceLines } from '@/shared/invoicing/ensure-lines.js';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
 import { gstReturnFiles, invoiceLines, invoices, orderItems, refundDisbursements, refundLines, refunds } from '@/db/schema/index.js';
 import { newId } from '@/shared/ids.js';
 import { buildGstr1, csvText, gstr1ToCsv, type GstFact } from '@/shared/invoicing/gstr1.js';
+import { computeTcs, readTcsRateBp } from '@/shared/money/tcs.js';
+import { generateTcsReconciliationCsv } from '@/shared/settlement/tcs-csv.js';
 import { issueCreditNoteForRefund } from '@/shared/invoicing/issuance.js';
 import { istFiscalYear, istMonthRange } from '@/shared/time/ist.js';
 import { memoryObjects } from '@/shared/storage/drivers/memory.driver.js';
@@ -29,18 +32,24 @@ beforeEach(retireOutboxBacklog);
 
 const fact = (o: Partial<GstFact> = {}): GstFact => ({
   doc: 'invoice', channel: 'counter', series: 'POS', sequenceNo: 1, documentNumber: 'POS/2627/000001', parentNumber: null,
-  documentDate: new Date('2026-12-05T06:00:00Z'), buyerGstin: null, storeStateCode: '27', taxSplitKind: 'intra_state',
+  documentDate: new Date('2026-12-05T06:00:00Z'), buyerGstin: null, placeOfSupply: '27', taxSplitKind: 'intra_state',
   hsn: '6109', rateBp: 500, qty: 1, taxablePaise: 100_000, cgstPaise: 2_500, sgstPaise: 2_500, igstPaise: 0, ...o,
 });
 const credit = (o: Partial<GstFact> = {}) =>
   fact({ doc: 'credit_note', series: 'PCN', documentNumber: 'PCN/2627/000001', parentNumber: 'POS/2627/000001', qty: -1, taxablePaise: -100_000, cgstPaise: -2_500, sgstPaise: -2_500, ...o });
 
 describe('the return, from lines', () => {
-  it('puts a registered buyer in B2B with the place of supply from their GSTIN, one row per invoice and rate', () => {
-    const r = buildGstr1([fact({ buyerGstin: '29AAACC1206D1ZM' }), fact({ buyerGstin: '29AAACC1206D1ZM', rateBp: 1200, cgstPaise: 6_000, sgstPaise: 6_000 })], { ecoGstin: null });
+  it('puts a registered buyer in B2B, one row per invoice and rate, with the place of supply the invoice recorded', () => {
+    const inter = { buyerGstin: '29AAACC1206D1ZM', placeOfSupply: '29', taxSplitKind: 'inter_state' as const, cgstPaise: 0, sgstPaise: 0, igstPaise: 5_000 };
+    const r = buildGstr1([fact(inter), fact({ ...inter, rateBp: 1200, igstPaise: 12_000 })], { ecoGstin: null });
     expect(r.b2b).toHaveLength(2);
-    expect(r.b2b[0]).toMatchObject({ gstin: '29AAACC1206D1ZM', placeOfSupply: '29', invoiceDate: '2026-12-05' });
+    expect(r.b2b[0]).toMatchObject({ gstin: '29AAACC1206D1ZM', placeOfSupply: '29', invoiceDate: '2026-12-05', igstPaise: 5_000, cgstPaise: 0 });
     expect(r.b2cs).toHaveLength(0);
+  });
+
+  it('files a registered buyer from another state, charged CGST+SGST, under the seller\'s own state: the tax heads decide it', () => {
+    const r = buildGstr1([fact({ buyerGstin: '29AAACC1206D1ZM' })], { ecoGstin: null });
+    expect(r.b2b[0]).toMatchObject({ placeOfSupply: '27', cgstPaise: 2_500, sgstPaise: 2_500, igstPaise: 0 });
   });
 
   it('nets a credit note against the same place of supply and rate for unregistered buyers', () => {
@@ -50,8 +59,8 @@ describe('the return, from lines', () => {
   });
 
   it('keeps inter-state counter sales apart from intra-state ones', () => {
-    const r = buildGstr1([fact(), fact({ taxSplitKind: 'inter_state', cgstPaise: 0, sgstPaise: 0, igstPaise: 5_000 })], { ecoGstin: null });
-    expect(r.b2cs.map((x) => x.placeOfSupply).sort()).toEqual(['27', 'inter-state']);
+    const r = buildGstr1([fact(), fact({ taxSplitKind: 'inter_state', placeOfSupply: '29', cgstPaise: 0, sgstPaise: 0, igstPaise: 5_000 })], { ecoGstin: null });
+    expect(r.b2cs.map((x) => x.placeOfSupply).sort()).toEqual(['27', '29']);
   });
 
   it('reports a credit note to a registered buyer under its invoice', () => {
@@ -176,6 +185,29 @@ describe('a seller\'s return from real orders', () => {
     });
     const res = await getReturn(world.retailerToken, `gstr1?period=${currentPeriod()}`);
     expect(res.statusCode, res.body).toBe(409);
+    // Put the lines back: other tests read every seller's documents.
+    await db.transaction((tx) => ensureInvoiceLines(tx, invoice));
+  });
+});
+
+describe('a counter sale to a registered buyer in another state', () => {
+  it('is filed B2B under the buyer\'s state with IGST', async () => {
+    const storeId = await makeStore({ posBillingEnabled: true });
+    const token = (await makeAccount(storeId, 'owner')).token;
+    const { variantId } = await makeVariant(storeId, { stock: 10, pricePaise: 100_000, name: 'Shirt' });
+    const customer = { name: 'Buyer Traders', gstin: '29AAACC1206D1ZM' };
+    const quote = await app.inject({ method: 'POST', url: '/api/v1/retailer/pos/quote', headers: bearer(token), payload: { lines: [{ variantId, qty: 1 }], customer } });
+    const payable = JSON.parse(quote.body).data.payablePaise as number;
+    const sale = await app.inject({
+      method: 'POST', url: '/api/v1/retailer/pos/sales', headers: bearer(token),
+      payload: { idempotencyKey: newId('idem'), lines: [{ variantId, qty: 1 }], customer, tenders: [{ method: 'cash', amountPaise: payable, tenderedPaise: payable }] },
+    });
+    expect(sale.statusCode, sale.body).toBe(200);
+    const r = data(await getReturn(token, `gstr1?period=${currentPeriod()}`));
+    expect(r.b2b).toHaveLength(1);
+    expect(r.b2b[0]).toMatchObject({ gstin: '29AAACC1206D1ZM', placeOfSupply: '29', cgstPaise: 0, sgstPaise: 0 });
+    expect(r.b2b[0].igstPaise).toBeGreaterThan(0);
+    expect(r.b2cs).toHaveLength(0);
   });
 });
 
@@ -209,6 +241,38 @@ describe('a counter sale', () => {
     const net = data(await getReturn(token, `gstr1?period=${period}`));
     expect(net.b2cs.reduce((s: number, x: { taxablePaise: number }) => s + x.taxablePaise, 0)).toBe(0);
     expect(net.docs.map((d: { series: string }) => d.series).sort()).toEqual(['PCN', 'POS']);
+  });
+});
+
+describe('the TCS export', () => {
+  it('is the tax collected at source on each seller\'s online supplies, net of returns, the same lines as their GSTR-1', async () => {
+    const world = await createMoneyWorld(app);
+    const { orderId } = await placeOrder(world, { qty: 2 });
+    await driveToDelivered(world, orderId);
+    const [item] = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId)).limit(1);
+    const refundId = newId('rfd');
+    await db.insert(refunds).values({ id: refundId, orderId, totalRefundPaise: 1, reason: 't' });
+    await db.insert(refundLines).values({ id: newId('rfl'), refundId, orderItemId: item!.id, refundedAmountPaise: 1 });
+    await issueCreditNoteForRefund({ refundId, reason: 'Return' });
+
+    const period = currentPeriod();
+    const { buffer } = await generateTcsReconciliationCsv({ period });
+    const rows = buffer.toString('utf8').trim().split('\r\n').slice(1).map((l) => l.split(','));
+    const gstin = '27AAFCK1234M1Z5'; // every money-kit seller shares it, so the row is the sum over them
+    const mine = rows.find((r) => r[0] === gstin)!;
+    expect(mine).toBeTruthy();
+
+    const { start, end } = istMonthRange(period);
+    const sum = async (q: string) => Number((await db.execute(sql.raw(q))).rows[0]!.v);
+    const win = `>= '${start.toISOString()}' AND `;
+    const gross = await sum(`SELECT coalesce(sum(l.taxable_value_paise),0) v FROM invoice_lines l JOIN invoices i ON i.id = l.invoice_id WHERE i.status='issued' AND i.kind IN ('tax_invoice','supplementary_invoice') AND i.order_id IS NOT NULL AND i.store_gstin_snap='${gstin}' AND i.issued_at ${win} i.issued_at < '${end.toISOString()}'`);
+    const returned = await sum(`SELECT coalesce(sum(l.taxable_value_paise),0) v FROM credit_note_lines l JOIN credit_notes c ON c.id = l.credit_note_id JOIN invoices i ON i.id = c.parent_invoice_id WHERE i.status='issued' AND i.kind IN ('tax_invoice','supplementary_invoice') AND i.order_id IS NOT NULL AND i.store_gstin_snap='${gstin}' AND c.issued_at ${win.replace('i.issued_at','c.issued_at')} c.issued_at < '${end.toISOString()}'`);
+    expect(returned).toBeGreaterThan(0);
+    expect(Math.round(Number(mine[2]) * 100)).toBe(gross);
+    expect(Math.round(Number(mine[3]) * 100)).toBe(returned);
+    const net = gross - returned;
+    expect(Math.round(Number(mine[4]) * 100)).toBe(net);
+    expect(Math.round(Number(mine[5]) * 100)).toBe(computeTcs(net, await readTcsRateBp(db)));
   });
 });
 

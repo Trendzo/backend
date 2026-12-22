@@ -15,6 +15,20 @@ export function computeTcs(basePaise: number, rateBp: number): number {
   return Number((BigInt(basePaise) * BigInt(rateBp)) / 10_000n);
 }
 
+export type TcsSchedule = Array<{ effectiveFrom: Date; rateBp: number }>;
+
+/** The whole schedule, newest first: for a report that needs the rate at many dates. */
+export async function loadTcsSchedule(exec: Executor): Promise<TcsSchedule> {
+  return exec.select({ effectiveFrom: tcsRates.effectiveFrom, rateBp: tcsRates.rateBp }).from(tcsRates).orderBy(desc(tcsRates.effectiveFrom));
+}
+
+/** The rate in force at `at` within a loaded schedule (newest first). */
+export function rateAt(schedule: TcsSchedule, at: Date): number {
+  const row = schedule.find((r) => r.effectiveFrom.getTime() <= at.getTime());
+  if (!row) throw new AppError(500, ErrorCode.InternalError, 'No TCS rate is in force: the schedule is empty');
+  return row.rateBp;
+}
+
 /** The rate in force at `at` (default now): the latest schedule row that has started. */
 export async function readTcsRateBp(exec: Executor, at: Date = new Date()): Promise<number> {
   const [row] = await exec
