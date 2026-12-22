@@ -532,7 +532,7 @@ export async function sweepDispatchRot(
         actorId: 'system',
         reason: 'dispatch_auto_unassigned',
         metadata: { driverId, assignedAt: o.agentAssignedAt?.toISOString() ?? null },
-      }).catch(() => undefined);
+      }).catch((e: unknown) => console.error(`[dispatch-sweep] could not log the unassign marker for order ${o.id}: ${e instanceof Error ? e.message : String(e)}`));
       await notifyAllAdmins({
         kind: 'system',
         title: 'Driver auto-unassigned — order back in pool',

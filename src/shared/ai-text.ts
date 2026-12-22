@@ -12,7 +12,7 @@
  * incident), so failures are logged with whatever detail survives and mapped to a short,
  * retailer-safe message — never the raw provider error.
  */
-import { z } from 'zod';
+import type { z } from 'zod';
 import { env } from '@/config/env.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { getClient } from '@/shared/gemini.js';

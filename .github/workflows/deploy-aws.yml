@@ -8,6 +8,10 @@ on:
         description: "Back up the database, then apply pending migrations before starting the new version (on by default; push deploys always migrate)"
         type: boolean
         default: true
+      finance_gate_override:
+        description: "Deploy even though the finance gate fails. Give the reason (it is logged). Only for a deploy that FIXES the violation."
+        type: string
+        default: ""
 permissions:
   id-token: write
   contents: read
@@ -19,7 +23,11 @@ env:
   REPO: 055408887729.dkr.ecr.ap-south-1.amazonaws.com/closetx/backend
   INSTANCE_ID: i-0037ca2f8fe5a002a
 jobs:
+  # A deploy migrates the production database, so it never starts from a commit that fails the checks.
+  verify:
+    uses: ./.github/workflows/ci.yml
   build-deploy:
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,11 +48,14 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Deploy via SSM (server verifies image, health, logs; rolls itself back on failure)
         id: deploy
+        env:
+          GATE_OVERRIDE: ${{ inputs.finance_gate_override }}
         run: |
           # Pushes have no inputs, so they migrate too: code must never run ahead of its schema.
           # deploy.sh backs the database up first and checks the result; a failed migration aborts before the swap.
           MIG=migrate; [ "${{ inputs.migrate }}" = "false" ] && MIG=no
-          bash .github/scripts/ssm-run.sh "$INSTANCE_ID" "/srv/app/deploy.sh backend ${{ github.sha }} $MIG"
+          # The server runs the finance gate before it backs up or migrates anything; an override needs a reason.
+          bash .github/scripts/ssm-run.sh "$INSTANCE_ID" "FINANCE_GATE_OVERRIDE=$(printf '%q' "$GATE_OVERRIDE") /srv/app/deploy.sh backend ${{ github.sha }} $MIG"
       - name: Public smoke test (https://api.trendzonow.com/health)
         id: smoke
         run: |

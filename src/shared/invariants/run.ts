@@ -116,7 +116,7 @@ export async function recordInvariantRun(opts: { trigger: InvariantTrigger; aler
           .map((r) => `${titles.get(r.key) ?? r.key}: ${r.error ? `could not run (${r.error})` : `${r.count} row(s)`}`)
           .join('; ')
           .slice(0, 500),
-        deepLink: '/admin/finance-health',
+        deepLink: '/admin/money?tab=health',
         payload: { runId: run.id, checks: bad.map((r) => r.key) },
       });
     }

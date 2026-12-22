@@ -50,6 +50,15 @@ function checkField(spec: CmsFieldSpec, value: unknown, where: string): void {
       }
       return;
     }
+    // A reference to a category or a collection is its slug. (Whether the slug exists is checked where the
+    // section is rendered; this is only the shape, which used to be accepted for any value at all.)
+    case 'category':
+    case 'collection': {
+      if (typeof value !== 'string') {
+        throw AppError.validation(`"${label}" must be a slug (text)`);
+      }
+      return;
+    }
   }
 }
 

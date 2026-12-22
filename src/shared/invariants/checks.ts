@@ -9,7 +9,7 @@
  * never alerted. There is no allowlist of known violations; a row is either governed by the rule or it is not.
  */
 import { and, eq, exists, inArray, sql, type SQL } from 'drizzle-orm';
-import { db } from '@/db/client.js';
+import type { db } from '@/db/client.js';
 import { orders, retailerStores } from '@/db/schema/index.js';
 import { readConfigNumber } from '@/shared/config/read.js';
 import { DELIVERED_STUCK_AFTER_DAYS } from '@/shared/returns/returnable.js';

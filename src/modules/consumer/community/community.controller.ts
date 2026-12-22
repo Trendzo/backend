@@ -1,9 +1,9 @@
 import { and, desc, eq, inArray, lt, notInArray, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
+import type { consumers } from '@/db/schema/index.js';
 import {
   communityPosts,
-  consumers,
   moderationReports,
   orderItems,
   orders,

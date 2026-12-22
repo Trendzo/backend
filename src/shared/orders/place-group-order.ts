@@ -339,7 +339,11 @@ export async function placeGroupOrder(
     }
     // A fresh group that never got a child would be an orphan row — remove it.
     if (freshGroup && placed.length === 0) {
-      await database.delete(orderGroups).where(eq(orderGroups.id, groupId)).catch(() => {});
+      // A failed cleanup must not mask the placement error rethrown below; the empty group row is harmless.
+      await database
+        .delete(orderGroups)
+        .where(eq(orderGroups.id, groupId))
+        .catch((e: unknown) => console.error(`[group-order] could not remove empty group ${groupId}: ${e instanceof Error ? e.message : String(e)}`));
     }
     throw err;
   }

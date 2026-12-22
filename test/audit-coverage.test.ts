@@ -43,13 +43,12 @@ const MONEY_CONTROLLERS = [
   'consumers/consumers',
 ];
 
-/** Not yet on `recordAudit(..., { tx })`. Value = the plan phase that rewrites it. */
-const KNOWN_GAPS: Record<string, string> = {
-  // The impersonated-store return desk audits AFTER shared return/held-item actions that open their
-  // own transaction (openReturn also creates the reverse pickup after its transaction commits); moving them into
-  // one needs those actions split so a caller's transaction can carry the whole step. Not a Phase 7 area.
-  'store-returns/store-returns': 'Phase 8',
-};
+/**
+ * Not yet on `recordAudit(..., { tx })`. Empty since Phase 8: the last entry (the impersonated-store return desk)
+ * moved onto the `inTx` join point of the shared return and held-item actions. A new money controller that skips
+ * the transactional audit fails this test instead of being added here.
+ */
+const KNOWN_GAPS: Record<string, string> = {};
 
 function compliant(name: string): boolean {
   const file = resolve(process.cwd(), 'src/modules/admin', `${name}.controller.ts`);

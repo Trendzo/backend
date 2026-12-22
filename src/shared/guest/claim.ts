@@ -4,7 +4,7 @@
  * wizard or chat survives the move.
  */
 import { sql } from 'drizzle-orm';
-import { db } from '@/db/client.js';
+import type { db } from '@/db/client.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];

@@ -11,6 +11,7 @@
  */
 import { and, eq, inArray } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
+import type { InTx } from '@/shared/db/in-tx.js';
 import { orderItems, orders, returns } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
@@ -40,6 +41,8 @@ export async function openReturn(
     /** When true, the customer is at the counter — items immediately at the store. */
     counterReturn: boolean;
     actor: { type: ActorType; id: string };
+    /** Runs inside the return's transaction (see `InTx`). */
+    inTx?: InTx | undefined;
   },
 ): Promise<{ orderId: string; returnIds: string[]; reversePickupId?: string }> {
   if (input.items.length === 0) {
@@ -174,6 +177,7 @@ export async function openReturn(
         .where(eq(orderItems.id, it.orderItemId));
       returnIds.push(rid);
     }
+    await input.inTx?.(tx);
   });
 
   // Consumer-initiated returns get a reverse-pickup task (driver collects from

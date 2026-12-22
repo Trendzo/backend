@@ -72,11 +72,8 @@ const retailerPosStreamRoutes: FastifyPluginAsync = async (app) => {
 
     // Keep-alive comment so idle connections don't get reaped by proxies.
     const heartbeat = setInterval(() => {
-      try {
-        raw.write(': ping\n\n');
-      } catch {
-        /* socket gone — cleanup handler will fire */
-      }
+      // A closed socket is cleaned up by its own close handler; writing to it again would only emit an error.
+      if (!raw.destroyed && !raw.writableEnded) raw.write(': ping\n\n');
     }, 25000);
 
     const cleanup = () => {

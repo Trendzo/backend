@@ -9,8 +9,8 @@ import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm';
 import type { FastifyRequest } from 'fastify';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
+import type { consumers } from '@/db/schema/index.js';
 import {
-  consumers,
   productListings,
   reelComments,
   reelLikes,

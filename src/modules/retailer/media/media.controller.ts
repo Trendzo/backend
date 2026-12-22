@@ -17,7 +17,7 @@ import { assertListingMedia, assertNotTruncated } from '@/shared/uploads/limits.
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { getAuth } from '@/shared/auth/middleware.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
-import { ListMediaQuery, UploadMediaQuery } from './media.validators.js';
+import { UploadMediaQuery, type ListMediaQuery } from './media.validators.js';
 
 type Auth = AccessTokenPayload;
 

@@ -1,8 +1,8 @@
 import { and, between, count, desc, eq, notInArray } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
+import type { bankAccounts } from '@/db/schema/index.js';
 import {
-  bankAccounts,
   billingStatements,
   invoices,
   orders,

@@ -30,6 +30,13 @@ export function registerMoneyJobHandlers(): void {
     await issueInvoiceForOrder({ orderId: job.subjectId, kind: 'tax_invoice' });
   });
 
+  registerJobHandler(MoneyJobKind.HeldItemSupplementaryInvoice, async (job) => {
+    const orderId = (job.payload as { orderId?: string } | null)?.orderId;
+    if (!orderId) throw new Error(`held item ${job.subjectId}: job has no order id`);
+    const { issueInvoiceForOrder } = await import('@/shared/invoicing/issuance.js');
+    await issueInvoiceForOrder({ orderId, kind: 'supplementary_invoice', heldItemId: job.subjectId });
+  });
+
   registerJobHandler(MoneyJobKind.DocumentRender, async (job) => {
     // The subject is the document's id; its prefix says which kind of document to draw.
     const { renderInvoiceDocument, renderCreditNoteDocument } = await import('@/shared/invoicing/render.js');

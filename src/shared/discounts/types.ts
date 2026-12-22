@@ -6,6 +6,7 @@
  * by the admin Promotion Preview tool. Both feed the same shape.
  */
 import type { CouponGstMode, LinePricing } from './line-pricing.js';
+import type { Scope } from '../promotions/schemas.js';
 
 import type {
   AppliedTo,
@@ -60,7 +61,7 @@ export type EnginePromotion = {
   /** Who bears the discount: only platform-funded discounts are reimbursed to the retailer. */
   fundedBy: 'retailer' | 'platform';
   config: PromotionConfig;
-  scope: import('../promotions/schemas.js').Scope;
+  scope: Scope;
   stackableWith: string[];
   nonStackable: string[];
   /** Voucher code id that resolved to this promo (if any). Used in the audit trail. */

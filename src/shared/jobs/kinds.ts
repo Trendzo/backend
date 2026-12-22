@@ -26,6 +26,8 @@ export const MoneyJobKind = {
   RefundCreditNote: 'refund.credit_note',
   /** Draw the PDF of an issued document (invoice or credit note) from its stored rows. Subject: document id. */
   DocumentRender: 'document.render',
+  /** Issue the supplementary tax invoice for a held item the customer ends up keeping. Subject: held item id (payload: orderId). */
+  HeldItemSupplementaryInvoice: 'held.supplementary_invoice',
   /** Tell the customer a refund is on its way. Subject: refund id. */
   RefundConsumerNotify: 'refund.consumer_notify',
 } as const;

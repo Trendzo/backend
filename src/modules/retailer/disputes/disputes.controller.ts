@@ -125,7 +125,7 @@ export async function getDispute(input: { auth: Auth; id: string }) {
       with: { orderItem: { with: { order: true } } },
       columns: { id: true },
     });
-    if (!ret || (ret as any).orderItem?.order?.storeId !== storeId) {
+    if (!ret || (ret as unknown as { orderItem?: { order?: { storeId?: string } } }).orderItem?.order?.storeId !== storeId) {
       throw new AppError(403, ErrorCode.NotOwner, 'Dispute does not belong to your store');
     }
   }
