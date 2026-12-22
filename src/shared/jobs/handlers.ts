@@ -20,6 +20,11 @@ export function registerMoneyJobHandlers(): void {
     await grantLoyaltyOnDelivery(job.subjectId);
   });
 
+  registerJobHandler(MoneyJobKind.OrderReferralReward, async (job) => {
+    const { rewardReferralOnClose } = await import('@/shared/referrals/reward-referral.js');
+    await rewardReferralOnClose(job.subjectId);
+  });
+
   registerJobHandler(MoneyJobKind.OrderTaxInvoice, async (job) => {
     const { issueInvoiceForOrder } = await import('@/shared/invoicing/issuance.js');
     await issueInvoiceForOrder({ orderId: job.subjectId, kind: 'tax_invoice' });

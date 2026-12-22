@@ -17,6 +17,7 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { settleTenderLeg, type TenderLegOutcome } from '@/shared/refunds/tender-leg.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
+import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
 import type { Tx } from '@/shared/db/executor.js';
 
@@ -49,6 +50,8 @@ export async function retryDisbursement(
         consumerId: d.refund.order.consumerId,
         deltaPaise: d.amountPaise,
         kind: 'refund_credit',
+        actor: SYSTEM_ACTOR,
+        idempotencyKey: `disbursement:${d.id}:retry`,
         refOrderId: d.refund.orderId,
         refRefundId: d.refundId,
         note: `Refund retry ${d.id}`,

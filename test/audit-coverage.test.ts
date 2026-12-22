@@ -42,8 +42,6 @@ const MONEY_CONTROLLERS = [
 
 /** Not yet on `recordAudit(..., { tx })`. Value = the plan phase that rewrites it. */
 const KNOWN_GAPS: Record<string, string> = {
-  'wallet/wallet': 'Phase 7',
-  'loyalty/loyalty': 'Phase 7',
   // The impersonated-store return desk audits AFTER shared return/held-item actions that open their
   // own transaction; moving them into one needs those actions to accept a caller's transaction.
   'store-returns/store-returns': 'Phase 6',

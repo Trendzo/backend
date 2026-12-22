@@ -13,13 +13,19 @@
  * unique index stays as a belt-and-suspenders integrity guard.
  *
  * Every wallet writer MUST route through here — never UPDATE consumer_wallets or
- * INSERT wallet_transactions directly.
+ * INSERT wallet_transactions directly (a test fails if any other file does).
+ *
+ * Every movement names its actor and carries one idempotency key. The key is looked up under the
+ * wallet lock: the same key with the same request returns the movement already made, so a retried
+ * request or a re-delivered outbox job can never move the money twice; the same key with a
+ * different request is a 409.
  */
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { consumerWallets, walletTransactions } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import { actorColumns, type LedgerActor } from '@/shared/ledger/actor.js';
 import { ensureWallet } from '@/shared/wallet/ensure-wallet.js';
 
 type Tx = Parameters<Parameters<typeof Db.transaction>[0]>[0];
@@ -39,15 +45,21 @@ export type WalletMovement = {
   versionAfter: number;
   /** The ledger row for this movement. Already inserted unless `deferLedger` was set. */
   ledger: typeof walletTransactions.$inferInsert;
+  /** True when this key had already moved the money and nothing was applied now. */
+  replayed: boolean;
 };
 
 type ApplyArgs = {
   consumerId: string;
   deltaPaise: WalletDelta;
   kind: WalletKind;
+  actor: LedgerActor;
+  /** Names the movement, e.g. `refund:<id>:wallet`. Identical requests carry identical keys. */
+  idempotencyKey: string;
   refOrderId?: string | null;
   refRefundId?: string | null;
   refGiftCardId?: string | null;
+  refWalletPayoutId?: string | null;
   note?: string | null;
   /**
    * Message for the 409 when the movement would drive the balance negative.
@@ -61,6 +73,11 @@ type ApplyArgs = {
    */
   deferLedger?: boolean;
 };
+
+/** Write the ledger row of a movement made with `deferLedger`, once the row it references exists. */
+export async function flushWalletLedger(tx: Tx, movement: WalletMovement): Promise<void> {
+  if (!movement.replayed) await tx.insert(walletTransactions).values(movement.ledger);
+}
 
 /**
  * Apply a signed paise delta to a consumer's wallet inside an open transaction.
@@ -80,6 +97,27 @@ export async function applyWalletDelta(tx: Tx, args: ApplyArgs): Promise<WalletM
     .where(eq(consumerWallets.id, walletId))
     .for('update');
   if (!wallet) throw new AppError(500, ErrorCode.InternalError, 'Wallet vanished');
+
+  const [prior] = await tx
+    .select()
+    .from(walletTransactions)
+    .where(and(eq(walletTransactions.walletId, walletId), eq(walletTransactions.idempotencyKey, args.idempotencyKey)))
+    .limit(1);
+  if (prior) {
+    const sameRequest =
+      prior.kind === args.kind && (typeof args.deltaPaise !== 'number' || prior.amountPaise === args.deltaPaise);
+    if (!sameRequest) {
+      throw new AppError(409, ErrorCode.IdempotencyConflict, 'This key was already used for a different wallet movement');
+    }
+    return {
+      walletId,
+      appliedPaise: prior.amountPaise,
+      balanceAfterPaise: prior.balanceAfterPaise,
+      versionAfter: prior.walletVersionAfter,
+      ledger: prior,
+      replayed: true,
+    };
+  }
 
   const delta =
     typeof args.deltaPaise === 'function' ? args.deltaPaise(wallet.balancePaise) : args.deltaPaise;
@@ -110,9 +148,12 @@ export async function applyWalletDelta(tx: Tx, args: ApplyArgs): Promise<WalletM
     refOrderId: args.refOrderId ?? null,
     refRefundId: args.refRefundId ?? null,
     refGiftCardId: args.refGiftCardId ?? null,
+    refWalletPayoutId: args.refWalletPayoutId ?? null,
+    ...actorColumns(args.actor),
+    idempotencyKey: args.idempotencyKey,
     note: args.note ?? null,
   };
   if (!args.deferLedger) await tx.insert(walletTransactions).values(ledger);
 
-  return { walletId, appliedPaise: delta, balanceAfterPaise, versionAfter, ledger };
+  return { walletId, appliedPaise: delta, balanceAfterPaise, versionAfter, ledger, replayed: false };
 }

@@ -20,7 +20,6 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
-  consumerWallets,
   orderGroups,
   orderItems,
   orders,
@@ -29,7 +28,6 @@ import {
   promotionRedemptions,
   promotions,
   variants,
-  walletTransactions,
 } from '@/db/schema/index.js';
 import type { DbOrTx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -46,7 +44,8 @@ import {
   buildOrderSnapshot,
 } from '@/shared/snapshots/order-snapshot.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
-import { ensureWallet } from '@/shared/wallet/ensure-wallet.js';
+import { consumerActor } from '@/shared/ledger/actor.js';
+import { applyWalletDelta, flushWalletLedger, type WalletMovement } from '@/shared/wallet/apply-delta.js';
 import { getGateway } from '@/shared/payments/gateway.js';
 import { mintGatewayCheckout, type GatewayCheckoutBlock } from '@/shared/payments/checkout-order.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
@@ -342,58 +341,41 @@ export async function placeOrder(
     }
 
     // ── Wallet tender debit (partial or full) ──
-    // Balance update only here; the ledger row is written after the order row
-    // exists (walletTransactions.refOrderId FKs orders.id). The version CAS +
-    // the unique (walletId, walletVersionAfter) index serialize concurrent debits.
+    // One choke-point moves the balance under the wallet row lock (so two checkouts cannot both spend
+    // the same money). The ledger row is written once the order row exists (`refOrderId` FKs orders.id).
+    const orderId = newId(IdPrefix.Order);
     let walletAppliedPaise = 0;
-    let walletLedger:
-      | { walletId: string; balanceAfterPaise: number; versionAfter: number }
-      | null = null;
+    let walletMovement: WalletMovement | null = null;
     const wantsWallet = input.applyWallet === true || input.paymentMethod === 'wallet';
     if (wantsWallet) {
-      const walletId = await ensureWallet(tx, consumer.id);
-      let settled = false;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const wallet = await tx.query.consumerWallets.findFirst({
-          where: eq(consumerWallets.id, walletId),
-        });
-        if (!wallet) throw new AppError(500, ErrorCode.InternalError, 'Wallet vanished');
-        const applied = resolveWalletApplyPaise({
-          paymentMethod: input.paymentMethod,
-          applyWallet: input.applyWallet,
-          balancePaise: wallet.balancePaise,
-          totalPaise: breakdown.totalPaise,
-        });
-        // Wallet-only must fully cover the order; partial-apply tolerates a shortfall
-        // (the remainder is charged to the gateway tender).
-        if (input.paymentMethod === 'wallet' && applied < breakdown.totalPaise) {
-          throw new AppError(
-            409,
-            ErrorCode.InsufficientWalletBalance,
-            'Insufficient wallet balance to cover the order',
-          );
-        }
-        if (applied === 0) {
-          settled = true;
-          break;
-        }
-        const newBalance = wallet.balancePaise - applied;
-        const newVersion = wallet.version + 1;
-        const [updated] = await tx
-          .update(consumerWallets)
-          .set({ balancePaise: newBalance, version: newVersion, updatedAt: new Date() })
-          .where(and(eq(consumerWallets.id, walletId), eq(consumerWallets.version, wallet.version)))
-          .returning();
-        if (updated) {
-          walletAppliedPaise = applied;
-          walletLedger = { walletId, balanceAfterPaise: newBalance, versionAfter: newVersion };
-          settled = true;
-          break;
-        }
-      }
-      if (!settled) {
-        throw new AppError(503, ErrorCode.InternalError, 'Wallet CAS retries exhausted');
-      }
+      walletMovement = await applyWalletDelta(tx, {
+        consumerId: consumer.id,
+        kind: 'debit',
+        actor: consumerActor(consumer.id),
+        idempotencyKey: `order:${orderId}:debit`,
+        refOrderId: orderId,
+        note: 'Debit at order placement',
+        deferLedger: true,
+        deltaPaise: (balancePaise) => {
+          const applied = resolveWalletApplyPaise({
+            paymentMethod: input.paymentMethod,
+            applyWallet: input.applyWallet,
+            balancePaise,
+            totalPaise: breakdown.totalPaise,
+          });
+          // Wallet-only must fully cover the order; partial-apply tolerates a shortfall
+          // (the remainder is charged to the gateway tender).
+          if (input.paymentMethod === 'wallet' && applied < breakdown.totalPaise) {
+            throw new AppError(
+              409,
+              ErrorCode.InsufficientWalletBalance,
+              'Insufficient wallet balance to cover the order',
+            );
+          }
+          return -applied;
+        },
+      });
+      walletAppliedPaise = walletMovement ? -walletMovement.appliedPaise : 0;
     }
 
     // Order group + order. A multi-store cart split passes existingGroupId (the
@@ -416,7 +398,6 @@ export async function placeOrder(
       });
     }
 
-    const orderId = newId(IdPrefix.Order);
     const snap = buildOrderSnapshot({
       consumer: snapshotConsumer,
       address: address ?? null,
@@ -488,18 +469,7 @@ export async function placeOrder(
     });
 
     // Wallet ledger row — written now that the order row exists (refOrderId FK).
-    if (walletLedger) {
-      await tx.insert(walletTransactions).values({
-        id: newId(IdPrefix.WalletTx),
-        walletId: walletLedger.walletId,
-        kind: 'debit',
-        amountPaise: -walletAppliedPaise,
-        balanceAfterPaise: walletLedger.balanceAfterPaise,
-        walletVersionAfter: walletLedger.versionAfter,
-        refOrderId: orderId,
-        note: 'Debit at order placement',
-      });
-    }
+    if (walletMovement) await flushWalletLedger(tx, walletMovement);
 
     // Order items.
     for (const it of input.items) {
@@ -651,6 +621,8 @@ export async function placeOrder(
         consumerId: consumer.id,
         points: -breakdown.loyaltyRedeemedPoints,
         kind: 'redeem',
+        actor: consumerActor(consumer.id),
+        idempotencyKey: `order:${orderId}:redeem`,
         refOrderId: orderId,
         note: 'Redeemed at order placement',
       });

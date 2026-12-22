@@ -52,7 +52,8 @@ const adminLoyaltyRoutes: FastifyPluginAsyncZod = async (app) => {
       preHandler: requirePermission('loyalty.adjust'),
       schema: { params: IdParam, body: WalletAdjustBody },
     },
-    async (req) => ctrl.adjustWallet({ id: req.params.id, body: req.body }),
+    async (req) =>
+      ctrl.adjustWallet({ id: req.params.id, body: req.body, auth: getAuth(req), requestId: req.id }),
   );
 
   app.get(
@@ -70,7 +71,8 @@ const adminLoyaltyRoutes: FastifyPluginAsyncZod = async (app) => {
       preHandler: requirePermission('loyalty.adjust'),
       schema: { params: IdParam, body: LoyaltyAdjustBody },
     },
-    async (req) => ctrl.adjustLoyalty({ id: req.params.id, body: req.body }),
+    async (req) =>
+      ctrl.adjustLoyalty({ id: req.params.id, body: req.body, auth: getAuth(req), requestId: req.id }),
   );
 };
 

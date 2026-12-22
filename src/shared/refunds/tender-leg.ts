@@ -26,6 +26,7 @@ import { probeGatewayRefund, sendGatewayRefund } from '@/shared/payments/gateway
 import { isRazorpayPaymentRef } from '@/shared/payments/razorpay.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
+import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
 import { inTransaction, type DbOrTx, type Tx } from '@/shared/db/executor.js';
 
@@ -396,6 +397,8 @@ export async function failTenderLeg(
       consumerId: d.refund.order.consumerId,
       deltaPaise: -d.amountPaise,
       kind: 'adjustment',
+      actor: SYSTEM_ACTOR,
+      idempotencyKey: `disbursement:${d.id}:reversal`,
       refOrderId: d.refund.order.id,
       refRefundId: d.refundId,
       note: `Reversal of disbursement ${d.id} (force-fail)`,

@@ -39,6 +39,7 @@ import {
 } from '@/shared/refunds/refund-basis.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
+import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
 
 export type CancellationRefund = {
   refundId: string;
@@ -105,6 +106,8 @@ export async function createRefundForCancellationTx(
       consumerId: basis.consumerId,
       deltaPaise: walletPortion,
       kind: 'refund_credit',
+      actor: SYSTEM_ACTOR,
+      idempotencyKey: `refund:${refundId}:wallet`,
       refOrderId: basis.orderId,
       refRefundId: refundId,
       note: `Cancellation refund ${refundId}`,

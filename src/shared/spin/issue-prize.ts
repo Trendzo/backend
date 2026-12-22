@@ -20,6 +20,7 @@ import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { promotionConsumerGrants, spinWheelSegments, voucherCodes } from '@/db/schema/index.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
 import { generateCodes } from '@/shared/promotions/voucher-codes.js';
 
@@ -87,12 +88,14 @@ export async function issueAssignedVoucher(
 /** Award points for a non-purchase event, through the one loyalty choke-point. */
 export async function issuePoints(
   tx: Tx,
-  args: { consumerId: string; points: number; note: string },
+  args: { consumerId: string; points: number; note: string; playId: string },
 ): Promise<void> {
   await applyLoyaltyDelta(tx, {
     consumerId: args.consumerId,
     points: args.points,
     kind: 'bonus',
+    actor: SYSTEM_ACTOR,
+    idempotencyKey: `spin:${args.playId}:points`,
     note: args.note,
   });
 }

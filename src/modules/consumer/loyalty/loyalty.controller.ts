@@ -24,7 +24,6 @@ function txnOut(t: typeof loyaltyTransactions.$inferSelect) {
     balanceAfterPoints: t.balanceAfterPoints,
     refOrderId: t.refOrderId,
     note: t.note,
-    expiresAt: t.expiresAt,
     at: t.at,
   };
 }

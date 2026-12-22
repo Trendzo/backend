@@ -110,6 +110,8 @@ export const ADMIN_ACTIONS = [
   'consumers.view',
   'consumers.suspend',
   'consumers.create',
+  // Issuing a gift card creates spendable money, so it is its own permission (not folded into consumers.create).
+  'gift_cards.issue',
   'audit_log.view',
   'impersonation.start',
   'impersonation.end',

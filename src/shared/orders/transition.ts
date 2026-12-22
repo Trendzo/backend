@@ -185,6 +185,11 @@ export async function applyTransition(tx: Tx, input: TransitionInput): Promise<T
     }
   }
 
+  // A closed order is kept revenue: the point at which a referral it completes is paid.
+  if (input.toStatus === 'closed') {
+    await enqueueJob(tx, { kind: MoneyJobKind.OrderReferralReward, subjectId: input.orderId });
+  }
+
   return { orderId: input.orderId, fromStatus: from, toStatus: input.toStatus, transitionId };
 }
 

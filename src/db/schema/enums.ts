@@ -33,6 +33,9 @@ export const driverCashEntryKind = pgEnum('driver_cash_entry_kind', [
   // Informational, never counted in what the driver owes: a COD delivery collected less than was
   // due. The gap is flagged for ops to chase; the 'collected' row carries the cash actually taken.
   'shortfall',
+  // The platform repaid the driver cash he paid out of pocket (his balance was negative). It
+  // brings a negative balance back toward zero; it can never take it above zero.
+  'reimbursement',
 ]);
 export const driverCashDepositStatus = pgEnum('driver_cash_deposit_status', [
   'pending',

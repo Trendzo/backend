@@ -855,6 +855,27 @@
       "when": 1794650465000,
       "tag": "0120_pos_reversal_round_off",
       "breakpoints": true
+    },
+    {
+      "idx": 122,
+      "version": "7",
+      "when": 1794650471000,
+      "tag": "0121_driver_cash_reimbursement_kind",
+      "breakpoints": true
+    },
+    {
+      "idx": 123,
+      "version": "7",
+      "when": 1794650477000,
+      "tag": "0122_wallet_loyalty_ledger_integrity",
+      "breakpoints": true
+    },
+    {
+      "idx": 124,
+      "version": "7",
+      "when": 1794650483000,
+      "tag": "0123_referral_first_order",
+      "breakpoints": true
     }
   ]
 }

@@ -76,8 +76,8 @@ describe('migrations == drizzle schema', () => {
         ['t3', '2026-01-03', 7, 22],
       ] as const) {
         await gap.query(
-          `INSERT INTO loyalty_transactions (id, consumer_id, kind, points, balance_after_points, at)
-           VALUES ($1, 'c1', 'earn', $2, $3, $4)`,
+          `INSERT INTO loyalty_transactions (id, consumer_id, kind, points, balance_after_points, at, actor_kind, idempotency_key)
+           VALUES ($1, 'c1', 'earn', $2, $3, $4, 'system', 'parity:' || $1)`,
           [id, points, balance, at],
         );
       }

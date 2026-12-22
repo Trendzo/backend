@@ -6,6 +6,8 @@
 export const MoneyJobKind = {
   /** Credit loyalty points for a delivered order. Subject: order id. */
   OrderLoyaltyGrant: 'order.loyalty_grant',
+  /** Pay the referral a customer's first closed order earns. Subject: order id. */
+  OrderReferralReward: 'order.referral_reward',
   /** Issue the consumer tax invoice for a delivered order. Subject: order id. */
   OrderTaxInvoice: 'order.tax_invoice',
   /** Issue ClosetX's commission invoice to the store for a completed payout. Subject: payout id. */

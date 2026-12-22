@@ -32,7 +32,6 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
-  loyaltyTransactions,
   orderGroups,
   payments,
   promotionConsumerUsage,
@@ -45,6 +44,7 @@ import {
   bumpPromotionCounter,
   bumpVoucherCodeCounter,
 } from '@/modules/admin/promotions/redemption-counter.js';
+import { consumerActor } from '@/shared/ledger/actor.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
 import { gatewayCheckoutBlock, mintGatewayCheckout, type GatewayCheckoutBlock } from '@/shared/payments/checkout-order.js';
 import { cancelOrder } from './cancel.js';
@@ -161,22 +161,16 @@ async function finalizeGroupCouponAndPoints(
     }
 
     if (input.cartPointsRedeemed > 0) {
-      const priorRedeem = await tx.query.loyaltyTransactions.findFirst({
-        where: and(
-          eq(loyaltyTransactions.refOrderId, input.firstChildOrderId),
-          eq(loyaltyTransactions.kind, 'redeem'),
-        ),
-        columns: { id: true },
+      // The key is the order's, so a replayed placement finds this redeem instead of debiting twice.
+      await applyLoyaltyDelta(tx, {
+        consumerId: input.consumerId,
+        points: -input.cartPointsRedeemed,
+        kind: 'redeem',
+        actor: consumerActor(input.consumerId),
+        idempotencyKey: `order:${input.firstChildOrderId}:redeem`,
+        refOrderId: input.firstChildOrderId,
+        note: 'Redeemed at group placement',
       });
-      if (!priorRedeem) {
-        await applyLoyaltyDelta(tx, {
-          consumerId: input.consumerId,
-          points: -input.cartPointsRedeemed,
-          kind: 'redeem',
-          refOrderId: input.firstChildOrderId,
-          note: 'Redeemed at group placement',
-        });
-      }
     }
   });
 }

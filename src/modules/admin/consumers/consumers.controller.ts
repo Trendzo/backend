@@ -13,7 +13,10 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
 import { recordAudit } from '@/shared/audit.js';
+import { isUniqueViolation } from '@/shared/db/errors.js';
+import { ADMIN_MONEY_CAPS, assertWithinCap } from '@/shared/ledger/cap.js';
 import { hashPassword } from '@/shared/auth/password.js';
 import { banConsumerFromSurface, liftBan, listBans } from '@/shared/consumers/ban-surface.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
@@ -172,11 +175,6 @@ export async function getConsumerGiftCards(input: { id: string }) {
   });
 }
 
-function isUniqueViolation(err: unknown): boolean {
-  const e = err as { code?: string; cause?: { code?: string } };
-  return e?.code === '23505' || e?.cause?.code === '23505';
-}
-
 function genGiftCardCode(): string {
   return ('GC' + newId(IdPrefix.GiftCard).slice(3, 13)).toUpperCase();
 }
@@ -186,43 +184,82 @@ function referralCodeFor(consumerId: string): string {
   return ('CX' + consumerId.slice(4, 12)).toUpperCase();
 }
 
-/** Issue a gift card to a consumer. Code is caller-supplied or auto-generated. */
+/**
+ * Issue a gift card to a consumer. Code is caller-supplied or auto-generated. One transaction: the card,
+ * the cap, the maker-checker gate and the audit row. The request's `idempotencyKey` is stored on the card,
+ * so a retried request returns the card already issued instead of minting a second one.
+ */
 export async function issueGiftCard(input: {
   id: string;
-  adminId: string;
+  auth: Auth;
   body: z.infer<typeof IssueGiftCardBody>;
+  requestId?: string;
 }) {
-  const { id, adminId, body } = input;
-  const consumer = await db.query.consumers.findFirst({
-    where: eq(consumers.id, id),
-    columns: { id: true },
-  });
-  if (!consumer) throw new AppError(404, ErrorCode.NotFound, 'Consumer not found');
+  const { id, auth, body } = input;
+  const shape = (c: typeof giftCards.$inferSelect, replayed: boolean) =>
+    ok({
+      id: c.id,
+      consumerId: c.consumerId,
+      code: c.code,
+      balancePaise: c.balancePaise,
+      expiresOn: c.expiresOn,
+      replayed,
+    });
+
+  const existing = await db.query.giftCards.findFirst({ where: eq(giftCards.issueKey, body.idempotencyKey) });
+  if (existing) {
+    // The key names one request: the same consumer and amount is a replay, anything else is a mistake.
+    if (existing.consumerId !== id || existing.initialPaise !== body.balancePaise) {
+      throw new AppError(409, ErrorCode.IdempotencyConflict, 'This key was already used for a different gift card');
+    }
+    return shape(existing, true);
+  }
 
   for (let attempt = 0; attempt < 3; attempt++) {
     // Normalize to uppercase so redemption (also uppercased) is case-insensitive end-to-end.
     const code = (body.code ?? genGiftCardCode()).trim().toUpperCase();
     try {
-      const [created] = await db
-        .insert(giftCards)
-        .values({
-          id: newId(IdPrefix.GiftCard),
-          consumerId: id,
-          code,
-          balancePaise: body.balancePaise,
-          expiresOn: body.expiresOn,
-          issuedBy: adminId,
-        })
-        .returning();
-      return ok({
-        id: created!.id,
-        consumerId: created!.consumerId,
-        code: created!.code,
-        balancePaise: created!.balancePaise,
-        expiresOn: created!.expiresOn,
+      const created = await db.transaction(async (tx) => {
+        const consumer = await tx.query.consumers.findFirst({ where: eq(consumers.id, id), columns: { id: true } });
+        if (!consumer) throw new AppError(404, ErrorCode.NotFound, 'Consumer not found');
+        await assertWithinCap(tx, ADMIN_MONEY_CAPS.giftCard, body.balancePaise, 'A gift card');
+        const [card] = await tx
+          .insert(giftCards)
+          .values({
+            id: newId(IdPrefix.GiftCard),
+            consumerId: id,
+            code,
+            balancePaise: body.balancePaise,
+            initialPaise: body.balancePaise,
+            expiresOn: body.expiresOn,
+            issuedBy: auth.sub,
+            issueKey: body.idempotencyKey,
+          })
+          .returning();
+        await gateMoneyAction(tx, {
+          auth,
+          action: 'gift_card.issue',
+          resourceKind: 'gift_card',
+          resourceId: card!.id,
+          approval: {
+            kind: 'gift_card_issue',
+            subjectId: id,
+            payload: { consumerId: id, balancePaise: body.balancePaise, expiresOn: body.expiresOn, idempotencyKey: body.idempotencyKey },
+            amountPaise: body.balancePaise,
+            approvalId: body.approvalId,
+            reason: body.reason,
+          },
+          after: { consumerId: id, balancePaise: body.balancePaise, expiresOn: body.expiresOn },
+          ...(input.requestId && { requestId: input.requestId }),
+        });
+        return card!;
       });
+      return shape(created, false);
     } catch (err) {
       if (!isUniqueViolation(err)) throw err;
+      // Two requests with one key raced: the other won, so return its card.
+      const winner = await db.query.giftCards.findFirst({ where: eq(giftCards.issueKey, body.idempotencyKey) });
+      if (winner) return shape(winner, true);
       // Caller-supplied code already taken — not retryable. Generated codes retry.
       if (body.code) {
         throw new AppError(409, ErrorCode.GiftCardInvalid, 'Gift card code already exists');

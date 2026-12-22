@@ -35,6 +35,7 @@ import {
 import { queueRefundEffects } from '@/shared/refunds/refund-effects.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
+import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
 
 type Tx = Parameters<Parameters<typeof Db.transaction>[0]>[0];
@@ -144,6 +145,8 @@ export async function createRefundForReturnsTx(
       consumerId: basis.consumerId,
       deltaPaise: walletPortion,
       kind: 'refund_credit',
+      actor: SYSTEM_ACTOR,
+      idempotencyKey: `refund:${refundId}:wallet`,
       refOrderId: basis.orderId,
       refRefundId: refundId,
       note: `Refund credit ${refundId}`,

@@ -246,6 +246,7 @@ export async function play(input: { auth: Auth; body: { deviceId: string; surfac
         await issuePoints(tx, {
           consumerId: input.auth.sub,
           points,
+          playId,
           note: `Spin & Win — ${chosen.label}`,
         });
       }
@@ -379,6 +380,7 @@ export async function claim(input: { auth: AccessTokenPayload; body: { claimToke
       await issuePoints(tx, {
         consumerId: input.auth.sub,
         points,
+        playId: row.id,
         note: `Spin & Win — ${seg.label}`,
       });
     }
