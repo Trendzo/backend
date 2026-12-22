@@ -8,7 +8,7 @@
  *
  *   - a money controller that is not compliant and not listed in KNOWN_GAPS fails this test;
  *   - a listed controller that becomes compliant MUST be removed from KNOWN_GAPS (the test
- *     fails until it is), so the list can only shrink. Its end state is empty (Phase 7).
+ *     fails until it is), so the list can only shrink. Its end state is empty (Phase 8).
  *
  * Static check, by design: it is cheap and runs with the unit suite. A controller is
  * compliant when it audits at least once and every audit is inside a transaction: either
@@ -46,8 +46,9 @@ const MONEY_CONTROLLERS = [
 /** Not yet on `recordAudit(..., { tx })`. Value = the plan phase that rewrites it. */
 const KNOWN_GAPS: Record<string, string> = {
   // The impersonated-store return desk audits AFTER shared return/held-item actions that open their
-  // own transaction; moving them into one needs those actions to accept a caller's transaction.
-  'store-returns/store-returns': 'Phase 6',
+  // own transaction (openReturn also creates the reverse pickup after its transaction commits); moving them into
+  // one needs those actions split so a caller's transaction can carry the whole step. Not a Phase 7 area.
+  'store-returns/store-returns': 'Phase 8',
 };
 
 function compliant(name: string): boolean {
