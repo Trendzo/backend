@@ -834,6 +834,13 @@
       "when": 1794650447000,
       "tag": "0117_invoice_place_of_supply",
       "breakpoints": true
+    },
+    {
+      "idx": 119,
+      "version": "7",
+      "when": 1794650453000,
+      "tag": "0118_pos_day_session_enforced",
+      "breakpoints": true
     }
   ]
 }

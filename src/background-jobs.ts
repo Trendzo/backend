@@ -18,6 +18,7 @@ import { runLifecycleSweeps } from './shared/orders/lifecycle-sweeps.js';
 import { processBulkMockupQueue } from './shared/bulk-mockups/worker.js';
 import { sweepGuestWorkspaces } from './shared/guest/sweep.js';
 import { withLeaderLock } from './shared/jobs/leader-lock.js';
+import { sweepUnreconciledDays } from './shared/pos/day-session.js';
 import { registerMoneyJobHandlers } from './shared/jobs/handlers.js';
 import { runDueJobs } from './shared/jobs/outbox.js';
 import { reconcileRecentDays } from './shared/payments/reconcile-window.js';
@@ -34,6 +35,8 @@ const BULK_MOCKUP_INTERVAL_MS = 5_000;
 // near-real-time (a refund leg, an invoice), so poll fast. An idle tick is one cheap query.
 const MONEY_JOBS_INTERVAL_MS = 5_000;
 const GUEST_SWEEP_INTERVAL_MS = 60 * 60_000;
+/** A day nobody closed is closed without a count once its IST date is over; hourly is plenty. */
+const POS_DAY_SWEEP_INTERVAL_MS = 60 * 60_000;
 // Reconciliation looks at COMPLETED IST days and is idempotent per day, so hourly just means a
 // day that failed (gateway down) is retried soon after, and a finished day costs one cheap query.
 const PAYMENT_RECON_INTERVAL_MS = 60 * 60_000;
@@ -105,6 +108,9 @@ export function startBackgroundJobs(
     }),
     every('guest-sweep', GUEST_SWEEP_INTERVAL_MS, () => sweepGuestWorkspaces(db), (r) => {
       if (r.workspaces > 0) log.info(r, 'guest-sweep');
+    }),
+    every('pos-day-sweep', POS_DAY_SWEEP_INTERVAL_MS, () => sweepUnreconciledDays(db, new Date()), (closed) => {
+      if (closed > 0) log.info({ closed }, 'pos-day-sweep');
     }),
   ];
   return () => handles.forEach((h) => clearInterval(h));

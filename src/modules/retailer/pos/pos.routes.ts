@@ -21,6 +21,7 @@ import {
   DayCloseBody,
   DayCurrentQuery,
   DayOpenBody,
+  DayReopenBody,
   SummaryQuery,
   VoidSaleBody,
 } from './pos.validators.js';
@@ -137,6 +138,11 @@ const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
     '/day/close',
     { preHandler: requirePermission('pos.manage'), schema: { body: DayCloseBody } },
     async (req) => ctrl.dayClose({ auth: getAuth(req), body: req.body }),
+  );
+  app.post(
+    '/day/reopen',
+    { preHandler: requirePermission('pos.manage'), schema: { body: DayReopenBody } },
+    async (req) => ctrl.dayReopen({ auth: getAuth(req), body: req.body }),
   );
 
   app.get(

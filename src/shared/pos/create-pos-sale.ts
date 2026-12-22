@@ -37,6 +37,7 @@ import {
   type PricingVariant,
 } from './pricing.js';
 import { insertPosInvoice, type PosInvoiceData } from './pos-invoice.js';
+import { takeOpenDay } from './day-session.js';
 
 type Tx = Parameters<Parameters<typeof Db.transaction>[0]>[0];
 type Store = typeof retailerStores.$inferSelect;
@@ -260,6 +261,8 @@ export async function completePosSale(
   const saleId = input.holdSaleId ?? newId(IdPrefix.PosSale);
 
   const result = await database.transaction(async (tx) => {
+    // The day must be open for as long as this sale is being written.
+    const session = await takeOpenDay(tx, { storeId: store.id, accountId: input.cashierAccountId, now: new Date() });
     // Decrement shared stock atomically — never oversell against online reservations.
     for (const l of lines) {
       const [updated] = await tx
@@ -296,6 +299,7 @@ export async function completePosSale(
       cashierAccountId: input.cashierAccountId,
       customerId: customerId ?? null,
       status: 'completed' as const,
+      daySessionId: session.id,
       note: input.note ?? null,
       customerNameSnap: input.customer?.name ?? null,
       customerPhoneSnap: input.customer?.phone ?? null,
@@ -548,6 +552,16 @@ export async function voidPosSale(
     if (sale.status !== 'completed') {
       throw new AppError(409, ErrorCode.InvalidState, `Cannot void a ${sale.status} sale`);
     }
+    // A void undoes the sale inside the drawer it was rung in. Once that day is closed (or over) the cash has been
+    // counted and handed on, so the sale is taken back by a return, which is dated and counted today.
+    const session = await takeOpenDay(tx, { storeId: input.storeId, accountId: input.actorId, now: new Date() });
+    if (sale.daySessionId !== session.id) {
+      throw new AppError(
+        409,
+        ErrorCode.PosVoidWindow,
+        'This sale was rung on an earlier day and can no longer be voided: take it back with a return',
+      );
+    }
     // A return / exchange document is already a reversal: voiding it would flip its status
     // without undoing the refund or the restock, re-opening the returnable qty for a second refund.
     if (sale.originalSaleId) {
@@ -589,7 +603,13 @@ export async function voidPosSale(
 
     await tx
       .update(posSales)
-      .set({ status: 'voided', voidedAt: new Date(), voidReason: input.reason, updatedAt: new Date() })
+      .set({
+        status: 'voided',
+        voidedAt: new Date(),
+        voidReason: input.reason,
+        voidedByAccountId: input.actorId,
+        updatedAt: new Date(),
+      })
       .where(eq(posSales.id, sale.id));
 
     // Credit note against the POS invoice (full reversal).
@@ -650,6 +670,7 @@ export async function createPosReturn(
       where: eq(posSales.idempotencyKey, input.idempotencyKey),
     });
     if (raced) return replayOf(raced);
+    const session = await takeOpenDay(tx, { storeId: input.storeId, accountId: input.cashierAccountId, now: new Date() });
 
     const original = await tx.query.posSales.findFirst({
       where: eq(posSales.id, input.originalSaleId),
@@ -726,6 +747,7 @@ export async function createPosReturn(
       storeId: input.storeId,
       cashierAccountId: input.cashierAccountId,
       status: 'completed',
+      daySessionId: session.id,
       note: `Return: ${input.reason}`,
       customerNameSnap: original.customerNameSnap,
       customerPhoneSnap: original.customerPhoneSnap,
@@ -925,6 +947,7 @@ export async function createPosExchange(
     if (locked?.status !== 'completed') {
       throw new AppError(409, ErrorCode.InvalidState, 'Can only exchange against a completed sale');
     }
+    const session = await takeOpenDay(tx, { storeId: store.id, accountId: input.cashierAccountId, now: new Date() });
 
     const itemById = new Map(original.items.map((i) => [i.id, i]));
     assertReturnWithinSold(
@@ -1032,6 +1055,7 @@ export async function createPosExchange(
       storeId: store.id,
       cashierAccountId: input.cashierAccountId,
       status: 'completed',
+      daySessionId: session.id,
       note: `Exchange: ${input.reason}`,
       customerNameSnap: original.customerNameSnap,
       customerPhoneSnap: original.customerPhoneSnap,

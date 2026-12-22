@@ -79,6 +79,10 @@ export const ErrorCode = {
   // POS counter returns
   /** A POS return/exchange line would take cumulative returned qty above what was sold. */
   PosReturnQtyExceeded: 'pos_return_qty_exceeded',
+  /** The store's business day is closed: a manager must reopen it before another sale, return or void. */
+  PosDayClosed: 'pos_day_closed',
+  /** A void is for the session the sale was rung in; after that the sale is taken back by a return. */
+  PosVoidWindow: 'pos_void_window',
 
   // Idempotency
   AlreadyClaimed: 'already_claimed',

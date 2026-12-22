@@ -110,6 +110,13 @@ export const posSales = pgTable(
 
     idempotencyKey: text('idempotency_key').notNull(),
     voidReason: text('void_reason'),
+    voidedByAccountId: text('voided_by_account_id').references(() => retailerAccounts.id),
+    /**
+     * The day session this sale was rung in (the store's IST business date). Every money event takes the session
+     * under a share lock and refuses a closed one, so a closed day's count can never miss a sale. Null only on
+     * sales older than the session enforcement and on parked bills (stamped when they are finalised).
+     */
+    daySessionId: text('day_session_id').references(() => posDaySessions.id),
 
     heldAt: timestamp('held_at', { withTimezone: true, mode: 'date' }),
     completedAt: timestamp('completed_at', { withTimezone: true, mode: 'date' }),
@@ -126,6 +133,7 @@ export const posSales = pgTable(
     ),
     storeCompletedIdx: index('pos_sales_store_completed_idx').on(t.storeId, t.completedAt),
     cashierIdx: index('pos_sales_cashier_idx').on(t.cashierAccountId),
+    daySessionIdx: index('pos_sales_day_session_idx').on(t.daySessionId),
     // GST split must match jurisdiction (same invariant as orders/invoices).
     gstSplitGuard: check(
       'pos_sales_gst_split_guard',
@@ -314,7 +322,7 @@ export const posDaySessions = pgTable(
     storeId: text('store_id')
       .notNull()
       .references(() => retailerStores.id, { onDelete: 'cascade' }),
-    businessDate: text('business_date').notNull(), // YYYY-MM-DD (UTC day)
+    businessDate: text('business_date').notNull(), // YYYY-MM-DD on the Indian calendar
     status: posDaySessionStatus('status').notNull().default('open'),
     openedByAccountId: text('opened_by_account_id').notNull(),
     openedAt: timestamp('opened_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
@@ -324,6 +332,8 @@ export const posDaySessions = pgTable(
     countedCashPaise: integer('counted_cash_paise'),
     expectedCashPaise: integer('expected_cash_paise'),
     cashVariancePaise: integer('cash_variance_paise'), // counted - expected (signed)
+    /** Closed by the sweep because nobody counted the drawer: expected is known, counted and variance are not. */
+    unreconciled: boolean('unreconciled').notNull().default(false),
     note: text('note'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },

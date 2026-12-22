@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isCalendarDate } from '@/shared/time/ist.js';
 
 export const LookupQuery = z.object({
   q: z.string().min(1).max(120),
@@ -155,15 +156,18 @@ export const PrintSaleBody = z.object({
 
 export const CustomersQuery = z.object({ phone: z.string().min(3).max(20) });
 
-export const SummaryQuery = z.object({ date: z.string().optional() }); // YYYY-MM-DD
+/** A real calendar date `YYYY-MM-DD` on the Indian calendar (the store's business date). */
+const BusinessDate = z.string().refine(isCalendarDate, 'Not a real date (YYYY-MM-DD)');
+export const SummaryQuery = z.object({ date: BusinessDate.optional() });
 
 // Day open/close (cash reconciliation)
-const DateOpt = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional();
+const DateOpt = BusinessDate.optional();
 export const DayCurrentQuery = z.object({ date: DateOpt });
 export const DayOpenBody = z.object({
   openingFloatPaise: z.number().int().min(0),
   date: DateOpt,
 });
+export const DayReopenBody = z.object({ reason: z.string().trim().min(3).max(240) });
 export const DayCloseBody = z.object({
   countedCashPaise: z.number().int().min(0),
   note: z.string().trim().max(240).optional(),

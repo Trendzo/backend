@@ -1,4 +1,7 @@
 import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
+import { recordAudit } from '@/shared/audit.js';
+import { closeDay, reopenDay, sessionCash } from '@/shared/pos/day-session.js';
+import { istDate, istDayRange } from '@/shared/time/ist.js';
 import { and, desc, eq, gte, ilike, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -42,6 +45,7 @@ import type {
   DayCloseBody,
   DayCurrentQuery,
   DayOpenBody,
+  DayReopenBody,
   ExchangeSaleBody,
   HoldSaleBody,
   ListSalesQuery,
@@ -441,47 +445,6 @@ export async function getSaleInvoice(input: { auth: Auth; id: string }) {
   });
 }
 
-/** UTC-day window from a `YYYY-MM-DD` string (matches the rest of the POS reporting). */
-function dayWindow(dateStr: string): { start: Date; end: Date } {
-  const start = new Date(`${dateStr}T00:00:00.000Z`);
-  return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000) };
-}
-
-/** Cash collected vs refunded for a store's completed sales on a business date. */
-async function cashLegsForDate(
-  storeId: string,
-  start: Date,
-  end: Date,
-): Promise<{ collected: number; refunded: number }> {
-  const ids = (
-    await db.query.posSales.findMany({
-      where: and(
-        eq(posSales.storeId, storeId),
-        eq(posSales.status, 'completed'),
-        gte(posSales.completedAt, start),
-        lt(posSales.completedAt, end),
-      ),
-      columns: { id: true },
-    })
-  ).map((r) => r.id);
-  if (ids.length === 0) return { collected: 0, refunded: 0 };
-  const legs = await db
-    .select({
-      direction: posPayments.direction,
-      total: sql<number>`coalesce(sum(${posPayments.amountPaise}),0)::int`,
-    })
-    .from(posPayments)
-    .where(and(inArray(posPayments.saleId, ids), eq(posPayments.method, 'cash')))
-    .groupBy(posPayments.direction);
-  let collected = 0;
-  let refunded = 0;
-  for (const l of legs) {
-    if (l.direction === 'refund') refunded += l.total;
-    else collected += l.total;
-  }
-  return { collected, refunded };
-}
-
 type DaySessionRow = typeof posDaySessions.$inferSelect;
 function shapeSession(s: DaySessionRow) {
   return {
@@ -494,85 +457,146 @@ function shapeSession(s: DaySessionRow) {
     countedCashPaise: s.countedCashPaise,
     expectedCashPaise: s.expectedCashPaise,
     cashVariancePaise: s.cashVariancePaise,
+    unreconciled: s.unreconciled,
     note: s.note,
   };
 }
 
+const findSession = (storeId: string, businessDate: string) =>
+  db.query.posDaySessions.findFirst({
+    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, businessDate)),
+  });
+
+/**
+ * The drawer figures of a business date. The count is blind: while the day is open the expected cash is withheld
+ * (null), so whoever counts the drawer cannot be steered by it. A date nothing happened on reports zeros.
+ */
+async function drawerFigures(session: DaySessionRow | undefined) {
+  if (!session) return { cashCollectedPaise: 0, cashRefundedPaise: 0, expectedCashPaise: 0 };
+  if (session.status === 'open') {
+    return { cashCollectedPaise: null, cashRefundedPaise: null, expectedCashPaise: null };
+  }
+  const { collectedPaise, refundedPaise } = await sessionCash(db, session.id);
+  return {
+    cashCollectedPaise: collectedPaise,
+    cashRefundedPaise: refundedPaise,
+    expectedCashPaise: session.openingFloatPaise + collectedPaise - refundedPaise,
+  };
+}
+
+const retailerActor = (auth: Auth) => ({ kind: 'retailer' as const, sub: auth.sub });
+
 export async function dayCurrent(input: { auth: Auth; query: z.infer<typeof DayCurrentQuery> }) {
   const storeId = await getStoreId(input.auth.sub);
-  const dayStr = input.query.date ?? new Date().toISOString().slice(0, 10);
-  const session = await db.query.posDaySessions.findFirst({
-    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, dayStr)),
-  });
-  const { start, end } = dayWindow(dayStr);
-  const { collected, refunded } = await cashLegsForDate(storeId, start, end);
-  const openingFloatPaise = session?.openingFloatPaise ?? 0;
-  return ok({
-    date: dayStr,
-    session: session ? shapeSession(session) : null,
-    cashCollectedPaise: collected,
-    cashRefundedPaise: refunded,
-    expectedCashPaise: openingFloatPaise + collected - refunded,
-  });
+  const dayStr = input.query.date ?? istDate(new Date());
+  const session = await findSession(storeId, dayStr);
+  return ok({ date: dayStr, session: session ? shapeSession(session) : null, ...(await drawerFigures(session)) });
 }
 
 export async function dayOpen(input: { auth: Auth; body: z.infer<typeof DayOpenBody> }) {
   const storeId = await getStoreId(input.auth.sub);
-  const dayStr = input.body.date ?? new Date().toISOString().slice(0, 10);
-  const existing = await db.query.posDaySessions.findFirst({
-    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, dayStr)),
-  });
-  if (existing) {
-    throw new AppError(409, ErrorCode.InvalidState, `The day ${dayStr} is already opened.`);
+  const today = istDate(new Date());
+  if (input.body.date !== undefined && input.body.date !== today) {
+    throw new AppError(409, ErrorCode.InvalidState, `Only today (${today}) can be opened.`);
   }
-  const [row] = await db
-    .insert(posDaySessions)
-    .values({
-      id: newId(IdPrefix.PosDaySession),
-      storeId,
-      businessDate: dayStr,
-      status: 'open',
-      openedByAccountId: input.auth.sub,
-      openingFloatPaise: input.body.openingFloatPaise,
-    })
-    .returning();
-  return ok(shapeSession(row!));
+  const row = await db.transaction(async (tx) => {
+    const [inserted] = await tx
+      .insert(posDaySessions)
+      .values({
+        id: newId(IdPrefix.PosDaySession),
+        storeId,
+        businessDate: today,
+        status: 'open',
+        openedByAccountId: input.auth.sub,
+        openingFloatPaise: input.body.openingFloatPaise,
+      })
+      .onConflictDoNothing({ target: [posDaySessions.storeId, posDaySessions.businessDate] })
+      .returning();
+    if (!inserted) {
+      throw new AppError(
+        409,
+        ErrorCode.InvalidState,
+        `The day ${today} is already open (the first sale opens it with no float).`,
+      );
+    }
+    await recordAudit(
+      {
+        actor: retailerActor(input.auth),
+        action: 'pos.day.open',
+        resourceKind: 'pos_day_session',
+        resourceId: inserted.id,
+        after: { businessDate: today, openingFloatPaise: input.body.openingFloatPaise },
+      },
+      { tx },
+    );
+    return inserted;
+  });
+  return ok(shapeSession(row));
 }
 
 export async function dayClose(input: { auth: Auth; body: z.infer<typeof DayCloseBody> }) {
   const storeId = await getStoreId(input.auth.sub);
-  const dayStr = input.body.date ?? new Date().toISOString().slice(0, 10);
-  const session = await db.query.posDaySessions.findFirst({
-    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, dayStr)),
-  });
-  if (!session) throw new AppError(404, ErrorCode.NotFound, `No open day for ${dayStr}.`);
-  if (session.status === 'closed') {
-    throw new AppError(409, ErrorCode.InvalidState, `The day ${dayStr} is already closed.`);
-  }
-  const { start, end } = dayWindow(dayStr);
-  const { collected, refunded } = await cashLegsForDate(storeId, start, end);
-  const expected = session.openingFloatPaise + collected - refunded;
-  const variance = input.body.countedCashPaise - expected;
-  const [row] = await db
-    .update(posDaySessions)
-    .set({
-      status: 'closed',
+  const dayStr = input.body.date ?? istDate(new Date());
+  const session = await findSession(storeId, dayStr);
+  if (!session) throw new AppError(404, ErrorCode.NotFound, `No day to close for ${dayStr}.`);
+  const row = await db.transaction(async (tx) => {
+    const closed = await closeDay(tx, session.id, {
       closedByAccountId: input.auth.sub,
-      closedAt: new Date(),
       countedCashPaise: input.body.countedCashPaise,
-      expectedCashPaise: expected,
-      cashVariancePaise: variance,
       note: input.body.note ?? null,
-    })
-    .where(eq(posDaySessions.id, session.id))
-    .returning();
-  return ok(shapeSession(row!));
+    });
+    await recordAudit(
+      {
+        actor: retailerActor(input.auth),
+        action: 'pos.day.close',
+        resourceKind: 'pos_day_session',
+        resourceId: closed.id,
+        after: {
+          businessDate: dayStr,
+          countedCashPaise: closed.countedCashPaise,
+          expectedCashPaise: closed.expectedCashPaise,
+          cashVariancePaise: closed.cashVariancePaise,
+        },
+      },
+      { tx },
+    );
+    return closed;
+  });
+  return ok(shapeSession(row));
+}
+
+/** A manager takes today back out of "closed" for a late sale or a correction; the reason is audited. */
+export async function dayReopen(input: { auth: Auth; body: z.infer<typeof DayReopenBody> }) {
+  const storeId = await getStoreId(input.auth.sub);
+  const today = istDate(new Date());
+  const session = await findSession(storeId, today);
+  if (!session) throw new AppError(404, ErrorCode.NotFound, `There is no closed day for ${today}.`);
+  const row = await db.transaction(async (tx) => {
+    const reopened = await reopenDay(tx, session.id);
+    await recordAudit(
+      {
+        actor: retailerActor(input.auth),
+        action: 'pos.day.reopen',
+        resourceKind: 'pos_day_session',
+        resourceId: reopened.id,
+        before: {
+          countedCashPaise: session.countedCashPaise,
+          expectedCashPaise: session.expectedCashPaise,
+          cashVariancePaise: session.cashVariancePaise,
+        },
+        note: input.body.reason,
+      },
+      { tx },
+    );
+    return reopened;
+  });
+  return ok(shapeSession(row));
 }
 
 export async function daySummary(input: { auth: Auth; query: z.infer<typeof SummaryQuery> }) {
   const storeId = await getStoreId(input.auth.sub);
-  const dayStr = input.query.date ?? new Date().toISOString().slice(0, 10);
-  const { start, end } = dayWindow(dayStr);
+  const dayStr = input.query.date ?? istDate(new Date());
+  const { start, end } = istDayRange(dayStr);
   const completedWindow = and(
     eq(posSales.storeId, storeId),
     eq(posSales.status, 'completed'),
@@ -696,11 +720,8 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     .groupBy(posSales.cashierAccountId)
     .orderBy(sql`sum(${posSales.payablePaise}) desc`);
 
-  const session = await db.query.posDaySessions.findFirst({
-    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, dayStr)),
-  });
-  const cashCollected = byTenderNet.cash?.collected ?? 0;
-  const cashRefunded = byTenderNet.cash?.refunded ?? 0;
+  const session = await findSession(storeId, dayStr);
+  const drawer = await drawerFigures(session);
 
   return ok({
     date: dayStr,
@@ -735,9 +756,7 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     byCashier,
     // Cash session
     session: session ? shapeSession(session) : null,
-    cashCollectedPaise: cashCollected,
-    cashRefundedPaise: cashRefunded,
-    expectedCashPaise: (session?.openingFloatPaise ?? 0) + cashCollected - cashRefunded,
+    ...drawer,
   });
 }
 
