@@ -32,6 +32,25 @@ CREATE UNIQUE INDEX "gift_cards_issue_key_idx" ON "gift_cards" USING btree ("iss
 -- ── wallet payouts: bank reference, failure reason, one claimable payout per closed account ──────────────────────
 ALTER TABLE "wallet_payouts" ADD COLUMN "utr" text;--> statement-breakpoint
 ALTER TABLE "wallet_payouts" ADD COLUMN "failure_reason" text;--> statement-breakpoint
+-- Repair rows written before these rules, so the constraints below cannot fail on production data.
+-- 1. A payout already marked paid has no bank reference (the column did not exist): mark it LEGACY-<id>, which is
+--    unique and recognisably not a real UTR, and take the creation time as the transfer time.
+UPDATE "wallet_payouts" SET "utr" = 'LEGACY-' || "id", "disbursed_at" = COALESCE("disbursed_at", "created_at")
+  WHERE "status" = 'paid' AND ("utr" IS NULL OR "disbursed_at" IS NULL);--> statement-breakpoint
+-- 2. A payout with nothing in it moves no money and nothing references it yet (the ledger link is new): remove it.
+DELETE FROM "wallet_payouts" WHERE "balance_paise" <= 0;--> statement-breakpoint
+-- 3. A consumer can have one claimable payout. Fold duplicates into the oldest: sum of the balances, latest claim window.
+UPDATE "wallet_payouts" p SET "balance_paise" = d."total", "claim_window_ends_at" = d."latest"
+  FROM (
+    SELECT "consumer_id", MIN("created_at") AS "oldest", SUM("balance_paise") AS "total", MAX("claim_window_ends_at") AS "latest"
+    FROM "wallet_payouts" WHERE "status" = 'pending_claim' GROUP BY "consumer_id" HAVING COUNT(*) > 1
+  ) d
+  WHERE p."consumer_id" = d."consumer_id" AND p."status" = 'pending_claim' AND p."id" = (
+    SELECT "id" FROM "wallet_payouts" WHERE "consumer_id" = d."consumer_id" AND "status" = 'pending_claim' ORDER BY "created_at", "id" LIMIT 1
+  );--> statement-breakpoint
+DELETE FROM "wallet_payouts" p WHERE p."status" = 'pending_claim' AND p."id" <> (
+  SELECT "id" FROM "wallet_payouts" WHERE "consumer_id" = p."consumer_id" AND "status" = 'pending_claim' ORDER BY "created_at", "id" LIMIT 1
+);--> statement-breakpoint
 ALTER TABLE "wallet_payouts" ADD CONSTRAINT "wallet_payouts_balance_positive" CHECK ("wallet_payouts"."balance_paise" > 0);--> statement-breakpoint
 ALTER TABLE "wallet_payouts" ADD CONSTRAINT "wallet_payouts_paid_has_utr" CHECK ("wallet_payouts"."status" <> 'paid' OR ("wallet_payouts"."utr" IS NOT NULL AND "wallet_payouts"."disbursed_at" IS NOT NULL));--> statement-breakpoint
 CREATE UNIQUE INDEX "wallet_payouts_open_consumer_idx" ON "wallet_payouts" USING btree ("consumer_id") WHERE "wallet_payouts"."status" = 'pending_claim';--> statement-breakpoint
