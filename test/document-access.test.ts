@@ -167,3 +167,16 @@ describe('manual issue', () => {
     expect(data(done).alreadyExisted).toBe(true);
   });
 });
+
+describe('the buyer\'s state', () => {
+  it('is a GST state code, not an abbreviation: it decides the tax split and the place of supply', async () => {
+    const world = await createMoneyWorld(app);
+    const post = (stateCode: string) =>
+      app.inject({
+        method: 'POST', url: '/api/v1/consumer/addresses', headers: auth(world.consumerToken),
+        payload: { line1: '1 Road', city: 'Indore', pincode: '452001', stateCode, lat: 22.7, lng: 75.8 },
+      });
+    expect((await post('MH')).statusCode).toBe(422);
+    expect((await post('23')).statusCode).toBe(200);
+  });
+});

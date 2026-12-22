@@ -82,7 +82,7 @@ export async function createAddress(input: { auth: Auth; body: AddressBody }) {
       line2: body.line2 ?? null,
       city: body.city,
       pincode: body.pincode,
-      stateCode: body.stateCode.toUpperCase(),
+      stateCode: body.stateCode,
       lat: body.lat,
       lng: body.lng,
       isDefault: shouldBeDefault,
@@ -111,7 +111,7 @@ export async function patchAddress(input: {
   if (body.line2 !== undefined) updates.line2 = body.line2 ?? null;
   if (body.city !== undefined) updates.city = body.city;
   if (body.pincode !== undefined) updates.pincode = body.pincode;
-  if (body.stateCode !== undefined) updates.stateCode = body.stateCode.toUpperCase();
+  if (body.stateCode !== undefined) updates.stateCode = body.stateCode;
   if (body.lat !== undefined) updates.lat = body.lat;
   if (body.lng !== undefined) updates.lng = body.lng;
 
