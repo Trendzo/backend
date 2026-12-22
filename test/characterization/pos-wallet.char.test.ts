@@ -1,6 +1,7 @@
 /**
  * CHARACTERIZATION TESTS: POS day close and the admin wallet writer (audit POS-P1, LED-F7).
  * Pin today's behaviour, defects included; rewrite deliberately when a phase fixes one.
+ * POS-P1 was fixed in Phase 6: the day session is enforced (see test/pos-day-session.test.ts for the full set).
  */
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -20,8 +21,8 @@ afterAll(async () => {
   await pool.end();
 });
 
-describe('POS-P1: a closed business day does not stop sales', () => {
-  it('a sale rung up AFTER the day is closed completes, and is not part of the closed count', async () => {
+describe('POS-P1: a closed business day stops sales', () => {
+  it('a sale rung up AFTER the day is closed is refused, so the closed count is never stale', async () => {
     const world = await createMoneyWorld(app, { posBilling: true, stock: 50 });
     const open = await app.inject({
       method: 'POST',
@@ -56,13 +57,14 @@ describe('POS-P1: a closed business day does not stop sales', () => {
       },
     });
 
-    expect(sale.statusCode, sale.body).toBe(200); // not rejected
+    expect(sale.statusCode, sale.body).toBe(409);
+    expect(JSON.parse(sale.body).error.code).toBe('pos_day_closed');
     const sessions = await db.select().from(posDaySessions).where(eq(posDaySessions.storeId, world.storeId));
     expect(sessions).toHaveLength(1);
     expect(sessions[0]!.status).toBe('closed');
-    expect(sessions[0]!.expectedCashPaise).toBe(0); // the late cash sale is not in the reconciliation
+    expect(sessions[0]!.expectedCashPaise).toBe(0);
     const sales = await db.select().from(posSales).where(eq(posSales.storeId, world.storeId));
-    expect(sales).toHaveLength(1);
+    expect(sales).toHaveLength(0); // nothing was rung up behind the closed count
   });
 });
 
