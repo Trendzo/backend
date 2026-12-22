@@ -286,24 +286,30 @@ export async function createFlag(input: {
   if (!c) throw new AppError(404, ErrorCode.NotFound, 'Consumer not found');
 
   const id = newId(IdPrefix.ConsumerFlag);
-  const [created] = await db
-    .insert(consumerFlags)
-    .values({
-      id,
-      consumerId: input.id,
-      kind: input.body.kind,
-      reason: input.body.reason,
-      createdByAdminId: input.auth.sub,
-    })
-    .returning();
-  await recordAudit({
-    actor: input.auth,
-    action: 'consumer.flag',
-    resourceKind: 'consumer',
-    resourceId: input.id,
-    after: { flagId: id, kind: input.body.kind, reason: input.body.reason },
-    note: input.body.reason,
-    requestId: input.requestId,
+  const created = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .insert(consumerFlags)
+      .values({
+        id,
+        consumerId: input.id,
+        kind: input.body.kind,
+        reason: input.body.reason,
+        createdByAdminId: input.auth.sub,
+      })
+      .returning();
+    await recordAudit(
+      {
+        actor: input.auth,
+        action: 'consumer.flag',
+        resourceKind: 'consumer',
+        resourceId: input.id,
+        after: { flagId: id, kind: input.body.kind, reason: input.body.reason },
+        note: input.body.reason,
+        requestId: input.requestId,
+      },
+      { tx },
+    );
+    return row;
   });
   await notifyAllAdmins({
     kind: 'compliance',
@@ -330,23 +336,30 @@ export async function resolveFlag(input: {
     throw new AppError(409, ErrorCode.InvalidState, 'Flag already resolved');
   }
   const note = input.body?.note ?? null;
-  const [updated] = await db
-    .update(consumerFlags)
-    .set({
-      resolvedAt: new Date(),
-      resolvedByAdminId: input.auth.sub,
-      resolvedNote: note,
-    })
-    .where(eq(consumerFlags.id, input.flagId))
-    .returning();
-  await recordAudit({
-    actor: input.auth,
-    action: 'consumer.flag_resolved',
-    resourceKind: 'consumer',
-    resourceId: input.id,
-    after: { flagId: input.flagId },
-    note,
-    requestId: input.requestId,
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(consumerFlags)
+      .set({
+        resolvedAt: new Date(),
+        resolvedByAdminId: input.auth.sub,
+        resolvedNote: note,
+      })
+      .where(and(eq(consumerFlags.id, input.flagId), isNull(consumerFlags.resolvedAt)))
+      .returning();
+    if (!row) throw new AppError(409, ErrorCode.InvalidState, 'Flag already resolved');
+    await recordAudit(
+      {
+        actor: input.auth,
+        action: 'consumer.flag_resolved',
+        resourceKind: 'consumer',
+        resourceId: input.id,
+        after: { flagId: input.flagId },
+        note,
+        requestId: input.requestId,
+      },
+      { tx },
+    );
+    return row;
   });
   return ok(updated);
 }
@@ -407,21 +420,26 @@ export async function createConsumer(input: {
   }
   const id = newId(IdPrefix.Consumer);
   const passwordHash = await hashPassword(body.password ?? 'ChangeMe!1');
-  await insertConsumer(db, {
-    id,
-    email: body.email,
-    phone: body.phone,
-    name: body.name,
-    passwordHash,
-    genderPreference: body.genderPreference ?? null,
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: 'consumer.create',
-    resourceKind: 'consumer',
-    resourceId: id,
-    after: { email: body.email, phone: body.phone, name: body.name },
-    requestId: input.requestId,
+  await db.transaction(async (tx) => {
+    await insertConsumer(tx, {
+      id,
+      email: body.email,
+      phone: body.phone,
+      name: body.name,
+      passwordHash,
+      genderPreference: body.genderPreference ?? null,
+    });
+    await recordAudit(
+      {
+        actor: input.auth,
+        action: 'consumer.create',
+        resourceKind: 'consumer',
+        resourceId: id,
+        after: { email: body.email, phone: body.phone, name: body.name },
+        requestId: input.requestId,
+      },
+      { tx },
+    );
   });
   return ok({ id, email: body.email, phone: body.phone, name: body.name });
 }

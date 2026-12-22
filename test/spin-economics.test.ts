@@ -11,7 +11,7 @@ import { consumers, loyaltyTransactions, spinPlays, spinWheelSegments, spinWheel
 import { signAccessToken } from '@/shared/auth/jwt.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { sweepExpiredSpinPlays } from '@/shared/spin/issue-prize.js';
-import { auth, raceAll } from './helpers/money-kit.js';
+import { auth, createMoneyWorld, raceAll } from './helpers/money-kit.js';
 
 let app: ReturnType<typeof buildApp>;
 beforeAll(async () => {
@@ -127,6 +127,21 @@ describe('the account holds the limits, not the device', () => {
     expect(claimed).toHaveLength(1);
     const pts = await db.select().from(loyaltyTransactions).where(eq(loyaltyTransactions.consumerId, c.id));
     expect(pts).toHaveLength(1);
+  });
+});
+
+describe('the slices of a wheel that has been spun', () => {
+  it('cannot be replaced, so a pending win keeps its slice, its points and its reserved prize', async () => {
+    const { wheelId } = await liveWheel({ points: 50 });
+    expect((await play(device())).statusCode).toBe(200);
+    const admin = (await createMoneyWorld(app)).adminToken;
+    const res = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/admin/spin-wheels/${wheelId}/segments`,
+      headers: auth(admin),
+      payload: { segments: [{ label: 'A', weightBp: 5000, rewardKind: 'none' }, { label: 'B', weightBp: 5000, rewardKind: 'none' }] },
+    });
+    expect(res.statusCode).toBe(409);
   });
 });
 

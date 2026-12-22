@@ -17,6 +17,7 @@
 import { assertOnlineSellingAllowed } from '@/shared/stores/online-selling.js';
 import { readTcsRateBp } from '@/shared/money/tcs.js';
 import { and, eq, inArray, sql } from 'drizzle-orm';
+import { loyaltyStanding } from '@/shared/loyalty/tier.js';
 import type { db as Db } from '@/db/client.js';
 import {
   addresses,
@@ -164,7 +165,6 @@ export async function resolveExplicitPromotions(
     couponCode?: string | undefined;
     voucherCode?: string | undefined;
     storeIdsInCart: string[];
-    consumerLoyaltyBalance: number;
     now?: Date | undefined;
   },
 ): Promise<{
@@ -174,7 +174,7 @@ export async function resolveExplicitPromotions(
   voucherCodeId?: string;
   voucherCodePromotionId?: string;
 }> {
-  const { consumer, isGuest, consumerLoyaltyBalance } = args;
+  const { consumer, isGuest } = args;
   const rejectedCodes: RejectedCode[] = [];
   const promoIds = new Set<string>();
   const explicitCodeByPromoId = new Map<string, { code: string; kind: 'coupon' | 'voucher' }>();
@@ -276,23 +276,9 @@ export async function resolveExplicitPromotions(
     }
   }
 
-  // G4: loyaltyTierFilter — derive consumer tier (guest = bronze).
+  // G4: loyaltyTierFilter. The consumer's tier is the one definition (lifetime points earned), a guest is bronze.
   if (enginePromos.some((p) => p.scope?.loyaltyTierFilter?.length)) {
-    const tierCfg = await database.query.platformConfig.findMany({
-      where: inArray(platformConfig.key, [
-        'loyalty_tier_silver_min',
-        'loyalty_tier_gold_min',
-        'loyalty_tier_platinum_min',
-      ]),
-    });
-    const silver = (tierCfg.find((c) => c.key === 'loyalty_tier_silver_min')?.value as number | undefined) ?? 500;
-    const gold   = (tierCfg.find((c) => c.key === 'loyalty_tier_gold_min')?.value   as number | undefined) ?? 2000;
-    const plat   = (tierCfg.find((c) => c.key === 'loyalty_tier_platinum_min')?.value as number | undefined) ?? 5000;
-    const consumerTier: 'bronze' | 'silver' | 'gold' | 'platinum' =
-      consumerLoyaltyBalance >= plat ? 'platinum'
-        : consumerLoyaltyBalance >= gold ? 'gold'
-        : consumerLoyaltyBalance >= silver ? 'silver'
-        : 'bronze';
+    const consumerTier = consumer ? (await loyaltyStanding(database, consumer.id)).tier : 'bronze';
     for (let i = enginePromos.length - 1; i >= 0; i--) {
       const filter = enginePromos[i]!.scope?.loyaltyTierFilter;
       if (filter?.length && !filter.includes(consumerTier)) {
@@ -529,7 +515,6 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
         ...(input.couponCode !== undefined && { couponCode: input.couponCode }),
         ...(input.voucherCode !== undefined && { voucherCode: input.voucherCode }),
         storeIdsInCart: [store.id],
-        consumerLoyaltyBalance,
       });
   const enginePromos = resolved.enginePromos;
   const rejectedCodes = resolved.rejectedCodes;

@@ -130,7 +130,6 @@ export async function computeCartQuote(
     ...(input.couponCode !== undefined && { couponCode: input.couponCode }),
     ...(input.voucherCode !== undefined && { voucherCode: input.voucherCode }),
     storeIdsInCart: storeIds,
-    consumerLoyaltyBalance,
   });
 
   const clubbingRows = await database.query.clubbingMatrixEntries.findMany();

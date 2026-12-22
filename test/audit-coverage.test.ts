@@ -38,6 +38,9 @@ const MONEY_CONTROLLERS = [
   'issues/issues',
   'money-approvals/money-approvals',
   'order-money-repair/order-money-repair',
+  // Phase 7: the cash desk (reimbursement, deposits, suspension) and gift-card issue.
+  'drivers/drivers',
+  'consumers/consumers',
 ];
 
 /** Not yet on `recordAudit(..., { tx })`. Value = the plan phase that rewrites it. */
