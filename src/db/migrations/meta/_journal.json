@@ -911,6 +911,13 @@
       "when": 1794650513000,
       "tag": "0128_drop_password_reset_tokens",
       "breakpoints": true
+    },
+    {
+      "idx": 130,
+      "version": "7",
+      "when": 1794650519000,
+      "tag": "0129_finance_invariant_runs",
+      "breakpoints": true
     }
   ]
 }

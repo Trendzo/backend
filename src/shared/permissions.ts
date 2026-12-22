@@ -105,6 +105,8 @@ export const ADMIN_ACTIONS = [
   // Maker-checker: see pending money approvals / approve or reject another admin's request.
   'money_approvals.view',
   'money_approvals.decide',
+  // Finance health: the invariant checker's results, and running it now (read-only on the money tables).
+  'finance_health.view',
   // Misc admin
   'community.moderate',
   'consumers.view',
@@ -230,6 +232,7 @@ const ADMIN_READ_ONLY: AdminAction[] = [
   'clubbing.view',
   'loyalty.view',
   'payouts.view',
+  'finance_health.view',
   'consumers.view',
   'audit_log.view',
   'reports.view',

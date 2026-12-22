@@ -40,7 +40,7 @@ export async function readSettlementRules(exec: Executor): Promise<SettlementRul
 }
 
 /** The instant before which delivered orders are never paid automatically. Fails closed. */
-export async function readSettlementCutover(exec: Executor): Promise<Date> {
+export async function readSettlementCutover(exec: Pick<Executor, 'select'>): Promise<Date> {
   const [row] = await exec
     .select({ value: platformConfig.value })
     .from(platformConfig)
@@ -57,6 +57,24 @@ export async function readSettlementCutover(exec: Executor): Promise<Date> {
   return at;
 }
 
+/**
+ * THE payable predicate: closed by `cutoff`, delivered at/after the cut-over, claimed by no payout. A payout
+ * run and the finance invariant checker (an order that stays payable long after it closed is an order nobody
+ * paid) both read it, so "payable" has one definition.
+ */
+export function payableOrdersWhere(
+  exec: Pick<Executor, 'select'>,
+  input: { cutoff: Date; cutover: Date },
+) {
+  return and(
+    eq(orders.status, 'closed'),
+    isNotNull(orders.closedAt),
+    lte(orders.closedAt, input.cutoff),
+    sql`${orders.deliveredAt} >= ${input.cutover}`,
+    notExists(exec.select({ one: sql`1` }).from(payoutOrders).where(eq(payoutOrders.orderId, orders.id))),
+  );
+}
+
 /** Ids of the orders a payout for `storeId` may take now, oldest closed first. */
 export async function findPayableOrderIds(
   exec: Executor,
@@ -65,18 +83,7 @@ export async function findPayableOrderIds(
   const rows = await exec
     .select({ id: orders.id })
     .from(orders)
-    .where(
-      and(
-        eq(orders.storeId, input.storeId),
-        eq(orders.status, 'closed'),
-        isNotNull(orders.closedAt),
-        lte(orders.closedAt, input.cutoff),
-        sql`${orders.deliveredAt} >= ${input.cutover}`,
-        notExists(
-          exec.select({ one: sql`1` }).from(payoutOrders).where(eq(payoutOrders.orderId, orders.id)),
-        ),
-      ),
-    )
+    .where(and(eq(orders.storeId, input.storeId), payableOrdersWhere(exec, input)))
     .orderBy(orders.closedAt, orders.id);
   return rows.map((r) => r.id);
 }

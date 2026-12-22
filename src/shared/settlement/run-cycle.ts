@@ -55,7 +55,7 @@ export type RunCycleResult = {
 };
 
 /** A suspended store is not paid until the suspension is lifted; guest/onboarding stores have no real money. */
-const PAYABLE_STORE_STATUSES: readonly (typeof retailerStores.$inferSelect.status)[] = ['active', 'paused', 'terminated'];
+export const PAYABLE_STORE_STATUSES: readonly (typeof retailerStores.$inferSelect.status)[] = ['active', 'paused', 'terminated'];
 
 /** Payout statuses that no longer hold their cycle slot or their claimed orders hostage. */
 const SLOT_FREE_STATUSES = ['failed', 'superseded', 'cancelled'] as const;

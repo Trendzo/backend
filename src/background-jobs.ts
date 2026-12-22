@@ -24,6 +24,7 @@ import { sweepClosedWallets } from './shared/wallet/closure.js';
 import { registerMoneyJobHandlers } from './shared/jobs/handlers.js';
 import { runDueJobs } from './shared/jobs/outbox.js';
 import { reconcileRecentDays } from './shared/payments/reconcile-window.js';
+import { recordInvariantRun } from './shared/invariants/run.js';
 import { syncInFlightRefunds } from './shared/refunds/sync-in-flight.js';
 
 const ACCEPTANCE_SWEEP_INTERVAL_MS = 60_000;
@@ -46,6 +47,8 @@ const SPIN_EXPIRY_SWEEP_INTERVAL_MS = 10 * 60_000;
 // Reconciliation looks at COMPLETED IST days and is idempotent per day, so hourly just means a
 // day that failed (gateway down) is retried soon after, and a finished day costs one cheap query.
 const PAYMENT_RECON_INTERVAL_MS = 60 * 60_000;
+/** The finance invariants are read-only sums over the money tables; hourly keeps a violation from sitting unseen for a day. */
+const FINANCE_INVARIANTS_INTERVAL_MS = 60 * 60_000;
 
 type JobLogger = Pick<FastifyBaseLogger, 'info' | 'error'>;
 
@@ -111,6 +114,9 @@ export function startBackgroundJobs(
     }),
     every('payment-reconciliation', PAYMENT_RECON_INTERVAL_MS, () => reconcileRecentDays(db), (r) => {
       if (r.created + r.failed > 0) log.info(r, 'payment-reconciliation');
+    }),
+    every('finance-invariants', FINANCE_INVARIANTS_INTERVAL_MS, () => recordInvariantRun({ trigger: 'schedule', alert: true }), (r) => {
+      if (r.gatedViolations + r.erroredChecks > 0) log.info({ gated: r.gatedViolations, errored: r.erroredChecks }, 'finance-invariants');
     }),
     every('guest-sweep', GUEST_SWEEP_INTERVAL_MS, () => sweepGuestWorkspaces(db), (r) => {
       if (r.workspaces > 0) log.info(r, 'guest-sweep');
