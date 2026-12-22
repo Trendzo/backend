@@ -42,6 +42,14 @@ export function drawerKick(pin: 0 | 1): Buffer {
 
 // ───────────────────────── text layout helpers ─────────────────────────
 
+/**
+ * Text bound for a printer is printable ASCII only. Names, notes and header text are typed by people and a raw ESC/GS
+ * byte in them would be read by the printer as a command (drawer kick, reset, cut); anything else becomes `?`.
+ */
+export function printable(s: string): string {
+  return s.replace(/[^\x20-\x7e]/g, '?');
+}
+
 /** Two-column line: `left` flush-left, `right` flush-right, padded to `width`. Truncates left. */
 function twoCol(left: string, right: string, width: number): string {
   const space = width - right.length;
@@ -218,7 +226,7 @@ export function renderReceiptEscPos(r: PosReceipt, opts: EscPosOptions = {}): Bu
   const w = r.charsPerLine;
   const parts: number[] = [];
   const push = (bytes: readonly number[]) => parts.push(...bytes);
-  const line = (s = '') => push([...Buffer.from(`${s}\n`, 'ascii')]);
+  const line = (s = '') => push([...Buffer.from(`${printable(s)}\n`, 'ascii')]);
   const rule = '-'.repeat(w);
 
   const copies = Math.max(1, opts.copies ?? 1);

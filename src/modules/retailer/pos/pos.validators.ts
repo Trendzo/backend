@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isLanPrinterHost, isPrinterPort } from '@/shared/pos/printer-host.js';
 import { isCalendarDate } from '@/shared/time/ist.js';
 import { normalizeCounterPhone } from '@/shared/validation/common.js';
 import { GstinValueSchema } from '@/shared/validation/gstin.js';
@@ -181,8 +182,12 @@ export const IdParam = z.object({ id: z.string().min(1) });
 export const PrinterConfigBody = z.object({
   enabled: z.boolean().optional(),
   connection: z.enum(['network', 'client', 'browser']).optional(),
-  host: z.string().max(255).nullish(),
-  port: z.number().int().min(1).max(65535).optional(),
+  host: z
+    .string()
+    .max(45)
+    .refine(isLanPrinterHost, 'Printer address must be a LAN IPv4 address (192.168.x.x)')
+    .nullish(),
+  port: z.number().int().refine(isPrinterPort, 'Printer port must be 9100-9109').optional(),
   paperWidth: z.union([z.literal(58), z.literal(80)]).optional(),
   charsPerLine: z.number().int().min(24).max(64).optional(),
   copies: z.number().int().min(1).max(5).optional(),
@@ -195,6 +200,9 @@ export const PrinterConfigBody = z.object({
   cashDrawerPin: z.union([z.literal(0), z.literal(1)]).optional(),
   cashDrawerOnlyOnCash: z.boolean().optional(),
   cashDrawerOnSale: z.boolean().optional(),
+}).refine((b) => b.connection !== 'network' || Boolean(b.host), {
+  message: 'A network printer needs its address',
+  path: ['host'],
 });
 
 /** ?format= for the reprint endpoint. `pdf` returns the stored GST-invoice URL. */

@@ -31,6 +31,7 @@ import { recordUndelivered } from '@/shared/orders/undelivered.js';
 import { type OrderStatus, transitionsFrom } from '@/shared/orders/state-machine.js';
 import { closeDoor, extendDoor, openDoor } from '@/shared/orders/door-visit.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
+import { escapeLike } from '@/shared/db/like.js';
 import type {
   DoorCloseBody,
   DoorExtendBody,
@@ -84,11 +85,6 @@ async function loadOwnedOrder(orderId: string, storeId: string) {
 }
 
 const ACTIVE_STATUSES: OrderStatus[] = ['pending', 'routing', 'accepted', 'packed', 'picked_up'];
-
-/** Escape LIKE wildcards so user input is matched literally. */
-function escapeLike(s: string): string {
-  return s.replace(/[\\%_]/g, (c) => `\\${c}`);
-}
 
 /**
  * Free-text order search: id PREFIX (with or without the `ord_` tag), consumer name

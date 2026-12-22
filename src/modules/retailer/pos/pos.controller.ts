@@ -1,5 +1,8 @@
 import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { recordAudit } from '@/shared/audit.js';
+import { escapeLike } from '@/shared/db/like.js';
+import { sum } from '@/shared/db/sum.js';
+import { SCAN_TICKET_TTL_SECONDS, signScanTicket } from '@/shared/pos/scan-ticket.js';
 import { isAllowed } from '@/shared/permissions.js';
 import { closeDay, reopenDay, sessionCash } from '@/shared/pos/day-session.js';
 import { istDate, istDayRange } from '@/shared/time/ist.js';
@@ -10,6 +13,7 @@ import {
   invoices,
   posDaySessions,
   posPayments,
+  posReturnLines,
   posSaleItems,
   posSales,
   productListings,
@@ -107,7 +111,7 @@ export async function lookup(input: { auth: Auth; query: z.infer<typeof LookupQu
     where: and(
       eq(productListings.storeId, storeId),
       eq(productListings.status, 'active'),
-      ilike(productListings.name, `%${q}%`),
+      ilike(productListings.name, `%${escapeLike(q)}%`),
     ),
     with: { variants: true, brand: true },
     limit: 20,
@@ -191,6 +195,11 @@ export async function resolveScan(input: { auth: Auth; query: z.infer<typeof Res
   const row = await resolveVariantRow(storeId, input.query.code);
   if (!row) throw new AppError(404, ErrorCode.NotFound, 'No product for that code');
   return ok({ row });
+}
+
+/** A 60-second ticket that opens the register's scan stream (see shared/pos/scan-ticket.ts). */
+export async function scanStreamTicket(input: { auth: Auth }) {
+  return ok({ ticket: signScanTicket(input.auth.sub), expiresInSeconds: SCAN_TICKET_TTL_SECONDS });
 }
 
 export async function listRegisters(input: { auth: Auth }) {
@@ -338,7 +347,7 @@ export async function listSales(input: { auth: Auth; query: z.infer<typeof ListS
     const inv = await db
       .select({ posSaleId: invoices.posSaleId })
       .from(invoices)
-      .where(and(eq(invoices.storeId, storeId), ilike(invoices.invoiceNumber, `%${query.q}%`)));
+      .where(and(eq(invoices.storeId, storeId), ilike(invoices.invoiceNumber, `%${escapeLike(query.q)}%`)));
     saleIdsFromInvoice = inv.map((r) => r.posSaleId).filter((x): x is string => Boolean(x));
     if (saleIdsFromInvoice.length === 0) return ok({ rows: [], total: 0 });
     filters.push(inArray(posSales.id, saleIdsFromInvoice));
@@ -420,9 +429,10 @@ export async function listHeld(input: { auth: Auth }) {
  */
 export async function discardHeld(input: { auth: Auth; id: string }) {
   const storeId = await getStoreId(input.auth.sub);
+  const manager = await isManager(input.auth.sub);
   return await db.transaction(async (tx) => {
     const [sale] = await tx
-      .select({ id: posSales.id, status: posSales.status })
+      .select({ id: posSales.id, status: posSales.status, cashierAccountId: posSales.cashierAccountId })
       .from(posSales)
       .where(and(eq(posSales.id, input.id), eq(posSales.storeId, storeId)))
       .for('update');
@@ -434,8 +444,22 @@ export async function discardHeld(input: { auth: Auth; id: string }) {
         `Only a held bill can be discarded (this sale is ${sale.status})`,
       );
     }
+    // A parked bill is its cashier's: another till hand may not bin it, a manager may.
+    if (sale.cashierAccountId !== input.auth.sub && !manager) {
+      throw AppError.forbidden('Only the cashier who parked this bill, or a manager, can discard it');
+    }
     await tx.delete(posSaleItems).where(eq(posSaleItems.saleId, sale.id));
     await tx.delete(posSales).where(eq(posSales.id, sale.id));
+    await recordAudit(
+      {
+        actor: { kind: 'retailer', sub: input.auth.sub },
+        action: 'pos.held.discard',
+        resourceKind: 'pos_sale',
+        resourceId: sale.id,
+        after: { parkedBy: sale.cashierAccountId },
+      },
+      { tx },
+    );
     return ok({ id: sale.id, discarded: true });
   });
 }
@@ -444,7 +468,7 @@ export async function listCustomers(input: { auth: Auth; query: z.infer<typeof C
   const storeId = await getStoreId(input.auth.sub);
   const rows = await db.query.posCustomers.findMany({
     where: (c, { and: a, eq: e, ilike: il }) =>
-      a(e(c.storeId, storeId), il(c.phone, `%${input.query.phone}%`)),
+      a(e(c.storeId, storeId), il(c.phone, `%${escapeLike(input.query.phone)}%`)),
     limit: 10,
   });
   return ok(rows);
@@ -650,7 +674,7 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
           .select({
             method: posPayments.method,
             direction: posPayments.direction,
-            total: sql<number>`coalesce(sum(${posPayments.amountPaise}),0)::int`,
+            total: sum(posPayments.amountPaise),
           })
           .from(posPayments)
           .where(inArray(posPayments.saleId, saleIds))
@@ -683,8 +707,10 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     (s, r) => s + r.items.reduce((a, i) => a + i.qty, 0),
     0,
   );
+  // Returns and exchanges are stored signed (a return is negative, an exchange its net), so what the day took is the
+  // plain sum of what every completed row says it was worth: refunds are already in it, not to be taken off again.
   const positiveGross = saleRows.reduce((s, r) => s + r.payablePaise, 0);
-  const grossPayablePaise = sales.reduce((s, r) => s + r.payablePaise, 0);
+  const netSalesPaise = sales.reduce((s, r) => s + r.payablePaise, 0);
 
   const voided = await db.query.posSales.findMany({
     where: and(
@@ -701,7 +727,7 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     .select({
       hour: sql<number>`extract(hour from ${posSales.completedAt} at time zone 'Asia/Kolkata')::int`,
       salesCount: sql<number>`count(*)::int`,
-      revenuePaise: sql<number>`coalesce(sum(${posSales.payablePaise}),0)::int`,
+      revenuePaise: sum(posSales.payablePaise),
     })
     .from(posSales)
     .where(and(completedWindow, isNull(posSales.originalSaleId)))
@@ -711,27 +737,50 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     return { hour: h, salesCount: r?.salesCount ?? 0, revenuePaise: r?.revenuePaise ?? 0 };
   });
 
-  const topProducts =
-    saleIds.length === 0
-      ? []
-      : await db
-          .select({
-            name: sql<string>`max(${posSaleItems.listingNameSnap})`,
-            qty: sql<number>`coalesce(sum(${posSaleItems.qty}),0)::int`,
-            revenuePaise: sql<number>`coalesce(sum(${posSaleItems.netLinePaise}),0)::int`,
-          })
-          .from(posSaleItems)
-          .where(inArray(posSaleItems.saleId, saleIds))
-          .groupBy(posSaleItems.listingId)
-          .orderBy(sql`sum(${posSaleItems.qty}) desc`)
-          .limit(8);
+  // Units sold less units taken back, and what was paid for them less what was refunded: a product returned in full
+  // does not rank as a best seller.
+  const soldByListing = saleIds.length === 0
+    ? []
+    : await db
+        .select({
+          listingId: posSaleItems.listingId,
+          name: sql<string>`max(${posSaleItems.listingNameSnap})`,
+          qty: sum(posSaleItems.qty),
+          revenuePaise: sum(posSaleItems.linePayablePaise),
+        })
+        .from(posSaleItems)
+        .where(inArray(posSaleItems.saleId, saleIds))
+        .groupBy(posSaleItems.listingId);
+  const reversalIds = sales.filter((s) => s.originalSaleId).map((s) => s.id);
+  const takenBack = reversalIds.length === 0
+    ? []
+    : await db
+        .select({
+          listingId: posSaleItems.listingId,
+          qty: sum(posReturnLines.qty),
+          refundPaise: sum(posReturnLines.refundPaise),
+        })
+        .from(posReturnLines)
+        .innerJoin(posSaleItems, eq(posSaleItems.id, posReturnLines.originalSaleItemId))
+        .where(inArray(posReturnLines.returnSaleId, reversalIds))
+        .groupBy(posSaleItems.listingId);
+  const backBy = new Map(takenBack.map((r) => [r.listingId, r]));
+  const topProducts = soldByListing
+    .map((r) => ({
+      name: r.name,
+      qty: r.qty - (backBy.get(r.listingId)?.qty ?? 0),
+      revenuePaise: r.revenuePaise - (backBy.get(r.listingId)?.refundPaise ?? 0),
+    }))
+    .filter((p) => p.qty > 0)
+    .sort((x, y) => y.qty - x.qty)
+    .slice(0, 8);
 
   const byCashier = await db
     .select({
       cashierId: posSales.cashierAccountId,
       name: sql<string>`max(${retailerAccounts.legalName})`,
       saleCount: sql<number>`count(*)::int`,
-      revenuePaise: sql<number>`coalesce(sum(${posSales.payablePaise}),0)::int`,
+      revenuePaise: sum(posSales.payablePaise),
     })
     .from(posSales)
     .leftJoin(retailerAccounts, eq(retailerAccounts.id, posSales.cashierAccountId))
@@ -751,8 +800,8 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     voidedPaise: voided.reduce((s, r) => s + r.payablePaise, 0),
     itemCount: itemsSold,
     // Finance
-    grossPayablePaise,
-    netSalesPaise: grossPayablePaise - refundTotal,
+    grossPayablePaise: positiveGross,
+    netSalesPaise,
     taxableValuePaise: sales.reduce((s, r) => s + r.taxableValuePaise, 0),
     taxPaise: sales.reduce((s, r) => s + r.taxPaise, 0),
     cgstPaise: sales.reduce((s, r) => s + r.cgstPaise, 0),
@@ -818,6 +867,13 @@ export async function putPrinter(input: { auth: Auth; body: z.infer<typeof Print
     .insert(posPrinterConfigs)
     .values({ storeId, ...patch })
     .onConflictDoUpdate({ target: posPrinterConfigs.storeId, set: patch });
+  await recordAudit({
+    actor: { kind: 'retailer', sub: input.auth.sub },
+    action: 'pos.printer.config',
+    resourceKind: 'store',
+    resourceId: storeId,
+    after: { connection: b.connection, host: b.host, port: b.port, enabled: b.enabled },
+  });
 
   return ok(await getPrinterConfig(db, storeId));
 }
@@ -881,6 +937,13 @@ export async function openDrawer(input: { auth: Auth }) {
   if (!config.enabled || !config.cashDrawerEnabled) {
     throw new AppError(409, ErrorCode.InvalidState, 'Cash drawer is not enabled for this store');
   }
+  // A drawer opened with no sale is how cash leaves unseen, so every no-sale open leaves a trail.
+  await recordAudit({
+    actor: { kind: 'retailer', sub: input.auth.sub },
+    action: 'pos.drawer.open',
+    resourceKind: 'store',
+    resourceId: storeId,
+  });
   if (config.connection === 'network') {
     return ok(await openDrawerOnNetwork(config));
   }

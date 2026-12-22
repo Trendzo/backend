@@ -8,7 +8,7 @@
  */
 import { eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
-import { posSales, retailerAccounts, retailerStores } from '@/db/schema/index.js';
+import { posReturnLines, posSaleItems, posSales, retailerAccounts, retailerStores } from '@/db/schema/index.js';
 import {
   renderReceiptEscPos,
   renderReceiptText,
@@ -27,6 +27,29 @@ const IST = new Intl.DateTimeFormat('en-IN', {
   minute: '2-digit',
   hour12: true,
 });
+
+/** The lines a return took back, named from the sale lines they came off, at what was refunded for them. */
+async function returnedLines(database: typeof Db, returnSaleId: string) {
+  const rows = await database
+    .select({
+      name: posSaleItems.listingNameSnap,
+      attrs: posSaleItems.attributesLabelSnap,
+      unit: posSaleItems.unitMrpPaise,
+      rate: posSaleItems.gstRateBp,
+      qty: posReturnLines.qty,
+      refund: posReturnLines.refundPaise,
+    })
+    .from(posReturnLines)
+    .innerJoin(posSaleItems, eq(posSaleItems.id, posReturnLines.originalSaleItemId))
+    .where(eq(posReturnLines.returnSaleId, returnSaleId));
+  return rows.map((r) => ({
+    name: `${r.name} (${r.attrs})`,
+    qty: r.qty,
+    unitPaise: r.unit,
+    gstRateBp: r.rate,
+    lineTotalPaise: r.refund,
+  }));
+}
 
 /**
  * Load a completed/voided sale and shape it into the renderer's `PosReceipt` contract. Returns
@@ -54,15 +77,18 @@ export async function assembleReceipt(
     }),
   ]);
 
-  const isReturn = Boolean(sale.originalSaleId);
-  const title = isReturn
+  // Only a pure return (money back, nothing sold) is a credit note; an exchange sold something, so it carries its own
+  // invoice. A voided sale keeps its own document but says so on its face.
+  const isReturn = Boolean(sale.originalSaleId) && sale.items.length === 0;
+  const kind = isReturn
     ? 'CREDIT NOTE'
     : store?.gstScheme === 'composition'
       ? 'BILL OF SUPPLY'
       : 'TAX INVOICE';
+  const title = sale.status === 'voided' ? `VOID: ${kind}` : kind;
 
-  // Sales collect ('collect'); returns refund ('refund'). Show whichever leg this sale carries.
-  const direction = isReturn ? 'refund' : 'collect';
+  // The legs this document moved: a sale collects, a return refunds, an exchange does whichever the net needed.
+  const direction = isReturn || sale.payablePaise < 0 ? 'refund' : 'collect';
   const tenders: PosReceiptTender[] = sale.payments
     .filter((p) => p.direction === direction)
     .map((p) => ({
@@ -85,13 +111,15 @@ export async function assembleReceipt(
     customerName: sale.customerNameSnap,
     customerPhone: sale.customerPhoneSnap,
     customerGstin: sale.customerGstinSnap,
-    lines: sale.items.map((it) => ({
-      name: `${it.listingNameSnap} (${it.attributesLabelSnap})`,
-      qty: it.qty,
-      unitPaise: it.unitMrpPaise,
-      gstRateBp: it.gstRateBp,
-      lineTotalPaise: it.netLinePaise,
-    })),
+    lines: isReturn
+      ? await returnedLines(database, sale.id)
+      : sale.items.map((it) => ({
+          name: `${it.listingNameSnap} (${it.attributesLabelSnap})`,
+          qty: it.qty,
+          unitPaise: it.unitMrpPaise,
+          gstRateBp: it.gstRateBp,
+          lineTotalPaise: it.netLinePaise,
+        })),
     itemsGrossPaise: sale.itemsGrossPaise,
     discountPaise: sale.lineDiscountPaise + sale.billDiscountPaise,
     taxableValuePaise: sale.taxableValuePaise,
