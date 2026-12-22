@@ -19,7 +19,5 @@ export const OptionalReasonBody = z.preprocess(
   z.object({ reason: z.string().trim().max(500).optional() }),
 );
 
-export const ResetPasswordBody = z.preprocess(
-  (v) => (v == null ? {} : v),
-  z.object({ newPassword: PasswordSchema.optional() }),
-);
+/** A reset takes no input: the server makes the password. An admin never chooses what someone else signs in with. */
+export const ResetPasswordBody = z.preprocess((v) => (v == null ? {} : v), z.object({}).strict());

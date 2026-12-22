@@ -97,7 +97,6 @@ const adminStaffMgmtRoutes: FastifyPluginAsyncZod = async (app) => {
         auth: getAuth(req),
         retailerId: req.params.retailerId,
         accountId: req.params.accountId,
-        body: req.body,
         requestId: req.id,
       }),
   );

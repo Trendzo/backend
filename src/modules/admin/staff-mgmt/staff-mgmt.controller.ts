@@ -16,7 +16,6 @@ import type {
   ChangeRoleBody,
   CreateStaffBody,
   OptionalReasonBody,
-  ResetPasswordBody,
 } from './staff-mgmt.validators.js';
 
 type Auth = AccessTokenPayload;
@@ -218,7 +217,6 @@ export async function resetPassword(input: {
   auth: Auth;
   retailerId: string;
   accountId: string;
-  body: z.infer<typeof ResetPasswordBody>;
   requestId: string;
 }) {
   const retailer = await loadRetailerOr404(input.retailerId);
@@ -229,10 +227,8 @@ export async function resetPassword(input: {
     ),
   });
   if (!target) throw new AppError(404, ErrorCode.NotFound, 'Staff account not found');
-  const body = input.body as { newPassword?: string };
-  const generated = body.newPassword ? null : generateTempPassword();
-  const finalPassword = body.newPassword ?? generated!;
-  const passwordHash = await hashPassword(finalPassword);
+  const tempPassword = generateTempPassword();
+  const passwordHash = await hashPassword(tempPassword);
   await db
     .update(retailerAccounts)
     .set({ passwordHash })
@@ -255,6 +251,7 @@ export async function resetPassword(input: {
   return ok({
     id: target.id,
     passwordReset: true,
-    ...(generated && { tempPassword: generated }),
+    // Shown once; it is not stored or logged anywhere in the clear.
+    tempPassword,
   });
 }

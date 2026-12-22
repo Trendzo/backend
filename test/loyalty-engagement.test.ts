@@ -6,7 +6,7 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
-import { auditLog, consumerLoyalty, consumers, dailyRewardClaims, loyaltyTransactions, platformConfig } from '@/db/schema/index.js';
+import { auditLog, consumerLoyalty, consumers, dailyRewardClaims, loyaltyTransactions, orders, platformConfig, promotions } from '@/db/schema/index.js';
 import { signAccessToken } from '@/shared/auth/jwt.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
@@ -67,6 +67,46 @@ describe('the loyalty tier', () => {
     expect(body(res).data).toMatchObject({ tier: 'gold', balancePoints: 100, lifetimeEarned: 2500 });
     expect(await consumerIdsInTier(db, 'gold')).toContain(w.consumerId);
     expect(await consumerIdsInTier(db, 'bronze')).not.toContain(w.consumerId);
+  });
+});
+
+describe('a tier-gated coupon follows the same tier', () => {
+  async function goldOnlyCoupon() {
+    const id = newId(IdPrefix.Promotion);
+    const name = `GOLD${Date.now().toString(36).toUpperCase()}${++seq}`;
+    await db.insert(promotions).values({
+      id, name, mechanism: 'coupon', discountType: 'flat_amount', issuerType: 'admin', appliedTo: 'coupon',
+      scope: { loyaltyTierFilter: ['gold'] }, config: { amountPaise: 5_000 }, perConsumerLimit: null, status: 'active',
+      validFrom: new Date(Date.now() - 86_400_000), validUntil: new Date(Date.now() + 86_400_000),
+    });
+    return name;
+  }
+  const checkout = (w: Awaited<ReturnType<typeof createMoneyWorld>>, couponCode: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/v1/consumer/checkout',
+      headers: auth(w.consumerToken),
+      payload: {
+        storeId: w.storeId, items: [{ variantId: w.variantId, qty: 1 }], deliveryMethod: 'standard', paymentMethod: 'cod',
+        addressId: w.addressId, couponCode, idempotencyKey: `tier-${w.consumerId}`,
+      },
+    });
+  const couponPaiseOf = async (consumerId: string) =>
+    (await db.select({ c: orders.couponPaise }).from(orders).where(eq(orders.consumerId, consumerId))).map((o) => o.c);
+
+  it('applies to someone who earned gold even though they spent the balance down', async () => {
+    const w = await createMoneyWorld(app, { stock: 20 });
+    await give(w.consumerId, 2500, 'bonus', `t:${w.consumerId}:b`);
+    await give(w.consumerId, -2450, 'redeem', `t:${w.consumerId}:r`);
+    expect((await checkout(w, await goldOnlyCoupon())).statusCode).toBe(200);
+    expect((await couponPaiseOf(w.consumerId)).some((c) => c > 0)).toBe(true);
+  });
+
+  it('does not apply to someone with a large balance that was never earned', async () => {
+    const w = await createMoneyWorld(app, { stock: 20 });
+    await give(w.consumerId, 9000, 'adjustment', `t:${w.consumerId}:adj`);
+    await checkout(w, await goldOnlyCoupon());
+    expect((await couponPaiseOf(w.consumerId)).some((c) => c > 0)).toBe(false);
   });
 });
 
@@ -185,6 +225,17 @@ describe('passwords', () => {
       const res = await app.inject({ method: 'POST', url, payload: { kind: 'admin', email: 'a@b.co' } });
       expect(res.statusCode).toBe(404);
     }
+  });
+
+  it('an admin cannot choose the password of a retailer staff account', async () => {
+    const w = await createMoneyWorld(app);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/retailers/ret_x/staff/acc_x/reset-password',
+      headers: auth(w.adminToken),
+      payload: { newPassword: 'ChosenByAdmin1!' },
+    });
+    expect(res.statusCode).toBe(422);
   });
 
   it('a super admin issues a one-time password, shown once and audited without the secret', async () => {
