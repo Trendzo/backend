@@ -1,5 +1,5 @@
 import { relations, sql } from 'drizzle-orm';
-import { index, integer, pgTable, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
+import { check, index, integer, pgTable, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
 import { driverCashDepositStatus, driverCashEntryKind } from './enums.js';
 import { adminAccounts, deliveryAgents } from './identity.js';
 import { orders } from './orders.js';
@@ -38,6 +38,9 @@ export const driverCashLedger = pgTable(
     /** Source task for 'refund_paid' entries (cash handed back at a reverse pickup). */
     reversePickupId: text('reverse_pickup_id').references(() => reversePickups.id),
     note: text('note'),
+    /** 'reimbursement' entries: the request's idempotency key and the admin who recorded the repayment. */
+    reimbursementKey: text('reimbursement_key'),
+    recordedByAdminId: text('recorded_by_admin_id').references(() => adminAccounts.id),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .defaultNow(),
@@ -59,6 +62,14 @@ export const driverCashLedger = pgTable(
     shortfallOrderIdx: uniqueIndex('driver_cash_ledger_shortfall_order_idx')
       .on(t.orderId)
       .where(sql`${t.entryKind} = 'shortfall' AND ${t.orderId} IS NOT NULL`),
+    // A repayment is keyed: a retried request returns the repayment already made.
+    reimbursementKeyIdx: uniqueIndex('driver_cash_ledger_reimbursement_key_idx')
+      .on(t.reimbursementKey)
+      .where(sql`${t.entryKind} = 'reimbursement' AND ${t.reimbursementKey} IS NOT NULL`),
+    reimbursementGuard: check(
+      'driver_cash_ledger_reimbursement_attributed',
+      sql`${t.entryKind} <> 'reimbursement' OR (${t.reimbursementKey} IS NOT NULL AND ${t.recordedByAdminId} IS NOT NULL)`,
+    ),
     refundPaidIdx: uniqueIndex('driver_cash_ledger_refund_paid_idx')
       .on(t.reversePickupId)
       .where(sql`${t.entryKind} = 'refund_paid' AND ${t.reversePickupId} IS NOT NULL`),
