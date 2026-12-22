@@ -87,9 +87,8 @@ Errors: `401 invalid_credentials` (unknown email or wrong password) · `403 appl
 
 No refresh token — re-login on expiry.
 
-## Password reset (both kinds)
-- `POST /auth/password-reset/start` — `{ kind: 'retailer'|'admin', email }`
-- `POST /auth/password-reset/complete` — `{ kind, email, code: 6 chars, newPassword: 4–72 }`
+## Password reset
+There is no self-service reset. A super admin issues a random temporary password (shown once, audited): `POST /admin/team/:id/reset-password` for an admin account, `POST /admin/retailers/:retailerId/staff/:accountId/reset-password` for a retailer account (no body).
 
 ---
 
