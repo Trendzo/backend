@@ -841,6 +841,13 @@
       "when": 1794650453000,
       "tag": "0118_pos_day_session_enforced",
       "breakpoints": true
+    },
+    {
+      "idx": 120,
+      "version": "7",
+      "when": 1794650459000,
+      "tag": "0119_pos_sale_integrity",
+      "breakpoints": true
     }
   ]
 }

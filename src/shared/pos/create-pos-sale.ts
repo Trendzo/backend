@@ -13,10 +13,11 @@
  */
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
+import { casStatus } from '@/shared/db/cas.js';
+import type { DbOrTx, Tx } from '@/shared/db/executor.js';
 import {
   inventoryAdjustments,
   invoices,
-  posCustomers,
   posPayments,
   posReturnLines,
   posSaleItems,
@@ -29,17 +30,17 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { counterCreditPicks, fullCreditPicks, insertCreditNote } from '@/shared/invoicing/credit-note.js';
 import {
-  gstRateBpForLine,
   posTaxSplitFor,
   pricePosSale,
   type PosPricing,
   type PosPricingMode,
   type PricingVariant,
 } from './pricing.js';
-import { insertPosInvoice, type PosInvoiceData } from './pos-invoice.js';
+import { insertPosInvoice } from './pos-invoice.js';
+import { resolveCustomer, type PosCustomerInput } from './customers.js';
 import { takeOpenDay } from './day-session.js';
+import { assertSameRequest, claimKey, requestHash } from './idempotency.js';
 
-type Tx = Parameters<Parameters<typeof Db.transaction>[0]>[0];
 type Store = typeof retailerStores.$inferSelect;
 
 export type PosLineInput = { variantId: string; qty: number; lineDiscountPaise?: number | undefined };
@@ -48,12 +49,6 @@ export type PosTenderInput = {
   amountPaise: number;
   tenderedPaise?: number | undefined;
   reference?: string | undefined;
-};
-export type PosCustomerInput = {
-  id?: string | undefined;
-  name?: string | null | undefined;
-  phone?: string | null | undefined;
-  gstin?: string | null | undefined;
 };
 
 // ───────────────────────── shared helpers ─────────────────────────
@@ -74,7 +69,7 @@ function mergeLines(lines: PosLineInput[]): PosLineInput[] {
 }
 
 /** Load + validate a store for counter sales. */
-async function loadActiveStore(database: typeof Db, storeId: string): Promise<Store> {
+async function loadActiveStore(database: DbOrTx, storeId: string): Promise<Store> {
   const store = await database.query.retailerStores.findFirst({
     where: eq(retailerStores.id, storeId),
   });
@@ -91,7 +86,7 @@ async function loadActiveStore(database: typeof Db, storeId: string): Promise<St
 
 /** Resolve variants for pricing: validate store ownership + active, build PricingVariant[]. */
 async function resolvePricingVariants(
-  database: typeof Db,
+  database: DbOrTx,
   storeId: string,
   lines: PosLineInput[],
 ): Promise<{ pricing: PricingVariant[]; rows: VariantRow[] }> {
@@ -114,11 +109,15 @@ async function resolvePricingVariants(
     if (!v.isActive) {
       throw new AppError(409, ErrorCode.InvalidState, `"${v.attributesLabel}" is not available for sale`);
     }
+    // A zero price is "not priced yet" (a draft's placeholder), never a free item.
+    if (v.pricePaise <= 0) {
+      throw AppError.validation(`"${v.listing.name}" (${v.attributesLabel}) has no price`);
+    }
     return {
       variantId: v.id,
       listingId: v.listing.id,
       unitMrpPaise: v.pricePaise,
-      gstRateBp: gstRateBpForLine(v.listing.hsn, v.pricePaise, v.listing.category?.slug ?? null),
+      categorySlug: v.listing.category?.slug ?? null,
       listingNameSnap: v.listing.name,
       brandSnap: v.listing.brand?.name ?? null,
       categorySnap: v.listing.category?.label ?? null,
@@ -143,11 +142,31 @@ type VariantRow = typeof variants.$inferSelect & {
   };
 };
 
+/**
+ * Tender rules. Every leg is a real amount; cash may be handed over in a larger note (the change is given back);
+ * card and UPI are paid exactly; the legs add up to the amount due.
+ */
 function validateTenders(tenders: PosTenderInput[], payablePaise: number): {
   tenderedPaise: number;
   changePaise: number;
 } {
-  const applied = tenders.reduce((s, t) => s + t.amountPaise, 0);
+  let applied = 0;
+  let tendered = 0;
+  for (const t of tenders) {
+    if (!Number.isInteger(t.amountPaise) || t.amountPaise <= 0) {
+      throw AppError.validation('Every payment must be for more than zero');
+    }
+    const given = t.tenderedPaise ?? t.amountPaise;
+    if (t.method === 'cash' ? given < t.amountPaise : given !== t.amountPaise) {
+      throw AppError.validation(
+        t.method === 'cash'
+          ? 'The cash handed over is less than the cash payment'
+          : `A ${t.method} payment is for the exact amount: there is no change to give`,
+      );
+    }
+    applied += t.amountPaise;
+    tendered += given;
+  }
   if (applied !== payablePaise) {
     throw new AppError(
       400,
@@ -155,8 +174,29 @@ function validateTenders(tenders: PosTenderInput[], payablePaise: number): {
       `Payments (${applied}) must equal the amount due (${payablePaise})`,
     );
   }
-  const tendered = tenders.reduce((s, t) => s + (t.tenderedPaise ?? t.amountPaise), 0);
-  return { tenderedPaise: tendered, changePaise: Math.max(0, tendered - payablePaise) };
+  return { tenderedPaise: tendered, changePaise: tendered - applied };
+}
+
+/** The tender rows of a sale or an exchange's collect leg. */
+async function insertTenders(
+  tx: Tx,
+  saleId: string,
+  direction: 'collect' | 'refund',
+  tenders: PosTenderInput[],
+): Promise<void> {
+  for (const t of tenders) {
+    await tx.insert(posPayments).values({
+      id: newId(IdPrefix.PosPayment),
+      saleId,
+      method: t.method,
+      direction,
+      amountPaise: t.amountPaise,
+      tenderedPaise: direction === 'collect' ? (t.tenderedPaise ?? null) : null,
+      changePaise:
+        direction === 'collect' && t.method === 'cash' ? Math.max(0, (t.tenderedPaise ?? t.amountPaise) - t.amountPaise) : 0,
+      reference: t.reference ?? null,
+    });
+  }
 }
 
 // ───────────────────────── quote (no writes) ─────────────────────────
@@ -216,25 +256,33 @@ export type CompletePosSaleResult = {
   alreadyExisted: boolean;
 };
 
+/** The answer to a request that already ran: what it answered the first time. */
+async function replayOfSale(
+  tx: Tx,
+  existing: typeof posSales.$inferSelect,
+  hash: string,
+): Promise<CompletePosSaleResult> {
+  assertSameRequest(existing, hash);
+  if (existing.status !== 'completed' || existing.originalSaleId) {
+    throw new AppError(409, ErrorCode.IdempotencyConflict, 'This idempotency key was already used for a different request');
+  }
+  const invoice = existing.invoiceId
+    ? await tx.query.invoices.findFirst({ where: eq(invoices.id, existing.invoiceId), columns: { invoiceNumber: true } })
+    : undefined;
+  return {
+    saleId: existing.id,
+    invoiceId: existing.invoiceId ?? '',
+    invoiceNumber: invoice?.invoiceNumber ?? '',
+    payablePaise: existing.payablePaise,
+    changePaise: existing.changePaise,
+    alreadyExisted: true,
+  };
+}
+
 export async function completePosSale(
   database: typeof Db,
   input: CompletePosSaleInput,
 ): Promise<CompletePosSaleResult> {
-  // Idempotency — a completed sale with this key already exists.
-  const existing = await database.query.posSales.findFirst({
-    where: eq(posSales.idempotencyKey, input.idempotencyKey),
-  });
-  if (existing && existing.status === 'completed') {
-    return {
-      saleId: existing.id,
-      invoiceId: existing.invoiceId ?? '',
-      invoiceNumber: '',
-      payablePaise: existing.payablePaise,
-      changePaise: existing.changePaise,
-      alreadyExisted: true,
-    };
-  }
-
   const lines = mergeLines(input.lines);
   const store = await loadActiveStore(database, input.storeId);
 
@@ -245,24 +293,49 @@ export async function completePosSale(
     throw new AppError(403, ErrorCode.Forbidden, 'Cashier does not belong to this store');
   }
 
-  const { pricing } = await resolvePricingVariants(database, store.id, lines);
-  const priced = pricePosSale({
-    variants: pricing,
-    lines,
-    gstScheme: store.gstScheme,
-    taxSplitKind: posTaxSplitFor(store.stateCode, input.customer?.gstin),
-    ...(input.billDiscountPaise !== undefined && { billDiscountPaise: input.billDiscountPaise }),
-    ...(input.pricingMode !== undefined && { pricingMode: input.pricingMode }),
+  const hash = requestHash({
+    kind: 'sale',
+    holdSaleId: input.holdSaleId,
+    customer: input.customer,
+    pricingMode: input.pricingMode,
+    billDiscountPaise: input.billDiscountPaise,
+    note: input.note,
+    lines: [...lines].sort((a, b) => (a.variantId < b.variantId ? -1 : 1)),
+    tenders: input.tenders,
   });
-  const { tenderedPaise, changePaise } = validateTenders(input.tenders, priced.payablePaise);
 
-  // Reuse the parked bill row id when finalising a held bill; else mint a new sale id.
-  // Computed up front so inventory adjustments can reference the sale itself.
-  const saleId = input.holdSaleId ?? newId(IdPrefix.PosSale);
+  return await database.transaction(async (tx) => {
+    // Everything below is one unit under the request's key: a retry finds this sale, it does not make another.
+    const prior = await claimKey(tx, store.id, input.idempotencyKey);
+    if (prior) return await replayOfSale(tx, prior, hash);
 
-  const result = await database.transaction(async (tx) => {
     // The day must be open for as long as this sale is being written.
     const session = await takeOpenDay(tx, { storeId: store.id, accountId: input.cashierAccountId, now: new Date() });
+
+    // A parked bill is taken under its row lock BEFORE any stock moves: of two tills finalising it, the second
+    // waits here and then finds it no longer held.
+    if (input.holdSaleId) {
+      const [held] = await tx.select().from(posSales).where(eq(posSales.id, input.holdSaleId)).for('update');
+      if (!held || held.storeId !== store.id) throw new AppError(404, ErrorCode.NotFound, 'Held bill not found');
+      if (held.status !== 'held') throw new AppError(409, ErrorCode.InvalidState, 'Bill is no longer held');
+    }
+
+    const customer = await resolveCustomer(tx, store.id, input.customer);
+    const { pricing } = await resolvePricingVariants(tx, store.id, lines);
+    const priced = pricePosSale({
+      variants: pricing,
+      lines,
+      gstScheme: store.gstScheme,
+      taxSplitKind: posTaxSplitFor(store.stateCode, customer.snap.gstin),
+      ...(input.billDiscountPaise !== undefined && { billDiscountPaise: input.billDiscountPaise }),
+      ...(input.pricingMode !== undefined && { pricingMode: input.pricingMode }),
+    });
+    if (priced.payablePaise <= 0) throw AppError.validation('There is nothing to pay on this bill');
+    const { tenderedPaise, changePaise } = validateTenders(input.tenders, priced.payablePaise);
+
+    // Reuse the parked bill row id when finalising a held bill; else mint a new sale id.
+    const saleId = input.holdSaleId ?? newId(IdPrefix.PosSale);
+
     // Decrement shared stock atomically — never oversell against online reservations.
     for (const l of lines) {
       const [updated] = await tx
@@ -273,11 +346,7 @@ export async function completePosSale(
         )
         .returning({ stock: variants.stock });
       if (!updated) {
-        throw new AppError(
-          409,
-          ErrorCode.OrderStockUnavailable,
-          `Insufficient stock for one or more items`,
-        );
+        throw new AppError(409, ErrorCode.OrderStockUnavailable, `Insufficient stock for one or more items`);
       }
       await tx.insert(inventoryAdjustments).values({
         id: newId(IdPrefix.InventoryAdjustment),
@@ -292,18 +361,17 @@ export async function completePosSale(
       });
     }
 
-    const customerId = await upsertCustomer(tx, store.id, input.customer);
-
     const saleValues = {
       storeId: store.id,
       cashierAccountId: input.cashierAccountId,
-      customerId: customerId ?? null,
+      customerId: customer.customerId,
       status: 'completed' as const,
       daySessionId: session.id,
       note: input.note ?? null,
-      customerNameSnap: input.customer?.name ?? null,
-      customerPhoneSnap: input.customer?.phone ?? null,
-      customerGstinSnap: input.customer?.gstin ?? null,
+      customerNameSnap: customer.snap.name,
+      customerPhoneSnap: customer.snap.phone,
+      customerGstinSnap: customer.snap.gstin,
+      customerAddressSnap: customer.snap.address,
       storeLegalNameSnap: store.legalName,
       storeGstinSnap: store.gstin,
       storeStateCodeSnap: store.stateCode,
@@ -323,67 +391,35 @@ export async function completePosSale(
       tenderedPaise,
       changePaise,
       idempotencyKey: input.idempotencyKey,
+      requestHash: hash,
       completedAt: new Date(),
       updatedAt: new Date(),
     };
 
     if (input.holdSaleId) {
-      const held = await tx.query.posSales.findFirst({ where: eq(posSales.id, input.holdSaleId) });
-      if (!held || held.storeId !== store.id) {
-        throw new AppError(404, ErrorCode.NotFound, 'Held bill not found');
-      }
-      if (held.status !== 'held') {
-        throw new AppError(409, ErrorCode.InvalidState, 'Bill is no longer held');
-      }
       await tx.delete(posSaleItems).where(eq(posSaleItems.saleId, input.holdSaleId));
-      await tx.update(posSales).set(saleValues).where(eq(posSales.id, input.holdSaleId));
+      await casStatus(tx, posSales, input.holdSaleId, 'held', saleValues);
     } else {
       await tx.insert(posSales).values({ id: saleId, ...saleValues });
     }
 
     const saleItemIds = await insertSaleItems(tx, saleId, priced);
+    await insertTenders(tx, saleId, 'collect', input.tenders);
 
-    for (const t of input.tenders) {
-      await tx.insert(posPayments).values({
-        id: newId(IdPrefix.PosPayment),
-        saleId,
-        method: t.method,
-        direction: 'collect',
-        amountPaise: t.amountPaise,
-        tenderedPaise: t.tenderedPaise ?? null,
-        changePaise: t.method === 'cash' ? Math.max(0, (t.tenderedPaise ?? t.amountPaise) - t.amountPaise) : 0,
-        reference: t.reference ?? null,
-      });
-    }
-
-    const invoiceData: PosInvoiceData = {
+    const { invoiceId, invoiceNumber } = await insertPosInvoice(tx, {
       saleId,
       store,
-      customerName: input.customer?.name ?? null,
-      customerPhone: input.customer?.phone ?? null,
-      customerGstin: input.customer?.gstin ?? null,
+      customer: customer.snap,
       lines: priced.lines,
       saleItemIds,
       taxSplitKind: priced.taxSplitKind,
-      taxableValuePaise: priced.taxableValuePaise,
       cgstPaise: priced.cgstPaise,
-      sgstPaise: priced.sgstPaise,
-      igstPaise: priced.igstPaise,
-    };
-    const { invoiceId, invoiceNumber } = await insertPosInvoice(tx, invoiceData);
+      roundOffPaise: priced.roundOffPaise,
+    });
     await tx.update(posSales).set({ invoiceId }).where(eq(posSales.id, saleId));
 
-    return { saleId, invoiceId, invoiceNumber, invoiceData };
+    return { saleId, invoiceId, invoiceNumber, payablePaise: priced.payablePaise, changePaise, alreadyExisted: false };
   });
-
-  return {
-    saleId: result.saleId,
-    invoiceId: result.invoiceId,
-    invoiceNumber: result.invoiceNumber,
-    payablePaise: priced.payablePaise,
-    changePaise,
-    alreadyExisted: false,
-  };
 }
 
 // ───────────────────────── hold (park bill) ─────────────────────────
@@ -401,36 +437,46 @@ export async function holdPosSale(
     lines: PosLineInput[];
   },
 ): Promise<{ saleId: string; alreadyExisted: boolean }> {
-  const existing = await database.query.posSales.findFirst({
-    where: eq(posSales.idempotencyKey, input.idempotencyKey),
-  });
-  if (existing) return { saleId: existing.id, alreadyExisted: true };
-
   const lines = mergeLines(input.lines);
   const store = await loadActiveStore(database, input.storeId);
-  const { pricing } = await resolvePricingVariants(database, store.id, lines);
-  const priced = pricePosSale({
-    variants: pricing,
-    lines,
-    gstScheme: store.gstScheme,
-    taxSplitKind: posTaxSplitFor(store.stateCode, input.customer?.gstin),
-    ...(input.billDiscountPaise !== undefined && { billDiscountPaise: input.billDiscountPaise }),
-    ...(input.pricingMode !== undefined && { pricingMode: input.pricingMode }),
+  const hash = requestHash({
+    kind: 'hold',
+    customer: input.customer,
+    pricingMode: input.pricingMode,
+    billDiscountPaise: input.billDiscountPaise,
+    note: input.note,
+    lines: [...lines].sort((a, b) => (a.variantId < b.variantId ? -1 : 1)),
   });
 
-  const saleId = newId(IdPrefix.PosSale);
-  await database.transaction(async (tx) => {
-    const customerId = await upsertCustomer(tx, store.id, input.customer);
+  return await database.transaction(async (tx) => {
+    const prior = await claimKey(tx, store.id, input.idempotencyKey);
+    if (prior) {
+      assertSameRequest(prior, hash);
+      return { saleId: prior.id, alreadyExisted: true };
+    }
+    const customer = await resolveCustomer(tx, store.id, input.customer);
+    const { pricing } = await resolvePricingVariants(tx, store.id, lines);
+    const priced = pricePosSale({
+      variants: pricing,
+      lines,
+      gstScheme: store.gstScheme,
+      taxSplitKind: posTaxSplitFor(store.stateCode, customer.snap.gstin),
+      ...(input.billDiscountPaise !== undefined && { billDiscountPaise: input.billDiscountPaise }),
+      ...(input.pricingMode !== undefined && { pricingMode: input.pricingMode }),
+    });
+
+    const saleId = newId(IdPrefix.PosSale);
     await tx.insert(posSales).values({
       id: saleId,
       storeId: store.id,
       cashierAccountId: input.cashierAccountId,
-      customerId: customerId ?? null,
+      customerId: customer.customerId,
       status: 'held',
       note: input.note ?? null,
-      customerNameSnap: input.customer?.name ?? null,
-      customerPhoneSnap: input.customer?.phone ?? null,
-      customerGstinSnap: input.customer?.gstin ?? null,
+      customerNameSnap: customer.snap.name,
+      customerPhoneSnap: customer.snap.phone,
+      customerGstinSnap: customer.snap.gstin,
+      customerAddressSnap: customer.snap.address,
       storeLegalNameSnap: store.legalName,
       storeGstinSnap: store.gstin,
       storeStateCodeSnap: store.stateCode,
@@ -448,11 +494,12 @@ export async function holdPosSale(
       roundOffPaise: priced.roundOffPaise,
       payablePaise: priced.payablePaise,
       idempotencyKey: input.idempotencyKey,
+      requestHash: hash,
       heldAt: new Date(),
     });
     await insertSaleItems(tx, saleId, priced);
+    return { saleId, alreadyExisted: false };
   });
-  return { saleId, alreadyExisted: false };
 }
 
 // ───────────────────────── returned-qty accounting ─────────────────────────
@@ -752,6 +799,7 @@ export async function createPosReturn(
       customerNameSnap: original.customerNameSnap,
       customerPhoneSnap: original.customerPhoneSnap,
       customerGstinSnap: original.customerGstinSnap,
+      customerAddressSnap: original.customerAddressSnap,
       storeLegalNameSnap: original.storeLegalNameSnap,
       storeGstinSnap: original.storeGstinSnap,
       storeStateCodeSnap: original.storeStateCodeSnap,
@@ -1060,6 +1108,7 @@ export async function createPosExchange(
       customerNameSnap: original.customerNameSnap,
       customerPhoneSnap: original.customerPhoneSnap,
       customerGstinSnap: original.customerGstinSnap,
+      customerAddressSnap: original.customerAddressSnap,
       storeLegalNameSnap: store.legalName,
       storeGstinSnap: store.gstin,
       storeStateCodeSnap: store.stateCode,
@@ -1124,21 +1173,21 @@ export async function createPosExchange(
     }
 
     // New tax invoice for the new items.
-    const invoiceData: PosInvoiceData = {
+    const { invoiceId, invoiceNumber } = await insertPosInvoice(tx, {
       saleId: exchangeSaleId,
       store,
-      customerName: original.customerNameSnap,
-      customerPhone: original.customerPhoneSnap,
-      customerGstin: original.customerGstinSnap,
+      customer: {
+        name: original.customerNameSnap,
+        phone: original.customerPhoneSnap,
+        gstin: original.customerGstinSnap,
+        address: original.customerAddressSnap,
+      },
       lines: newPriced.lines,
       saleItemIds: newSaleItemIds,
       taxSplitKind,
-      taxableValuePaise: newPriced.taxableValuePaise,
       cgstPaise: newPriced.cgstPaise,
-      sgstPaise: newPriced.sgstPaise,
-      igstPaise: newPriced.igstPaise,
-    };
-    const { invoiceId, invoiceNumber } = await insertPosInvoice(tx, invoiceData);
+      roundOffPaise: newPriced.roundOffPaise,
+    });
     await tx.update(posSales).set({ invoiceId }).where(eq(posSales.id, exchangeSaleId));
 
     // Credit note against the original invoice for the returned items.
@@ -1158,7 +1207,7 @@ export async function createPosExchange(
       ).creditNoteId;
     }
 
-    return { invoiceId, invoiceNumber, invoiceData, refundValue, newPayable: N, net, creditNoteId };
+    return { invoiceId, invoiceNumber, refundValue, newPayable: N, net, creditNoteId };
   });
 
   if ('replay' in result) return result.replay;
@@ -1205,23 +1254,3 @@ async function insertSaleItems(tx: Tx, saleId: string, priced: PosPricing): Prom
   }
   return ids;
 }
-
-async function upsertCustomer(
-  tx: Tx,
-  storeId: string,
-  customer?: PosCustomerInput,
-): Promise<string | null> {
-  if (!customer) return null;
-  if (customer.id) return customer.id;
-  if (!customer.name && !customer.phone && !customer.gstin) return null;
-  const id = newId(IdPrefix.PosCustomer);
-  await tx.insert(posCustomers).values({
-    id,
-    storeId,
-    name: customer.name ?? null,
-    phone: customer.phone ?? null,
-    gstin: customer.gstin ?? null,
-  });
-  return id;
-}
-

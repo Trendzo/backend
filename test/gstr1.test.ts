@@ -17,6 +17,7 @@ import { issueCreditNoteForRefund } from '@/shared/invoicing/issuance.js';
 import { istFiscalYear, istMonthRange } from '@/shared/time/ist.js';
 import { memoryObjects } from '@/shared/storage/drivers/memory.driver.js';
 import { bearer, makeAccount, makeStore, makeVariant } from './helpers/retailer-fixtures.js';
+import { validGstin } from './helpers/pos-kit.js';
 import { auth, createMoneyWorld, data, driveToDelivered, placeOrder, retireOutboxBacklog } from './helpers/money-kit.js';
 
 let app: ReturnType<typeof buildApp>;
@@ -195,7 +196,8 @@ describe('a counter sale to a registered buyer in another state', () => {
     const storeId = await makeStore({ posBillingEnabled: true });
     const token = (await makeAccount(storeId, 'owner')).token;
     const { variantId } = await makeVariant(storeId, { stock: 10, pricePaise: 100_000, name: 'Shirt' });
-    const customer = { name: 'Buyer Traders', gstin: '29AAACC1206D1ZM' };
+    const buyerGstin = validGstin('29');
+    const customer = { name: 'Buyer Traders', gstin: buyerGstin, address: '12 MG Road, Bengaluru' };
     const quote = await app.inject({ method: 'POST', url: '/api/v1/retailer/pos/quote', headers: bearer(token), payload: { lines: [{ variantId, qty: 1 }], customer } });
     const payable = JSON.parse(quote.body).data.payablePaise as number;
     const sale = await app.inject({
@@ -205,7 +207,7 @@ describe('a counter sale to a registered buyer in another state', () => {
     expect(sale.statusCode, sale.body).toBe(200);
     const r = data(await getReturn(token, `gstr1?period=${currentPeriod()}`));
     expect(r.b2b).toHaveLength(1);
-    expect(r.b2b[0]).toMatchObject({ gstin: '29AAACC1206D1ZM', placeOfSupply: '29', cgstPaise: 0, sgstPaise: 0 });
+    expect(r.b2b[0]).toMatchObject({ gstin: buyerGstin, placeOfSupply: '29', cgstPaise: 0, sgstPaise: 0 });
     expect(r.b2b[0].igstPaise).toBeGreaterThan(0);
     expect(r.b2cs).toHaveLength(0);
   });

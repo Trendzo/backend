@@ -423,6 +423,7 @@ const GUEST_CANNOT_WRITE = [
   'pos_customers.store_id',
   'pos_sales.cashier_account_id',
   'pos_sales.store_id',
+  'pos_sales.voided_by_account_id',
   'post_payout_recoveries.store_id',
   'promotions.store_id',
   'refund_cash_handovers.store_id',

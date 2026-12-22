@@ -6,7 +6,7 @@ function variant(over: Partial<PricingVariant> = {}): PricingVariant {
     variantId: 'v1',
     listingId: 'l1',
     unitMrpPaise: 100000, // ₹1000
-    gstRateBp: 500, // 5%
+    categorySlug: null,
     listingNameSnap: 'Tee',
     brandSnap: null,
     categorySnap: null,

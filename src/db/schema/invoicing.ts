@@ -138,7 +138,10 @@ export const invoices = pgTable(
       .where(sql`${t.kind} = 'commission_invoice' AND ${t.payoutId} IS NOT NULL`),
     payoutIdx: index('invoices_payout_idx').on(t.payoutId),
     orderIdx: index('invoices_order_idx').on(t.orderId),
-    posSaleIdx: index('invoices_pos_sale_idx').on(t.posSaleId),
+    // One invoice per counter sale: a racing finalise can never mint a second one.
+    posSaleIdx: uniqueIndex('invoices_pos_sale_uniq')
+      .on(t.posSaleId)
+      .where(sql`${t.posSaleId} IS NOT NULL`),
     storeIdx: index('invoices_store_idx').on(t.storeId),
     // An invoice has exactly one source: a marketplace order, a POS sale, or a payout (commission).
     sourceGuard: check(

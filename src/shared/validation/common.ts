@@ -29,6 +29,19 @@ export function normalizeIntlPhone(raw: string): string | null {
 }
 
 /**
+ * A customer's phone as typed at an Indian counter, in canonical E.164: ten digits are an Indian mobile
+ * (`98765 43210`), `91` or `0` in front of one is the country or trunk prefix, anything else must already be a full
+ * international number. `null` when it is none of these.
+ */
+export function normalizeCounterPhone(raw: string): string | null {
+  const digits = raw.replace(/\D/g, '');
+  if (/^[6-9][0-9]{9}$/.test(digits)) return `+91${digits}`;
+  if (/^91[6-9][0-9]{9}$/.test(digits)) return `+${digits}`;
+  if (/^0[6-9][0-9]{9}$/.test(digits)) return `+91${digits.slice(1)}`;
+  return normalizeIntlPhone(raw);
+}
+
+/**
  * International phone number stored as canonical E.164. Used for retailer-owned phones
  * (signup / onboarding / admin-created owner accounts) so phone-OTP login can match the
  * exact stored value. Consumer flows keep the India-only {@link PhoneSchema}.

@@ -22,6 +22,7 @@ import {
 import { newId } from '@/shared/ids.js';
 import { issueCreditNoteForRefund } from '@/shared/invoicing/issuance.js';
 import { auth, body, createMoneyWorld, data, drainJobs, driveToDelivered, placeOrder, retireOutboxBacklog } from './helpers/money-kit.js';
+import { validGstin } from './helpers/pos-kit.js';
 
 let app: ReturnType<typeof buildApp>;
 beforeAll(async () => {
@@ -34,7 +35,7 @@ afterAll(async () => {
 });
 beforeEach(retireOutboxBacklog);
 
-const REAL_GSTIN = '27AAACC1206D1ZM';
+const REAL_GSTIN = validGstin('27');
 
 async function deliveredOrder(opts: { buyerGstin?: string } = {}) {
   const world = await createMoneyWorld(app);

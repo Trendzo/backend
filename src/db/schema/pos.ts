@@ -8,6 +8,7 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
 import {
   posDaySessionStatus,
@@ -47,11 +48,15 @@ export const posCustomers = pgTable(
     name: text('name'),
     phone: text('phone'),
     gstin: text('gstin'), // B2B — drives consumerGstinSnap on the invoice
+    address: text('address'), // a registered buyer's address, which a B2B tax invoice must carry
     email: text('email'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (t) => ({
-    storePhoneIdx: index('pos_customers_store_phone_idx').on(t.storeId, t.phone),
+    // One profile per phone in a store: the second sale to the same customer finds the first one's row.
+    storePhoneUniq: uniqueIndex('pos_customers_store_phone_uniq')
+      .on(t.storeId, t.phone)
+      .where(sql`${t.phone} IS NOT NULL`),
   }),
 );
 
@@ -80,6 +85,7 @@ export const posSales = pgTable(
     customerNameSnap: text('customer_name_snap'),
     customerPhoneSnap: text('customer_phone_snap'),
     customerGstinSnap: text('customer_gstin_snap'),
+    customerAddressSnap: text('customer_address_snap'),
 
     // Store snapshot (frozen at completion)
     storeLegalNameSnap: text('store_legal_name_snap').notNull(),
@@ -106,9 +112,11 @@ export const posSales = pgTable(
 
     invoiceId: text('invoice_id').references(() => invoices.id),
     // Set when this sale is a return/exchange against a prior completed sale.
-    originalSaleId: text('original_sale_id'),
+    originalSaleId: text('original_sale_id').references((): AnyPgColumn => posSales.id),
 
     idempotencyKey: text('idempotency_key').notNull(),
+    /** Fingerprint of the request the key was first used for: the same key with another bill is a conflict. */
+    requestHash: text('request_hash'),
     voidReason: text('void_reason'),
     voidedByAccountId: text('voided_by_account_id').references(() => retailerAccounts.id),
     /**
@@ -125,7 +133,8 @@ export const posSales = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (t) => ({
-    idempotencyIdx: uniqueIndex('pos_sales_idempotency_idx').on(t.idempotencyKey),
+    // A key belongs to one store: another store's till reusing it must not see (or collide with) this sale.
+    idempotencyIdx: uniqueIndex('pos_sales_store_idempotency_idx').on(t.storeId, t.idempotencyKey),
     storeStatusCreatedIdx: index('pos_sales_store_status_created_idx').on(
       t.storeId,
       t.status,
@@ -213,6 +222,17 @@ export const posPayments = pgTable(
   },
   (t) => ({
     saleIdx: index('pos_payments_sale_idx').on(t.saleId),
+    directionGuard: check('pos_payments_direction_guard', sql`${t.direction} in ('collect', 'refund')`),
+    amountGuard: check('pos_payments_amount_guard', sql`${t.amountPaise} > 0`),
+    // Cash may be handed over in a larger note; every other method is paid exactly.
+    tenderedGuard: check(
+      'pos_payments_tendered_guard',
+      sql`${t.tenderedPaise} IS NULL OR ${t.tenderedPaise} >= ${t.amountPaise}`,
+    ),
+    nonCashExactGuard: check(
+      'pos_payments_non_cash_exact_guard',
+      sql`${t.method} = 'cash' OR (${t.changePaise} = 0 AND (${t.tenderedPaise} IS NULL OR ${t.tenderedPaise} = ${t.amountPaise}))`,
+    ),
   }),
 );
 

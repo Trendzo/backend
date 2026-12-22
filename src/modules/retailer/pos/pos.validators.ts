@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { isCalendarDate } from '@/shared/time/ist.js';
+import { normalizeCounterPhone } from '@/shared/validation/common.js';
+import { GstinValueSchema } from '@/shared/validation/gstin.js';
 
 export const LookupQuery = z.object({
   q: z.string().min(1).max(120),
@@ -25,16 +27,54 @@ const LineSchema = z.object({
   lineDiscountPaise: z.number().int().min(0).optional(),
 });
 
-const CustomerSchema = z.object({
-  id: z.string().min(1).optional(),
-  name: z.string().max(160).nullish(),
-  phone: z.string().max(20).nullish(),
-  gstin: z.string().max(20).nullish(),
-});
+/** Text that may be left blank: "" and spaces mean "not given". */
+const optionalText = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .nullish()
+    .transform((v) => v || null);
+
+/**
+ * The buyer at the counter. A phone is stored in one canonical form (so a repeat customer is one profile), a GSTIN is
+ * checked (shape, state, check character) because it decides CGST+SGST versus IGST, and a registered buyer must have
+ * an address because a B2B tax invoice carries it.
+ */
+const CustomerSchema = z
+  .object({
+    id: z.string().min(1).optional(),
+    name: optionalText(160),
+    phone: z
+      .string()
+      .trim()
+      .max(30)
+      .nullish()
+      .transform((raw, ctx) => {
+        if (!raw) return null;
+        const phone = normalizeCounterPhone(raw);
+        if (!phone) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Invalid phone number' });
+          return z.NEVER;
+        }
+        return phone;
+      }),
+    gstin: z
+      .string()
+      .trim()
+      .nullish()
+      .transform((v) => v || null)
+      .pipe(GstinValueSchema.nullable()),
+    address: optionalText(300),
+  })
+  .refine((c) => !c.gstin || c.address, {
+    message: 'A registered buyer needs an address: a B2B tax invoice carries it',
+    path: ['address'],
+  });
 
 const TenderSchema = z.object({
   method: z.enum(['cash', 'card', 'upi']),
-  amountPaise: z.number().int().min(0),
+  amountPaise: z.number().int().positive(),
   tenderedPaise: z.number().int().min(0).optional(),
   reference: z.string().max(120).optional(),
 });

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { GstinValueSchema } from '@/shared/validation/gstin.js';
 
 // Mirrors the order core's enums (see modules/admin/orders/orders.validators.ts),
 // minus what a consumer must not be able to ask for.
@@ -19,12 +20,8 @@ export const DeliveryMethodEnum = z.enum(['express', 'standard', 'pickup', 'try_
  */
 export const PaymentMethodEnum = z.enum(['upi', 'card', 'cod', 'wallet']);
 
-/** Shape-checked here (state code, PAN, entity, Z, check character); the database repeats the shape check. */
-const BuyerGstinSchema = z
-  .string()
-  .trim()
-  .toUpperCase()
-  .regex(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/, 'Invalid GSTIN');
+/** A real GSTIN (shape, state code, check character); the database repeats the shape check. */
+const BuyerGstinSchema = GstinValueSchema;
 
 export const OrderIdParam = z.object({ id: z.string() });
 

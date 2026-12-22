@@ -2,8 +2,8 @@
  * GST invoice for an offline POS (counter) sale.
  *
  * Distinct series (`POS`) so counter-sale numbers never mix with marketplace tax invoices (`INV`).
- * TCS is 0 (the retailer's own sale, no platform withholding). The sale's rupee round-off lives on the
- * sale, not the invoice, so the invoice total is exactly taxable + tax.
+ * TCS is 0 (the retailer's own sale, no platform withholding). The invoice carries the sale's rupee round-off, so its
+ * total is exactly what the customer paid.
  *
  * Written INSIDE the sale transaction by the shared invoice writer: numbered atomically with the sale,
  * its lines stored, and its PDF queued on the outbox.
@@ -13,6 +13,7 @@ import type { Tx } from '@/shared/db/executor.js';
 import { insertInvoice } from '@/shared/invoicing/insert-invoice.js';
 import { DocumentSeries } from '@/shared/invoicing/numbering.js';
 import { splitCounterTax } from '@/shared/invoicing/ensure-lines.js';
+import type { CustomerSnap } from './customers.js';
 import type { PosPricedLine } from './pricing.js';
 
 type Store = typeof retailerStores.$inferSelect;
@@ -20,17 +21,14 @@ type Store = typeof retailerStores.$inferSelect;
 export type PosInvoiceData = {
   saleId: string;
   store: Store;
-  customerName: string | null;
-  customerPhone: string | null;
-  customerGstin: string | null;
+  customer: CustomerSnap;
   lines: PosPricedLine[];
   /** The stored sale item behind each line, in the same order: how a return finds the invoice line. */
   saleItemIds: string[];
   taxSplitKind: 'intra_state' | 'inter_state';
-  taxableValuePaise: number;
   cgstPaise: number;
-  sgstPaise: number;
-  igstPaise: number;
+  /** Signed: what the sale was rounded by to a whole rupee. */
+  roundOffPaise: number;
 };
 
 /**
@@ -54,13 +52,15 @@ export async function insertPosInvoice(
     source: { posSaleId: data.saleId },
     seller: { name: store.legalName, address: store.address, gstin: store.gstin, stateCode: store.stateCode },
     recipient: {
-      name: data.customerName?.trim() || 'Walk-in customer',
-      address: data.customerPhone?.trim() || 'Counter sale',
-      gstin: data.customerGstin ?? null,
+      name: data.customer.name?.trim() || 'Walk-in customer',
+      // A registered buyer's invoice carries their address; a walk-in's carries none, which is allowed.
+      address: data.customer.address?.trim() || 'Counter sale',
+      gstin: data.customer.gstin,
       // The state a registered buyer is in is the first two digits of their GSTIN.
-      ...(data.customerGstin ? { stateCode: data.customerGstin.trim().slice(0, 2) } : {}),
+      ...(data.customer.gstin ? { stateCode: data.customer.gstin.slice(0, 2) } : {}),
     },
     taxSplitKind: data.taxSplitKind,
+    roundOffPaise: data.roundOffPaise,
     lines: data.lines.map((l, i) => ({
       posSaleItemId: data.saleItemIds[i]!,
       description: `${l.listingNameSnap} (${l.attributesLabelSnap})`,

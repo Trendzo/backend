@@ -5,6 +5,7 @@
 import { expect } from 'vitest';
 import type { buildApp } from '@/app.js';
 import { newId } from '@/shared/ids.js';
+import { gstinCheckChar } from '@/shared/validation/gstin.js';
 import { bearer, makeAccount, makeStore, makeVariant } from './retailer-fixtures.js';
 
 type App = ReturnType<typeof buildApp>;
@@ -135,3 +136,9 @@ export const dayClose = (world: PosWorld, countedCashPaise: number, o: { token?:
     countedCashPaise,
     ...(o.date && { date: o.date }),
   });
+
+/** A GSTIN of `state` whose check character is right (the test fixtures' hand-typed ones are not). */
+export function validGstin(state = '29', body = 'AAACC1206D1Z'): string {
+  const first14 = `${state}${body.slice(0, 12)}`;
+  return `${first14}${gstinCheckChar(first14)}`;
+}
