@@ -25,6 +25,7 @@ import { orders } from '@/db/schema/index.js';
 import type { Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { restoreRedeemedPointsOnCancel } from '@/shared/loyalty/grant.js';
+import { restorePromotionUseOnCancel } from '@/shared/promotions/restore-redemptions.js';
 import {
   createRefundForCancellationTx,
 } from '@/shared/refunds/create-cancellation-refund.js';
@@ -95,6 +96,8 @@ export async function cancelOrder(
     // so what is refunded is exactly what was really taken.
     await failPendingPaymentsOnCancel(tx, input.orderId);
     await restoreRedeemedPointsOnCancel(tx, input.orderId);
+    // A delivered order's coupon was used for real (an admin can still cancel it afterwards); earlier ones give it back.
+    if (previousStatus !== 'delivered') await restorePromotionUseOnCancel(tx, input.orderId);
     const refund = await createRefundForCancellationTx(tx, {
       orderId: input.orderId,
       reason: `order_cancelled:${input.reason}`,

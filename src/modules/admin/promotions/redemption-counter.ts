@@ -13,7 +13,7 @@
  */
 import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
-import { promotions, voucherCodes } from '@/db/schema/index.js';
+import { promotionConsumerUsage, promotions, voucherCodes } from '@/db/schema/index.js';
 
 /**
  * Atomically bump a promotion's redeemed_count if there's still capacity. Returns the
@@ -34,6 +34,36 @@ export async function bumpPromotionCounter(
     )
     .returning({ redeemedCount: promotions.redeemedCount });
   return row ? row.redeemedCount : null;
+}
+
+/**
+ * Count one use of a promotion by one consumer, refusing it once the per-consumer limit is reached.
+ * One statement: the conflict branch only updates `WHERE use_count < limit`, so two placements racing
+ * on a once-per-customer coupon cannot both pass (the loser gets no row back). Returns false when
+ * the limit is reached. A promotion without a limit always counts.
+ */
+export async function claimConsumerUse(
+  database: typeof Db,
+  promotionId: string,
+  consumerId: string,
+): Promise<boolean> {
+  const [promo] = await database
+    .select({ limit: promotions.perConsumerLimit })
+    .from(promotions)
+    .where(eq(promotions.id, promotionId));
+  const limit = promo?.limit ?? null;
+  if (limit !== null && limit < 1) return false;
+  const now = new Date();
+  const [row] = await database
+    .insert(promotionConsumerUsage)
+    .values({ promotionId, consumerId, useCount: 1, lastUsedAt: now })
+    .onConflictDoUpdate({
+      target: [promotionConsumerUsage.promotionId, promotionConsumerUsage.consumerId],
+      set: { useCount: sql`${promotionConsumerUsage.useCount} + 1`, lastUsedAt: now },
+      ...(limit !== null && { setWhere: lt(promotionConsumerUsage.useCount, limit) }),
+    })
+    .returning({ useCount: promotionConsumerUsage.useCount });
+  return Boolean(row);
 }
 
 /** Same pattern for voucher codes. */

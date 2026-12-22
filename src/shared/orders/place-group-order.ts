@@ -29,12 +29,11 @@
  *
  * Pickup carts must be single-store (a pickup slot belongs to one store).
  */
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
   orderGroups,
   payments,
-  promotionConsumerUsage,
   promotionRedemptions,
   variants,
 } from '@/db/schema/index.js';
@@ -43,6 +42,7 @@ import { IdPrefix, newId } from '@/shared/ids.js';
 import {
   bumpPromotionCounter,
   bumpVoucherCodeCounter,
+  claimConsumerUse,
 } from '@/modules/admin/promotions/redemption-counter.js';
 import { consumerActor } from '@/shared/ledger/actor.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
@@ -142,21 +142,9 @@ async function finalizeGroupCouponAndPoints(
             throw new AppError(409, ErrorCode.VoucherAlreadyRedeemed, 'Voucher already redeemed');
           }
         }
-        await tx
-          .insert(promotionConsumerUsage)
-          .values({
-            promotionId: input.couponPromotionId,
-            consumerId: input.consumerId,
-            useCount: 1,
-            lastUsedAt: new Date(),
-          })
-          .onConflictDoUpdate({
-            target: [promotionConsumerUsage.promotionId, promotionConsumerUsage.consumerId],
-            set: {
-              useCount: sql`${promotionConsumerUsage.useCount} + 1`,
-              lastUsedAt: new Date(),
-            },
-          });
+        if (!(await claimConsumerUse(tx as unknown as typeof Db, input.couponPromotionId, input.consumerId))) {
+          throw new AppError(409, ErrorCode.CouponExhausted, 'You have already used this coupon the most times it allows');
+        }
       }
     }
 

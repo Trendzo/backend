@@ -24,7 +24,6 @@ import {
   orderItems,
   orders,
   payments,
-  promotionConsumerUsage,
   promotionRedemptions,
   promotions,
   variants,
@@ -36,6 +35,7 @@ import type { PricingBreakdown } from '@/shared/discounts/types.js';
 import {
   bumpPromotionCounter,
   bumpVoucherCodeCounter,
+  claimConsumerUse,
 } from '@/modules/admin/promotions/redemption-counter.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import type { PreAllocatedShare } from '@/shared/orders/compute-quote.js';
@@ -592,22 +592,11 @@ export async function placeOrder(
         voucherCodeId: applied.voucherCodeId ?? null,
         amountAppliedPaise: applied.amountPaise,
       });
-      // Per-consumer usage upsert.
-      await tx
-        .insert(promotionConsumerUsage)
-        .values({
-          promotionId: applied.promotionId,
-          consumerId: consumer.id,
-          useCount: 1,
-          lastUsedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: [promotionConsumerUsage.promotionId, promotionConsumerUsage.consumerId],
-          set: {
-            useCount: sql`${promotionConsumerUsage.useCount} + 1`,
-            lastUsedAt: new Date(),
-          },
-        });
+      // Per-consumer usage: counted under the limit in one statement, so a once-per-customer coupon
+      // cannot be used twice by two orders placed at the same moment.
+      if (!(await claimConsumerUse(tx as unknown as typeof Db, applied.promotionId, consumer.id))) {
+        throw new AppError(409, ErrorCode.CouponExhausted, 'You have already used this coupon the most times it allows');
+      }
     }
 
     // Loyalty redemption (if any) — debit points via the CAS-guarded balance row.

@@ -144,6 +144,8 @@ export const promotionRedemptions = pgTable(
     voucherCodeId: text('voucher_code_id').references(() => voucherCodes.id),
     amountAppliedPaise: integer('amount_applied_paise').notNull(),
     at: timestamp('at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+    /** Set when the order was cancelled before delivery and its use of the promotion was given back. */
+    restoredAt: timestamp('restored_at', { withTimezone: true, mode: 'date' }),
   },
   (t) => ({
     promoOrderUniqueIdx: uniqueIndex('promotion_redemptions_promo_order_idx').on(

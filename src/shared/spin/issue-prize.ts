@@ -16,9 +16,9 @@
  * Until now the only code that could create an assigned voucher was two admin HTTP
  * handlers, inline. This is that logic factored into something callable.
  */
-import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
-import { promotionConsumerGrants, spinWheelSegments, voucherCodes } from '@/db/schema/index.js';
+import { promotionConsumerGrants, spinPlays, spinWheelSegments, voucherCodes } from '@/db/schema/index.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
@@ -123,4 +123,53 @@ export async function claimSegmentStock(tx: Tx, segmentId: string): Promise<bool
     )
     .returning({ id: spinWheelSegments.id });
   return Boolean(row);
+}
+
+/**
+ * Give back what a win that was never claimed had reserved, and mark it expired. The `pending_claim → expired`
+ * swap decides the one caller that releases, so a claim attempt and the sweep meeting on the same play release
+ * its stock once. Only slices with a stock cap reserved anything at play time.
+ */
+export async function expireSpinPlay(tx: Tx, playId: string): Promise<boolean> {
+  const [play] = await tx
+    .update(spinPlays)
+    .set({ status: 'expired' })
+    .where(and(eq(spinPlays.id, playId), eq(spinPlays.status, 'pending_claim')))
+    .returning({ segmentId: spinPlays.segmentId });
+  if (!play) return false;
+  await tx
+    .update(spinWheelSegments)
+    .set({ stockIssued: sql`greatest(${spinWheelSegments.stockIssued} - 1, 0)` })
+    .where(and(eq(spinWheelSegments.id, play.segmentId), isNotNull(spinWheelSegments.stockTotal)));
+  return true;
+}
+
+/** Expire every win whose claim window has passed. Runs from the leader-locked sweep. */
+export async function sweepExpiredSpinPlays(database: typeof Db, now = new Date()): Promise<number> {
+  const due = await database
+    .select({ id: spinPlays.id })
+    .from(spinPlays)
+    .where(and(eq(spinPlays.status, 'pending_claim'), lt(spinPlays.claimExpiresAt, now)))
+    .limit(500);
+  let expired = 0;
+  for (const p of due) {
+    if (await database.transaction((tx) => expireSpinPlay(tx, p.id))) expired += 1;
+  }
+  return expired;
+}
+
+/** Points this wheel has promised: wins waiting to be claimed plus the ones already claimed. */
+export async function pointsCommitted(tx: Tx, wheelId: string): Promise<number> {
+  const [row] = await tx
+    .select({ n: sql<number>`coalesce(sum(${spinWheelSegments.points}), 0)::int` })
+    .from(spinPlays)
+    .innerJoin(spinWheelSegments, eq(spinWheelSegments.id, spinPlays.segmentId))
+    .where(
+      and(
+        eq(spinPlays.wheelId, wheelId),
+        inArray(spinPlays.status, ['pending_claim', 'claimed']),
+        eq(spinWheelSegments.rewardKind, 'points'),
+      ),
+    );
+  return row?.n ?? 0;
 }

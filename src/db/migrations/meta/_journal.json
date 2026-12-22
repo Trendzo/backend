@@ -876,6 +876,20 @@
       "when": 1794650483000,
       "tag": "0123_referral_first_order",
       "breakpoints": true
+    },
+    {
+      "idx": 125,
+      "version": "7",
+      "when": 1794650489000,
+      "tag": "0124_promotion_redemption_restore",
+      "breakpoints": true
+    },
+    {
+      "idx": 126,
+      "version": "7",
+      "when": 1794650495000,
+      "tag": "0125_spin_wheel_points_budget",
+      "breakpoints": true
     }
   ]
 }

@@ -31,7 +31,13 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { isRewardsBanned } from '@/shared/loyalty/grant.js';
-import { claimSegmentStock, issueAssignedVoucher, issuePoints } from '@/shared/spin/issue-prize.js';
+import {
+  claimSegmentStock,
+  expireSpinPlay,
+  issueAssignedVoucher,
+  issuePoints,
+  pointsCommitted,
+} from '@/shared/spin/issue-prize.js';
 import { isExhausted, pickSegment } from '@/shared/spin/pick-segment.js';
 import type { SpinSurface } from './spin.validators.js';
 import type { z } from 'zod';
@@ -162,18 +168,20 @@ export async function play(input: { auth: Auth; body: { deviceId: string; surfac
   }
 
   return db.transaction(async (tx) => {
+    // Both locks, always in this order. The account lock matters most: a device id is whatever the client
+    // says it is, so the account is the real unit that the daily and lifetime limits must hold for.
+    if (input.auth) {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'spin-consumer:' + input.auth.sub}))`);
+    }
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'spin:' + input.body.deviceId}))`);
 
-    const [usedRow] = await tx
-      .select({ n: sql<number>`count(*)::int` })
-      .from(spinPlays)
-      .where(
-        and(eq(spinPlays.deviceId, input.body.deviceId), gte(spinPlays.playedAt, istTodayStart())),
-      );
-    if ((usedRow?.n ?? 0) >= wheel.spinsPerDevicePerDay) {
-      throw new AppError(409, ErrorCode.AlreadySpun, 'No spins left today — come back tomorrow');
-    }
-
+    const spinsToday = async (column: typeof spinPlays.deviceId | typeof spinPlays.consumerId, id: string) => {
+      const [row] = await tx
+        .select({ n: sql<number>`count(*)::int` })
+        .from(spinPlays)
+        .where(and(eq(column, id), gte(spinPlays.playedAt, istTodayStart())));
+      return row?.n ?? 0;
+    };
     if (input.auth && wheel.maxClaimsPerConsumer !== null) {
       const [claimedRow] = await tx
         .select({ n: sql<number>`count(*)::int` })
@@ -188,6 +196,13 @@ export async function play(input: { auth: Auth; body: { deviceId: string; surfac
       if ((claimedRow?.n ?? 0) >= wheel.maxClaimsPerConsumer) {
         throw new AppError(409, ErrorCode.AlreadyClaimed, 'You have already claimed your prize');
       }
+    }
+
+    if (
+      (await spinsToday(spinPlays.deviceId, input.body.deviceId)) >= wheel.spinsPerDevicePerDay ||
+      (input.auth && (await spinsToday(spinPlays.consumerId, input.auth.sub)) >= wheel.spinsPerDevicePerDay)
+    ) {
+      throw new AppError(409, ErrorCode.AlreadySpun, 'No spins left today — come back tomorrow');
     }
 
     const segments = await tx
@@ -205,7 +220,15 @@ export async function play(input: { auth: Auth; body: { deviceId: string; surfac
      * pool that now excludes this slice. Bounded by the slice count — each failed attempt
      * permanently removes one candidate, so this cannot spin forever.
      */
+    // A wheel with a points budget skips a points slice that would push it past the ceiling, like a spent jackpot.
+    // The check and the play it protects run under one per-wheel lock, so two spins cannot both take the last points.
     let pool = segments;
+    if (wheel.pointsBudget !== null) {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'spin-budget:' + wheel.id}))`);
+      const committed = await pointsCommitted(tx, wheel.id);
+      const room = wheel.pointsBudget - committed;
+      pool = pool.filter((s) => s.rewardKind !== 'points' || (s.points ?? 0) <= room);
+    }
     let chosen: (typeof segments)[number] | null = null;
     for (let attempt = 0; attempt < segments.length; attempt++) {
       const candidate = pickSegment(pool);
@@ -291,12 +314,17 @@ export async function play(input: { auth: Auth; body: { deviceId: string; surfac
  * second one. That matters because the app claims immediately after an OTP round-trip, which
  * is exactly when a flaky connection makes a client retry.
  */
+/** Returned from inside the claim transaction when the win had lapsed: the error is thrown after the expiry commits. */
+const EXPIRED = Symbol('expired');
+
 export async function claim(input: { auth: AccessTokenPayload; body: { claimToken: string } }) {
   if (await isRewardsBanned(input.auth.sub)) {
     throw AppError.forbidden('Rewards are disabled on this account');
   }
 
-  return db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
+    // One account's claims queue behind each other, so the per-account claim limit below holds under a race.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'spin-consumer:' + input.auth.sub}))`);
     const [row] = await tx
       .select()
       .from(spinPlays)
@@ -331,8 +359,9 @@ export async function claim(input: { auth: AccessTokenPayload; body: { claimToke
     }
 
     if (row.status === 'expired' || (row.claimExpiresAt && row.claimExpiresAt < new Date())) {
-      await tx.update(spinPlays).set({ status: 'expired' }).where(eq(spinPlays.id, row.id));
-      throw new AppError(409, ErrorCode.CouponExpired, 'This prize has expired');
+      // Expiring gives the slice's reserved stock back; the error is thrown after it commits (an error would roll it back).
+      await expireSpinPlay(tx, row.id);
+      return EXPIRED;
     }
 
     // A signed-in spin already has a consumer; a guest spin has none. Either way it must not
@@ -402,6 +431,8 @@ export async function claim(input: { auth: AccessTokenPayload; body: { claimToke
       prize: prizePayload({ code, points, label: seg.label }),
     });
   });
+  if (result === EXPIRED) throw new AppError(409, ErrorCode.CouponExpired, 'This prize has expired');
+  return result;
 }
 
 /**

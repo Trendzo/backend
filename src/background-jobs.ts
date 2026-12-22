@@ -19,6 +19,8 @@ import { processBulkMockupQueue } from './shared/bulk-mockups/worker.js';
 import { sweepGuestWorkspaces } from './shared/guest/sweep.js';
 import { withLeaderLock } from './shared/jobs/leader-lock.js';
 import { sweepUnreconciledDays } from './shared/pos/day-session.js';
+import { sweepExpiredSpinPlays } from './shared/spin/issue-prize.js';
+import { sweepClosedWallets } from './shared/wallet/closure.js';
 import { registerMoneyJobHandlers } from './shared/jobs/handlers.js';
 import { runDueJobs } from './shared/jobs/outbox.js';
 import { reconcileRecentDays } from './shared/payments/reconcile-window.js';
@@ -37,6 +39,10 @@ const MONEY_JOBS_INTERVAL_MS = 5_000;
 const GUEST_SWEEP_INTERVAL_MS = 60 * 60_000;
 /** A day nobody closed is closed without a count once its IST date is over; hourly is plenty. */
 const POS_DAY_SWEEP_INTERVAL_MS = 60 * 60_000;
+/** Money that reaches a closed account's wallet (a refund in flight) joins its payout; hourly is plenty. */
+const CLOSED_WALLET_SWEEP_INTERVAL_MS = 60 * 60_000;
+/** A spin win nobody claimed gives its reserved prize stock back once its claim window is over. */
+const SPIN_EXPIRY_SWEEP_INTERVAL_MS = 10 * 60_000;
 // Reconciliation looks at COMPLETED IST days and is idempotent per day, so hourly just means a
 // day that failed (gateway down) is retried soon after, and a finished day costs one cheap query.
 const PAYMENT_RECON_INTERVAL_MS = 60 * 60_000;
@@ -111,6 +117,12 @@ export function startBackgroundJobs(
     }),
     every('pos-day-sweep', POS_DAY_SWEEP_INTERVAL_MS, () => sweepUnreconciledDays(db, new Date()), (closed) => {
       if (closed > 0) log.info({ closed }, 'pos-day-sweep');
+    }),
+    every('closed-wallet-sweep', CLOSED_WALLET_SWEEP_INTERVAL_MS, () => sweepClosedWallets(), (moved) => {
+      if (moved > 0) log.info({ moved }, 'closed-wallet-sweep');
+    }),
+    every('spin-expiry-sweep', SPIN_EXPIRY_SWEEP_INTERVAL_MS, () => sweepExpiredSpinPlays(db), (expired) => {
+      if (expired > 0) log.info({ expired }, 'spin-expiry-sweep');
     }),
   ];
   return () => handles.forEach((h) => clearInterval(h));

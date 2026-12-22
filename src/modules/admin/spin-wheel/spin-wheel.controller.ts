@@ -120,6 +120,7 @@ export async function patchWheel(input: { id: string; body: z.infer<typeof Patch
       }),
       ...(patch.guestSpinAllowed !== undefined && { guestSpinAllowed: patch.guestSpinAllowed }),
       ...(patch.claimWindowHours !== undefined && { claimWindowHours: patch.claimWindowHours }),
+      ...(patch.pointsBudget !== undefined && { pointsBudget: patch.pointsBudget }),
       ...(patch.validFrom !== undefined && { validFrom: patch.validFrom }),
       ...(patch.validUntil !== undefined && { validUntil: patch.validUntil }),
       updatedAt: new Date(),
