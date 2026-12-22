@@ -23,6 +23,7 @@ import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { closeConsumerWithRetention } from '@/shared/consumers/close-consumer.js';
 import { buildConsumerProfile } from '@/shared/consumers/consumer-profile.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import { insertConsumer } from '@/shared/referrals/code.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
   CloseBody,
@@ -177,11 +178,6 @@ export async function getConsumerGiftCards(input: { id: string }) {
 
 function genGiftCardCode(): string {
   return ('GC' + newId(IdPrefix.GiftCard).slice(3, 13)).toUpperCase();
-}
-
-/** Deterministic unique referral code derived from the consumer id (id is unique). */
-function referralCodeFor(consumerId: string): string {
-  return ('CX' + consumerId.slice(4, 12)).toUpperCase();
 }
 
 /**
@@ -411,14 +407,13 @@ export async function createConsumer(input: {
   }
   const id = newId(IdPrefix.Consumer);
   const passwordHash = await hashPassword(body.password ?? 'ChangeMe!1');
-  await db.insert(consumers).values({
+  await insertConsumer(db, {
     id,
     email: body.email,
     phone: body.phone,
     name: body.name,
     passwordHash,
     genderPreference: body.genderPreference ?? null,
-    referralCode: referralCodeFor(id),
   });
   await recordAudit({
     actor: input.auth,

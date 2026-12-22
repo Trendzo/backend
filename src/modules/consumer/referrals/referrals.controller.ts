@@ -10,6 +10,7 @@ import { consumers, referrals } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
+import { ensureReferralCode } from '@/shared/referrals/code.js';
 import { redeemReferral } from '@/shared/referrals/redeem-referral.js';
 import type { RedeemBody } from './referrals.validators.js';
 
@@ -37,7 +38,8 @@ export async function getMine(input: { auth: Auth }) {
     columns: { refereePoints: true, status: true },
   });
 
-  const code = me.referralCode;
+  // Accounts made before codes were random, or by a seed, have none yet.
+  const code = me.referralCode ?? (await ensureReferralCode(db, input.auth.sub));
   return ok({
     code,
     shareLink: code ? `https://closetx.app/invite/${code}` : null,

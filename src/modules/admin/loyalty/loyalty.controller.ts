@@ -2,6 +2,7 @@ import { desc, eq, inArray } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
+  consumerLoyalty,
   consumerWallets,
   consumers,
   loyaltyTransactions,
@@ -16,6 +17,7 @@ import { adminActor } from '@/shared/ledger/actor.js';
 import { ADMIN_MONEY_CAPS, assertWithinCap } from '@/shared/ledger/cap.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
 import { loadLoyaltyConfig } from '@/shared/loyalty/grant.js';
+import { loyaltyStanding } from '@/shared/loyalty/tier.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
@@ -200,21 +202,17 @@ export async function getLoyalty(id: string) {
     orderBy: desc(loyaltyTransactions.at),
     limit: 50,
   });
-  // Balance = balanceAfterPoints of the most recent txn (or 0 if none).
-  const balancePoints = txns[0]?.balanceAfterPoints ?? 0;
-  // Tier — simple thresholds per spec line 242 (tunable later).
-  const earned = txns
-    .filter((t) => t.kind === 'earn' || t.kind === 'bonus' || t.kind === 'refund_credit')
-    .reduce((s, t) => s + Math.max(0, t.points), 0);
-  const tier =
-    earned >= 5000
-      ? 'platinum'
-      : earned >= 2000
-        ? 'gold'
-        : earned >= 500
-          ? 'silver'
-          : 'bronze';
-  return ok({ balancePoints, lifetimeEarned: earned, tier, transactions: txns });
+  // The balance is the projection the ledger is kept in step with, not "the latest of the 50 rows shown".
+  const acct = await db.query.consumerLoyalty.findFirst({ where: eq(consumerLoyalty.consumerId, id) });
+  const standing = await loyaltyStanding(db, id);
+  return ok({
+    balancePoints: acct?.balancePoints ?? 0,
+    lifetimeEarned: standing.lifetimeEarnedPoints,
+    tier: standing.tier,
+    nextTier: standing.nextTier,
+    pointsToNextTier: standing.pointsToNextTier,
+    transactions: txns,
+  });
 }
 
 export async function adjustLoyalty(input: {

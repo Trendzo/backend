@@ -11,6 +11,8 @@ import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import { consumerLoyalty, loyaltyTransactions } from '@/db/schema/index.js';
 import { ok } from '@/shared/http/envelope.js';
+import { claimDailyReward, claimQuizPoints, dailyRewardState } from '@/shared/loyalty/engagement.js';
+import { loyaltyStanding } from '@/shared/loyalty/tier.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type { TxnListQuery } from './loyalty.validators.js';
 
@@ -48,9 +50,26 @@ export async function getLoyalty(input: { auth: Auth; query: z.infer<typeof TxnL
     offset: query.offset,
   });
 
+  const standing = await loyaltyStanding(db, auth.sub);
   return ok({
     balancePoints,
+    tier: standing.tier,
+    lifetimeEarnedPoints: standing.lifetimeEarnedPoints,
+    nextTier: standing.nextTier,
+    pointsToNextTier: standing.pointsToNextTier,
     total: countRow?.count ?? 0,
     transactions: txns.map(txnOut),
   });
+}
+
+export async function getDailyReward(input: { auth: Auth }) {
+  return ok(await dailyRewardState(input.auth.sub));
+}
+
+export async function claimDaily(input: { auth: Auth }) {
+  return ok(await claimDailyReward(input.auth.sub));
+}
+
+export async function completeQuiz(input: { auth: Auth }) {
+  return ok(await claimQuizPoints(input.auth.sub));
 }

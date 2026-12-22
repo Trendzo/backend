@@ -7,9 +7,7 @@ import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
   consumers,
-  loyaltyTransactions,
   orders,
-  platformConfig,
   promotionConsumerGrants,
   promotionRedemptions,
   promotions,
@@ -22,6 +20,7 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { recordAudit } from '@/shared/audit.js';
+import { consumerIdsInTier, type LoyaltyTier } from '@/shared/loyalty/tier.js';
 import { notify } from '@/shared/notify.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import {
@@ -582,35 +581,7 @@ async function resolveCohort(cohort: string, explicitIds: string[] | undefined):
     const rows = await db.query.consumers.findMany({ columns: { id: true }, limit: 5000 });
     return rows.map((r) => r.id);
   }
-  const tier = cohort.replace('loyalty_', '') as 'bronze' | 'silver' | 'gold' | 'platinum';
-  const cfgRows = await db.query.platformConfig.findMany({
-    where: inArray(platformConfig.key, [
-      'loyalty_tier_silver_min',
-      'loyalty_tier_gold_min',
-      'loyalty_tier_platinum_min',
-    ]),
-  });
-  const silver = (cfgRows.find((c) => c.key === 'loyalty_tier_silver_min')?.value as number | undefined) ?? 500;
-  const gold = (cfgRows.find((c) => c.key === 'loyalty_tier_gold_min')?.value as number | undefined) ?? 2000;
-  const plat = (cfgRows.find((c) => c.key === 'loyalty_tier_platinum_min')?.value as number | undefined) ?? 5000;
-  const bounds: Record<typeof tier, { min: number; max: number | null }> = {
-    bronze: { min: 0, max: silver - 1 },
-    silver: { min: silver, max: gold - 1 },
-    gold: { min: gold, max: plat - 1 },
-    platinum: { min: plat, max: null },
-  };
-  const b = bounds[tier];
-
-  const latestBalances = await db
-    .select({
-      consumerId: loyaltyTransactions.consumerId,
-      bal: sql<number>`(ARRAY_AGG(${loyaltyTransactions.balanceAfterPoints} ORDER BY ${loyaltyTransactions.at} DESC))[1]`,
-    })
-    .from(loyaltyTransactions)
-    .groupBy(loyaltyTransactions.consumerId);
-  return latestBalances
-    .filter((r) => Number(r.bal) >= b.min && (b.max === null || Number(r.bal) <= b.max))
-    .map((r) => r.consumerId);
+  return consumerIdsInTier(db, cohort.replace('loyalty_', '') as LoyaltyTier);
 }
 
 export async function pushTargetedDrop(input: {

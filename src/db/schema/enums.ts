@@ -75,11 +75,6 @@ export const staffInviteStatus = pgEnum('staff_invite_status', [
   'expired',
   'revoked',
 ]);
-export const passwordResetTokenKind = pgEnum('password_reset_token_kind', [
-  'consumer',
-  'retailer',
-  'admin',
-]);
 export const subRoleScope = pgEnum('sub_role_scope', ['admin', 'retailer']);
 
 // ===== Phase 2: Retailer Onboarding =====

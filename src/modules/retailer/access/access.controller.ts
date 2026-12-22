@@ -3,7 +3,6 @@ import type { FastifyBaseLogger } from 'fastify';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
-  passwordResetTokens,
   retailerAccounts,
   retailerStaffInvites,
   retailerStores,
@@ -190,16 +189,6 @@ export async function resetStaffPassword(input: {
     .update(retailerAccounts)
     .set({ passwordHash })
     .where(eq(retailerAccounts.id, target.id));
-  // Invalidate any pending OTP reset tokens so an old emailed code can't
-  // be redeemed after the owner has already set a new password.
-  await db
-    .delete(passwordResetTokens)
-    .where(
-      and(
-        eq(passwordResetTokens.accountKind, 'retailer'),
-        eq(passwordResetTokens.accountId, target.id),
-      ),
-    );
   await recordAudit({
     actor: auth,
     action: 'staff.reset_password',

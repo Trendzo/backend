@@ -897,6 +897,20 @@
       "when": 1794650501000,
       "tag": "0126_driver_cash_reimbursement",
       "breakpoints": true
+    },
+    {
+      "idx": 128,
+      "version": "7",
+      "when": 1794650507000,
+      "tag": "0127_daily_reward_claims",
+      "breakpoints": true
+    },
+    {
+      "idx": 129,
+      "version": "7",
+      "when": 1794650513000,
+      "tag": "0128_drop_password_reset_tokens",
+      "breakpoints": true
     }
   ]
 }

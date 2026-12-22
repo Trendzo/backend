@@ -41,6 +41,7 @@ export * from './inventory.js';
 export * from './community.js';
 export * from './reels.js';
 export * from './moodboards.js';
+export * from './daily-rewards.js';
 export * from './referrals.js';
 export * from './analytics-events.js';
 export * from './notifications-extra.js';

@@ -15,7 +15,10 @@ import { signAccessToken } from '@/shared/auth/jwt.js';
 import { hashPassword, verifyPassword } from '@/shared/auth/password.js';
 import type { OtpLoginBody } from '@/shared/otp/body.js';
 import { verifyOtpPhone } from '@/shared/otp/index.js';
+import { isUniqueViolation } from '@/shared/db/errors.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import { grantWelcomePoints } from '@/shared/loyalty/engagement.js';
+import { insertConsumer } from '@/shared/referrals/code.js';
 import type { LoginBody, SignupBody } from './auth.validators.js';
 
 /**
@@ -144,11 +147,6 @@ export async function retailerSignup(input: { body: z.infer<typeof SignupBody> }
   });
 }
 
-/** Deterministic unique referral code derived from the consumer id (id is unique). */
-function referralCodeFor(consumerId: string): string {
-  return ('CX' + consumerId.slice(4, 12)).toUpperCase();
-}
-
 function shapeConsumer(c: typeof consumers.$inferSelect) {
   return {
     id: c.id,
@@ -181,17 +179,16 @@ export async function consumerOtpLogin(input: { body: z.infer<typeof OtpLoginBod
   });
 
   if (!consumer) {
-    const id = newId(IdPrefix.Consumer);
     try {
-      const inserted = await db
-        .insert(consumers)
-        .values({ id, phone, referralCode: referralCodeFor(id), status: 'active' })
-        .returning();
-      consumer = inserted[0]!;
+      // The account and its welcome bonus commit together or not at all.
+      consumer = await db.transaction(async (tx) => {
+        const created = await insertConsumer(tx, { id: newId(IdPrefix.Consumer), phone, status: 'active' });
+        await grantWelcomePoints(tx, created.id);
+        return created;
+      });
     } catch (err) {
       // Two first-logins racing on the same phone — the loser re-reads the winner's row.
-      const code = (err as { code?: string }).code;
-      if (code !== '23505') throw err;
+      if (!isUniqueViolation(err)) throw err;
       consumer = await db.query.consumers.findFirst({ where: eq(consumers.phone, phone) });
       if (!consumer) {
         throw new AppError(500, ErrorCode.InternalError, 'Could not create account');

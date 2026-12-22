@@ -19,7 +19,6 @@ import {
 } from 'drizzle-orm/pg-core';
 import {
   actorType,
-  passwordResetTokenKind,
   retailerSubRole,
   staffInviteStatus,
   subRoleScope,
@@ -94,37 +93,6 @@ export const impersonationSessionsRelations = relations(impersonationSessions, (
     references: [retailerStores.id],
   }),
 }));
-
-/**
- * Single-use OTP for password reset. We store the bcrypt hash of the code,
- * not the raw value, so a leaked DB row cannot be replayed.
- */
-export const passwordResetTokens = pgTable(
-  'password_reset_tokens',
-  {
-    id: text('id').primaryKey(),
-    accountKind: passwordResetTokenKind('account_kind').notNull(),
-    // Identifier within the chosen account_kind table — admin_accounts.id,
-    // retailer_accounts.id, or consumers.id. Not declared as FK because the
-    // target column varies; integrity is enforced in the route layer.
-    accountId: text('account_id').notNull(),
-    codeHash: text('code_hash').notNull(),
-    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
-    usedAt: timestamp('used_at', { withTimezone: true, mode: 'date' }),
-    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
-      .notNull()
-      .defaultNow(),
-  },
-  (t) => ({
-    accountIdx: uniqueIndex('password_reset_tokens_account_id_idx').on(
-      t.id,
-      t.accountKind,
-      t.accountId,
-    ),
-  }),
-);
-
-export const passwordResetTokensRelations = relations(passwordResetTokens, () => ({}));
 
 /**
  * Pending invites to retailer staff. Once accepted, a row is created in
