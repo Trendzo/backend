@@ -166,7 +166,8 @@ describe('printer host', () => {
   it('takes a LAN address and nothing the server could be turned against', async () => {
     const w = await makePosWorld(app);
     expect((await put(w, { connection: 'network', host: '192.168.1.50', port: 9100 })).statusCode).toBe(200);
-    for (const host of ['127.0.0.1', 'localhost', '169.254.169.254', '10.0.0.5', '172.18.0.2', '::1', '::ffff:127.0.0.1', '0.0.0.0', 'printer.example.com', '192.168.1.50:80', '192.168.1.5\n']) {
+    expect((await put(w, { connection: 'network', host: '10.0.0.5', port: 9100 })).statusCode).toBe(200);
+    for (const host of ['127.0.0.1', 'localhost', '169.254.169.254', '172.31.41.2', '172.17.0.2', '172.18.0.2', '10.0.0.0', '10.1.2.255', '192.168.1.0', '::1', '::ffff:127.0.0.1', '0.0.0.0', 'printer.example.com', '192.168.1.50:80', '192.168.1.5\n']) {
       const res = await put(w, { connection: 'network', host, port: 9100 });
       expect(res.statusCode, host).toBe(422);
     }

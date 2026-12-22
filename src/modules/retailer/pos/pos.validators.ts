@@ -185,7 +185,7 @@ export const PrinterConfigBody = z.object({
   host: z
     .string()
     .max(45)
-    .refine(isLanPrinterHost, 'Printer address must be a LAN IPv4 address (192.168.x.x)')
+    .refine(isLanPrinterHost, 'Printer address must be a private LAN IPv4 address (192.168.x.x or 10.x.x.x)')
     .nullish(),
   port: z.number().int().refine(isPrinterPort, 'Printer port must be 9100-9109').optional(),
   paperWidth: z.union([z.literal(58), z.literal(80)]).optional(),

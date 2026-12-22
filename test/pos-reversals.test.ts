@@ -12,6 +12,7 @@ import { raceAll } from './helpers/money-kit.js';
 import {
   addVariant,
   getSale,
+  dayClose,
   idemKey,
   makePosWorld,
   posCall,
@@ -140,6 +141,33 @@ describe('a void', () => {
     const { fulfilled } = await raceAll(4, () => posCall(w, w.owner.token, 'POST', `/sales/${sold.saleId}/void`, { reason: 'dup' }));
     expect(fulfilled.map((r) => r.statusCode).sort()).toEqual([200, 409, 409, 409]);
     expect(await noteFor(sold.saleId)).toHaveLength(1);
+  });
+});
+
+describe('a void and the drawer', () => {
+  it('a voided cash sale leaves the drawer as it was: counting the float alone closes with no variance', async () => {
+    const w = await makePosWorld(app);
+    const float = 5_000_00;
+    expect((await posCall(w, w.owner.token, 'POST', '/day/open', { openingFloatPaise: float })).statusCode).toBe(200);
+    const sold = await sell(w, { lines: [{ variantId: w.variantId, qty: 2 }] });
+    expect((await posCall(w, w.owner.token, 'POST', `/sales/${sold.saleId}/void`, { reason: 'wrong bill' })).statusCode).toBe(200);
+    const close = await dayClose(w, float);
+    expect(close.statusCode, close.body).toBe(200);
+    const session = posData(close);
+    expect(session.expectedCashPaise).toBe(float);
+    expect(session.cashVariancePaise).toBe(0);
+  });
+
+  it('a voided card sale is in neither the day\'s takings nor the tender mix', async () => {
+    const w = await makePosWorld(app);
+    const card = await sell(w, { method: 'card' });
+    await posCall(w, w.owner.token, 'POST', `/sales/${card.saleId}/void`, { reason: 'wrong bill' });
+    const kept = await sell(w, { method: 'card' });
+    const s = posData(await posCall(w, w.owner.token, 'GET', '/summary'));
+    expect(s.saleCount).toBe(1);
+    expect(s.netSalesPaise).toBe(kept.payablePaise);
+    expect(s.byTender.card).toBe(kept.payablePaise);
+    expect(s.voidCount).toBe(1);
   });
 });
 
