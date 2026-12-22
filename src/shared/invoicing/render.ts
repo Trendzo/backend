@@ -133,6 +133,7 @@ export async function renderCreditNoteDocument(creditNoteId: string): Promise<vo
       cgstPaise: note.cgstReversedPaise,
       sgstPaise: note.sgstReversedPaise,
       igstPaise: note.igstReversedPaise,
+      roundOffPaise: note.roundOffReversedPaise,
       grandTotalPaise: note.grandTotalReversedPaise,
     },
     footer: invoiceFooter(parent),

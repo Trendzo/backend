@@ -172,7 +172,10 @@ describe('a counter return', () => {
     const item = JSON.parse(got.body).data.items[0] as { id: string; netLinePaise: number };
 
     const ret = async (qty: number) => {
-      const amount = Math.round((item.netLinePaise * qty) / 3);
+      // The server prices the return (a share of what was paid, the last unit taking the remainder).
+      const lines = [{ originalSaleItemId: item.id, qty }];
+      const priced = await app.inject({ method: 'POST', url: `/api/v1/retailer/pos/sales/${saleId}/returns/quote`, headers: bearer(token), payload: { lines } });
+      const amount = JSON.parse(priced.body).data.refundPaise as number;
       return app.inject({
         method: 'POST', url: `/api/v1/retailer/pos/sales/${saleId}/returns`, headers: bearer(token),
         payload: { idempotencyKey: newId('idem'), reason: 'r', lines: [{ originalSaleItemId: item.id, qty }], refundTenders: [{ method: 'cash', amountPaise: amount }] },
@@ -190,6 +193,8 @@ describe('a counter return', () => {
     expect(sum((n) => n.subtotalReversedPaise)).toBe(sold.taxableValuePaise);
     expect(sum((n) => n.cgstReversedPaise)).toBe(sold.cgstPaise);
     expect(sum((n) => n.sgstReversedPaise)).toBe(sold.sgstPaise);
-    expect(sum((n) => n.grandTotalReversedPaise)).toBe(sold.grandTotalPaise - sold.roundOffPaise);
+    // The invoice and its notes both carry the rupee round-off, so together they reverse exactly what was paid.
+    expect(sum((n) => n.roundOffReversedPaise)).toBe(sold.roundOffPaise);
+    expect(sum((n) => n.grandTotalReversedPaise)).toBe(sold.grandTotalPaise);
   });
 });

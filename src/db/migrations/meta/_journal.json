@@ -848,6 +848,13 @@
       "when": 1794650459000,
       "tag": "0119_pos_sale_integrity",
       "breakpoints": true
+    },
+    {
+      "idx": 121,
+      "version": "7",
+      "when": 1794650465000,
+      "tag": "0120_pos_reversal_round_off",
+      "breakpoints": true
     }
   ]
 }

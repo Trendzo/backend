@@ -16,6 +16,7 @@ import {
   ReceiptQuery,
   ResolveScanQuery,
   ExchangeSaleBody,
+  ReturnQuoteBody,
   ReturnSaleBody,
   ScanBody,
   DayCloseBody,
@@ -85,6 +86,12 @@ const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
     '/sales/:id/returns',
     { preHandler: requirePermission('pos.refund'), schema: { params: IdParam, body: ReturnSaleBody } },
     async (req) => ctrl.returnSale({ auth: getAuth(req), id: req.params.id, body: req.body }),
+  );
+
+  app.post(
+    '/sales/:id/returns/quote',
+    { preHandler: requirePermission('pos.refund'), schema: { params: IdParam, body: ReturnQuoteBody } },
+    async (req) => ctrl.quoteReturn({ auth: getAuth(req), id: req.params.id, body: req.body }),
   );
 
   app.post(

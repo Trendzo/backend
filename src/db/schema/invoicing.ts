@@ -233,6 +233,8 @@ export const creditNotes = pgTable(
     cgstReversedPaise: integer('cgst_reversed_paise').notNull().default(0),
     sgstReversedPaise: integer('sgst_reversed_paise').notNull().default(0),
     igstReversedPaise: integer('igst_reversed_paise').notNull().default(0),
+    // Signed: a counter sale is paid rounded to the rupee, and its credit note gives back the same figure.
+    roundOffReversedPaise: integer('round_off_reversed_paise').notNull().default(0),
     grandTotalReversedPaise: integer('grand_total_reversed_paise').notNull(),
     pdfUrl: text('pdf_url'),
     pdfKey: text('pdf_key'),
@@ -262,7 +264,7 @@ export const creditNotes = pgTable(
       'credit_notes_money_guard',
       sql`${t.calcVersion} < 2 OR (
         ${t.taxReversedPaise} = ${t.cgstReversedPaise} + ${t.sgstReversedPaise} + ${t.igstReversedPaise}
-        AND ${t.grandTotalReversedPaise} = ${t.subtotalReversedPaise} + ${t.taxReversedPaise}
+        AND ${t.grandTotalReversedPaise} = ${t.subtotalReversedPaise} + ${t.taxReversedPaise} + ${t.roundOffReversedPaise}
       )`,
     ),
   }),

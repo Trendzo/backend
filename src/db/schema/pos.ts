@@ -193,6 +193,9 @@ export const posSaleItems = pgTable(
     taxableValuePaise: integer('taxable_value_paise').notNull(),
     gstPaise: integer('gst_paise').notNull(),
     netLinePaise: integer('net_line_paise').notNull(), // taxable + gst (what this line adds to payable)
+    // The line's share of what the customer actually paid (the sale's rupee round-off spread over its lines): what a
+    // return of the whole line refunds. Σ over the lines = the sale's payable.
+    linePayablePaise: integer('line_payable_paise').notNull().default(0),
   },
   (t) => ({
     saleIdx: index('pos_sale_items_sale_idx').on(t.saleId),

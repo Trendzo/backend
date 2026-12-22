@@ -11,6 +11,7 @@ import { creditNoteLines, creditNotes, invoices } from '@/db/schema/index.js';
 import type { Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
+import { proRataShare } from '@/shared/money/allocate.js';
 import { computeTcs } from '@/shared/money/tcs.js';
 import { MoneyJobKind } from '@/shared/jobs/kinds.js';
 import { enqueueJob } from '@/shared/jobs/outbox.js';
@@ -27,12 +28,6 @@ export type CreditPick =
 
 const COUNTER_KINDS = new Set(['pos_tax_invoice', 'bill_of_supply']);
 
-/** Pro rata share of a line figure for `qty` of `lineQty`; the final unit takes whatever is left, so the shares add up exactly. */
-function share(total: number, lineQty: number, qty: number, creditedQty: number, creditedAmount: number): number {
-  if (creditedQty + qty >= lineQty) return total - creditedAmount;
-  return Math.min(total - creditedAmount, Math.round((total * qty) / lineQty));
-}
-
 export async function insertCreditNote(
   tx: Tx,
   input: {
@@ -41,8 +36,21 @@ export async function insertCreditNote(
     reason: string;
     issuedAt: Date;
     picks: CreditPick[];
+    /**
+     * What the buyer is given back, when that is more or less than taxable value plus tax: a counter sale was rounded
+     * to the rupee when it was paid, and is refunded to the same figure. The difference is the note's round-off.
+     */
+    settledTotalPaise?: number;
   },
-): Promise<{ creditNoteId: string; creditNoteNumber: string }> {
+): Promise<{
+  creditNoteId: string;
+  creditNoteNumber: string;
+  taxablePaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  igstPaise: number;
+  roundOffPaise: number;
+}> {
   if (input.picks.length === 0) throw new AppError(409, ErrorCode.InvalidState, 'A credit note needs at least one line');
   const parent = await tx.query.invoices.findFirst({ where: eq(invoices.id, input.parentInvoiceId) });
   if (!parent) throw new AppError(404, ErrorCode.NotFound, 'Parent invoice not found');
@@ -83,10 +91,10 @@ export async function insertCreditNote(
     if (pick.qty < 1 || c.qty + pick.qty > l.qty) {
       throw new AppError(409, ErrorCode.InvalidState, 'That line is already credited');
     }
-    const taxable = share(l.taxableValuePaise, l.qty, pick.qty, c.qty, c.taxable);
-    const cgst = share(l.cgstPaise, l.qty, pick.qty, c.qty, c.cgst);
-    const sgst = share(l.sgstPaise, l.qty, pick.qty, c.qty, c.sgst);
-    const igst = share(l.igstPaise, l.qty, pick.qty, c.qty, c.igst);
+    const taxable = proRataShare(l.taxableValuePaise, l.qty, pick.qty, c.qty, c.taxable);
+    const cgst = proRataShare(l.cgstPaise, l.qty, pick.qty, c.qty, c.cgst);
+    const sgst = proRataShare(l.sgstPaise, l.qty, pick.qty, c.qty, c.sgst);
+    const igst = proRataShare(l.igstPaise, l.qty, pick.qty, c.qty, c.igst);
     return { invoiceLineId: l.id, qty: pick.qty, taxable, cgst, sgst, igst };
   });
 
@@ -95,6 +103,7 @@ export async function insertCreditNote(
   const cgst = sum((d) => d.cgst);
   const sgst = sum((d) => d.sgst);
   const igst = sum((d) => d.igst);
+  const roundOff = (input.settledTotalPaise ?? taxable + cgst + sgst + igst) - (taxable + cgst + sgst + igst);
 
   const series = COUNTER_KINDS.has(parent.kind) ? DocumentSeries.posCreditNote : DocumentSeries.creditNote;
   const { fiscalYear, sequenceNo, number } = await nextDocumentNumber(tx, {
@@ -123,7 +132,8 @@ export async function insertCreditNote(
     sgstReversedPaise: sgst,
     igstReversedPaise: igst,
     tcsReversedPaise: computeTcs(taxable, parent.tcsRateBpSnap),
-    grandTotalReversedPaise: taxable + cgst + sgst + igst,
+    roundOffReversedPaise: roundOff,
+    grandTotalReversedPaise: taxable + cgst + sgst + igst + roundOff,
     pdfUrl: null,
     issuedAt: input.issuedAt,
   });
@@ -141,7 +151,7 @@ export async function insertCreditNote(
     })),
   );
   await enqueueJob(tx, { kind: MoneyJobKind.DocumentRender, subjectId: creditNoteId });
-  return { creditNoteId, creditNoteNumber: number };
+  return { creditNoteId, creditNoteNumber: number, taxablePaise: taxable, cgstPaise: cgst, sgstPaise: sgst, igstPaise: igst, roundOffPaise: roundOff };
 }
 
 /** The invoice lines of an invoice that cover these counter-sale items (for returns and exchanges). */

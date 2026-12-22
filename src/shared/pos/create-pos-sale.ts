@@ -11,8 +11,9 @@
  *   createPosReturn  — return/exchange against a prior sale (restock + refund + credit note).
  *   quotePosSale     — server-authoritative totals preview (no writes).
  */
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
+import { recordAudit } from '@/shared/audit.js';
 import { casStatus } from '@/shared/db/cas.js';
 import type { DbOrTx, Tx } from '@/shared/db/executor.js';
 import {
@@ -28,7 +29,8 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
-import { counterCreditPicks, fullCreditPicks, insertCreditNote } from '@/shared/invoicing/credit-note.js';
+import { counterCreditPicks, insertCreditNote } from '@/shared/invoicing/credit-note.js';
+import { allocateProportional, proRataShare } from '@/shared/money/allocate.js';
 import {
   posTaxSplitFor,
   pricePosSale,
@@ -38,7 +40,7 @@ import {
 } from './pricing.js';
 import { insertPosInvoice } from './pos-invoice.js';
 import { resolveCustomer, type PosCustomerInput } from './customers.js';
-import { takeOpenDay } from './day-session.js';
+import { expectedCash, takeOpenDay, type DaySession } from './day-session.js';
 import { assertSameRequest, claimKey, requestHash } from './idempotency.js';
 
 type Store = typeof retailerStores.$inferSelect;
@@ -505,27 +507,28 @@ export async function holdPosSale(
 // ───────────────────────── returned-qty accounting ─────────────────────────
 
 type SaleItemRow = typeof posSaleItems.$inferSelect;
+type SaleWithItems = typeof posSales.$inferSelect & { items: SaleItemRow[] };
 
-/**
- * Qty already handed back per ORIGINAL sale line, summed over every completed (non-voided)
- * return / exchange document that references it (`pos_return_lines.original_sale_item_id`).
- */
-export async function loadReturnedQtyByItem(
+/** Per ORIGINAL sale line: the units and the money already handed back by completed returns / exchanges. */
+export type ReturnedByItem = Map<string, { qty: number; refundPaise: number }>;
+
+export async function loadReturnedByItem(
   database: Pick<typeof Db, 'select'>,
   itemIds: string[],
-): Promise<Map<string, number>> {
-  const out = new Map<string, number>();
+): Promise<ReturnedByItem> {
+  const out: ReturnedByItem = new Map();
   if (itemIds.length === 0) return out;
   const rows = await database
     .select({
       itemId: posReturnLines.originalSaleItemId,
       qty: sql<number>`coalesce(sum(${posReturnLines.qty}), 0)::int`,
+      refundPaise: sql<number>`coalesce(sum(${posReturnLines.refundPaise}), 0)::int`,
     })
     .from(posReturnLines)
     .innerJoin(posSales, eq(posSales.id, posReturnLines.returnSaleId))
     .where(and(inArray(posReturnLines.originalSaleItemId, itemIds), eq(posSales.status, 'completed')))
     .groupBy(posReturnLines.originalSaleItemId);
-  for (const r of rows) out.set(r.itemId, Number(r.qty));
+  for (const r of rows) out.set(r.itemId, { qty: Number(r.qty), refundPaise: Number(r.refundPaise) });
   return out;
 }
 
@@ -537,18 +540,23 @@ async function lockSale(tx: Tx, saleId: string): Promise<void> {
   await tx.select({ id: posSales.id }).from(posSales).where(eq(posSales.id, saleId)).for('update');
 }
 
+type ReturnLineRequest = { originalSaleItemId: string; qty: number; restock?: boolean | undefined };
+type ReturnLinePlan = { item: SaleItemRow; qty: number; refundPaise: number; restock: boolean };
+
 /**
- * Validate requested return lines against what was SOLD and what has ALREADY come back.
- * Call inside the transaction, after {@link lockSale}.
+ * Validate requested return lines against what was SOLD and what has ALREADY come back, and price them.
  *  - line not on the sale -> 404; non-positive qty, or a single request asking for more than
  *    was sold (duplicate lines are summed) -> 422;
  *  - requested + already returned > sold -> 409 `pos_return_qty_exceeded` (the double-refund guard).
+ * A line refunds its share of what the customer PAID for it (the rupee round-off included); the unit that completes
+ * the line takes what is left, so any number of partial returns add up to the line to the paisa.
+ * Pure: the quote and the real return both come through here.
  */
-function assertReturnWithinSold(
-  lines: { originalSaleItemId: string; qty: number }[],
+export function planReturn(
+  lines: ReturnLineRequest[],
   itemById: Map<string, SaleItemRow>,
-  returnedByItem: Map<string, number>,
-): void {
+  returned: ReturnedByItem,
+): { plans: ReturnLinePlan[]; refundPaise: number } {
   const requested = new Map<string, number>();
   for (const rl of lines) {
     const orig = itemById.get(rl.originalSaleItemId);
@@ -561,7 +569,7 @@ function assertReturnWithinSold(
   for (const [itemId, want] of requested) {
     const orig = itemById.get(itemId)!;
     if (want > orig.qty) throw AppError.validation('Return qty exceeds purchased qty');
-    const already = returnedByItem.get(itemId) ?? 0;
+    const already = returned.get(itemId)?.qty ?? 0;
     if (already + want > orig.qty) {
       const returnable = Math.max(0, orig.qty - already);
       throw new AppError(
@@ -578,6 +586,149 @@ function assertReturnWithinSold(
         },
       );
     }
+  }
+  const running = new Map([...returned].map(([k, v]) => [k, { ...v }]));
+  const plans: ReturnLinePlan[] = lines.map((rl) => {
+    const item = itemById.get(rl.originalSaleItemId)!;
+    const done = running.get(item.id) ?? { qty: 0, refundPaise: 0 };
+    const refundPaise = proRataShare(item.linePayablePaise, item.qty, rl.qty, done.qty, done.refundPaise);
+    running.set(item.id, { qty: done.qty + rl.qty, refundPaise: done.refundPaise + refundPaise });
+    return { item, qty: rl.qty, refundPaise, restock: rl.restock !== false };
+  });
+  return { plans, refundPaise: plans.reduce((s, p) => s + p.refundPaise, 0) };
+}
+
+/** What returning these lines would refund, with no writes: the figure the till shows before it asks for tenders. */
+export async function quotePosReturn(
+  database: typeof Db,
+  input: { storeId: string; originalSaleId: string; lines: ReturnLineRequest[] },
+): Promise<{ refundPaise: number; lines: { originalSaleItemId: string; qty: number; refundPaise: number }[] }> {
+  const original = await database.query.posSales.findFirst({
+    where: and(eq(posSales.id, input.originalSaleId), eq(posSales.storeId, input.storeId)),
+    with: { items: true },
+  });
+  if (!original) throw new AppError(404, ErrorCode.NotFound, 'Original sale not found');
+  if (original.status !== 'completed') {
+    throw new AppError(409, ErrorCode.InvalidState, 'Can only return against a completed sale');
+  }
+  const returned = await loadReturnedByItem(database, original.items.map((i) => i.id));
+  const { plans, refundPaise } = planReturn(input.lines, new Map(original.items.map((i) => [i.id, i])), returned);
+  return {
+    refundPaise,
+    lines: plans.map((p) => ({ originalSaleItemId: p.item.id, qty: p.qty, refundPaise: p.refundPaise })),
+  };
+}
+
+/**
+ * Take lines of a completed sale back, inside the caller's transaction: price them, put the stock back, and issue
+ * the credit note against the original invoice (same split, round-off settled to what is refunded). Used by return,
+ * exchange and void, which differ only in what they do with the money and the sale rows.
+ */
+async function reverseOriginal(
+  tx: Tx,
+  input: {
+    original: SaleWithItems;
+    lines: ReturnLineRequest[];
+    actorId: string;
+    restockReason: 'pos_return_restock' | 'pos_void_restock';
+    refId: string;
+    creditReason: string;
+  },
+) {
+  const { original } = input;
+  if (!original.invoiceId) {
+    throw new AppError(409, ErrorCode.InvalidState, 'This sale has no invoice, so it cannot be reversed here');
+  }
+  const itemById = new Map(original.items.map((i) => [i.id, i]));
+  const returned = await loadReturnedByItem(tx, original.items.map((i) => i.id));
+  const { plans, refundPaise } = planReturn(input.lines, itemById, returned);
+
+  for (const p of plans) {
+    if (!p.restock) continue;
+    const [updated] = await tx
+      .update(variants)
+      .set({ stock: sql`${variants.stock} + ${p.qty}` })
+      .where(eq(variants.id, p.item.variantId))
+      .returning({ stock: variants.stock });
+    await tx.insert(inventoryAdjustments).values({
+      id: newId(IdPrefix.InventoryAdjustment),
+      variantId: p.item.variantId,
+      delta: p.qty,
+      newStock: updated?.stock ?? 0,
+      reason: input.restockReason,
+      actorKind: 'retailer',
+      actorId: input.actorId,
+      refKind: 'pos_sale',
+      refId: input.refId,
+    });
+  }
+
+  const perItem = new Map<string, number>();
+  for (const p of plans) perItem.set(p.item.id, (perItem.get(p.item.id) ?? 0) + p.qty);
+  const credit = await insertCreditNote(tx, {
+    parentInvoiceId: original.invoiceId,
+    reason: input.creditReason,
+    issuedAt: new Date(),
+    picks: await counterCreditPicks(
+      tx,
+      original.invoiceId,
+      [...perItem].map(([saleItemId, qty]) => ({ saleItemId, qty })),
+    ),
+    settledTotalPaise: refundPaise,
+  });
+  return { plans, refundPaise, credit };
+}
+
+/**
+ * Where a refund may go. By default the money goes back by the method it came in (per method, counting what earlier
+ * returns of the sale already sent back), and cash goes out only if the drawer holds it. A manager can lift both.
+ */
+async function assertRefundAllowed(
+  tx: Tx,
+  input: {
+    session: DaySession;
+    originalSaleId: string;
+    tenders: PosTenderInput[];
+    canOverride: boolean;
+  },
+): Promise<void> {
+  if (input.canOverride || input.tenders.length === 0) return;
+  const legs = await tx
+    .select({
+      method: posPayments.method,
+      direction: posPayments.direction,
+      returnOf: posSales.originalSaleId,
+      total: sql<number>`coalesce(sum(${posPayments.amountPaise}), 0)::int`,
+    })
+    .from(posPayments)
+    .innerJoin(posSales, eq(posSales.id, posPayments.saleId))
+    .where(
+      and(
+        eq(posSales.status, 'completed'),
+        or(eq(posSales.id, input.originalSaleId), eq(posSales.originalSaleId, input.originalSaleId)),
+      ),
+    )
+    .groupBy(posPayments.method, posPayments.direction, posSales.originalSaleId);
+  const room = new Map<string, number>();
+  for (const l of legs) {
+    // The original sale's own collections are what came in; every refund leg of it or of its returns went out.
+    if (l.direction === 'collect' && l.returnOf === null) room.set(l.method, (room.get(l.method) ?? 0) + l.total);
+    if (l.direction === 'refund') room.set(l.method, (room.get(l.method) ?? 0) - l.total);
+  }
+  const asked = new Map<string, number>();
+  for (const t of input.tenders) asked.set(t.method, (asked.get(t.method) ?? 0) + t.amountPaise);
+  for (const [method, amount] of asked) {
+    if (amount > (room.get(method) ?? 0)) {
+      throw new AppError(
+        409,
+        ErrorCode.PosRefundMethod,
+        `This sale was not paid enough by ${method} to refund ${amount} that way: refund it by the method it was paid with, or ask a manager`,
+      );
+    }
+  }
+  const cash = asked.get('cash') ?? 0;
+  if (cash > 0 && cash > (await expectedCash(tx, input.session))) {
+    throw new AppError(409, ErrorCode.PosDrawerShort, 'There is not that much cash in the drawer: ask a manager');
   }
 }
 
@@ -616,11 +767,8 @@ export async function voidPosSale(
     }
     // Void is a FULL reversal (restocks every line, credit-notes the whole invoice); doing that
     // after part of the sale was already returned / exchanged would reverse those units twice.
-    const alreadyReturned = await loadReturnedQtyByItem(
-      tx,
-      sale.items.map((i) => i.id),
-    );
-    if ([...alreadyReturned.values()].some((q) => q > 0)) {
+    const alreadyReturned = await loadReturnedByItem(tx, sale.items.map((i) => i.id));
+    if ([...alreadyReturned.values()].some((r) => r.qty > 0)) {
       throw new AppError(
         409,
         ErrorCode.InvalidState,
@@ -628,50 +776,36 @@ export async function voidPosSale(
       );
     }
 
-    // Restore stock.
-    for (const it of sale.items) {
-      const [updated] = await tx
-        .update(variants)
-        .set({ stock: sql`${variants.stock} + ${it.qty}` })
-        .where(eq(variants.id, it.variantId))
-        .returning({ stock: variants.stock });
-      await tx.insert(inventoryAdjustments).values({
-        id: newId(IdPrefix.InventoryAdjustment),
-        variantId: it.variantId,
-        delta: it.qty,
-        newStock: updated?.stock ?? 0,
-        reason: 'pos_void_restock',
-        actorKind: 'retailer',
-        actorId: input.actorId,
-        refKind: 'pos_sale',
-        refId: sale.id,
-      });
-    }
-
-    await tx
-      .update(posSales)
-      .set({
-        status: 'voided',
-        voidedAt: new Date(),
-        voidReason: input.reason,
-        voidedByAccountId: input.actorId,
-        updatedAt: new Date(),
-      })
-      .where(eq(posSales.id, sale.id));
-
-    // Credit note against the POS invoice (full reversal).
-    let creditNoteId: string | null = null;
-    if (sale.invoiceId) {
-      creditNoteId = (
-        await insertCreditNote(tx, {
-          parentInvoiceId: sale.invoiceId,
-          reason: `Void: ${input.reason}`,
-          issuedAt: new Date(),
-          picks: await fullCreditPicks(tx, sale.invoiceId),
-        })
-      ).creditNoteId;
-    }
-    return { saleId: sale.id, creditNoteId };
+    const { credit } = await reverseOriginal(tx, {
+      original: sale,
+      lines: sale.items.map((i) => ({ originalSaleItemId: i.id, qty: i.qty })),
+      actorId: input.actorId,
+      restockReason: 'pos_void_restock',
+      refId: sale.id,
+      creditReason: `Void: ${input.reason}`,
+    });
+    await casStatus(tx, posSales, sale.id, 'completed', {
+      status: 'voided',
+      voidedAt: new Date(),
+      voidReason: input.reason,
+      voidedByAccountId: input.actorId,
+      updatedAt: new Date(),
+    });
+    // The bill never stood: its invoice is fully credited the day it was issued, so it leaves the GST return and so
+    // does the credit note against it (the two cancel out of the return instead of one being counted alone).
+    await tx.update(invoices).set({ status: 'credited' }).where(eq(invoices.id, sale.invoiceId!));
+    await recordAudit(
+      {
+        actor: { kind: 'retailer', sub: input.actorId },
+        action: 'pos.sale.void',
+        resourceKind: 'pos_sale',
+        resourceId: sale.id,
+        after: { payablePaise: sale.payablePaise, creditNoteId: credit.creditNoteId },
+        note: input.reason,
+      },
+      { tx },
+    );
+    return { saleId: sale.id, creditNoteId: credit.creditNoteId };
   });
 }
 
@@ -683,41 +817,76 @@ export type PosReturnInput = {
   idempotencyKey: string;
   originalSaleId: string;
   reason: string;
-  lines: { originalSaleItemId: string; qty: number; restock?: boolean | undefined }[];
+  lines: ReturnLineRequest[];
   refundTenders: PosTenderInput[];
+  /** A manager may refund by another method and out of an empty drawer. */
+  canOverride: boolean;
 };
+
+/** A key replays the one request it was first used for: that return of that sale in that store. */
+function assertReplayOf(
+  existing: typeof posSales.$inferSelect,
+  input: { originalSaleId: string },
+  hash: string,
+): void {
+  assertSameRequest(existing, hash);
+  if (existing.originalSaleId !== input.originalSaleId) {
+    throw new AppError(409, ErrorCode.IdempotencyConflict, 'This idempotency key was already used for a different request');
+  }
+}
+
+const hasCash = (tenders: PosTenderInput[] | undefined) => (tenders ?? []).some((t) => t.method === 'cash');
+
+/** The credit-note figures of a reversal, as the (negative) ledger columns of the return row. */
+const reversedLedger = (credit: { taxablePaise: number; cgstPaise: number; sgstPaise: number; igstPaise: number; roundOffPaise: number }) => ({
+  taxable: credit.taxablePaise,
+  cgst: credit.cgstPaise,
+  sgst: credit.sgstPaise,
+  igst: credit.igstPaise,
+  tax: credit.cgstPaise + credit.sgstPaise + credit.igstPaise,
+  roundOff: credit.roundOffPaise,
+});
+
+async function insertReturnLines(tx: Tx, returnSaleId: string, plans: ReturnLinePlan[]): Promise<void> {
+  for (const p of plans) {
+    await tx.insert(posReturnLines).values({
+      id: newId(IdPrefix.PosReturnLine),
+      returnSaleId,
+      originalSaleItemId: p.item.id,
+      variantId: p.item.variantId,
+      qty: p.qty,
+      refundPaise: p.refundPaise,
+      restock: p.restock,
+    });
+  }
+}
 
 export async function createPosReturn(
   database: typeof Db,
   input: PosReturnInput,
 ): Promise<{ returnSaleId: string; refundPaise: number; creditNoteId: string | null }> {
-  const replayOf = (existing: typeof posSales.$inferSelect) => {
-    // An idempotency key is bound to ONE return of ONE sale in ONE store.
-    if (existing.storeId !== input.storeId || existing.originalSaleId !== input.originalSaleId) {
-      throw new AppError(
-        409,
-        ErrorCode.IdempotencyConflict,
-        'This idempotency key was already used for a different request',
-      );
-    }
-    // A return row stores its refund as a negative payable.
-    return { returnSaleId: existing.id, refundPaise: -existing.payablePaise, creditNoteId: null };
-  };
-  // Replays answer with the original result BEFORE any over-return check runs.
-  const existing = await database.query.posSales.findFirst({
-    where: eq(posSales.idempotencyKey, input.idempotencyKey),
+  const hash = requestHash({
+    kind: 'return',
+    originalSaleId: input.originalSaleId,
+    reason: input.reason,
+    lines: input.lines,
+    refundTenders: input.refundTenders,
   });
-  if (existing) return replayOf(existing);
-
   return await database.transaction(async (tx) => {
+    const prior = await claimKey(tx, input.storeId, input.idempotencyKey);
+    if (prior) {
+      assertReplayOf(prior, input, hash);
+      // A return row stores its refund as a negative payable.
+      return { returnSaleId: prior.id, refundPaise: -prior.payablePaise, creditNoteId: null };
+    }
     // Row lock on the original sale: concurrent returns of the same sale run one at a time.
     await lockSale(tx, input.originalSaleId);
-    // ...so a same-key request that lost the race sees the winner here and replays it.
-    const raced = await tx.query.posSales.findFirst({
-      where: eq(posSales.idempotencyKey, input.idempotencyKey),
+    const session = await takeOpenDay(tx, {
+      storeId: input.storeId,
+      accountId: input.cashierAccountId,
+      now: new Date(),
+      lock: hasCash(input.refundTenders) ? 'update' : 'share',
     });
-    if (raced) return replayOf(raced);
-    const session = await takeOpenDay(tx, { storeId: input.storeId, accountId: input.cashierAccountId, now: new Date() });
 
     const original = await tx.query.posSales.findFirst({
       where: eq(posSales.id, input.originalSaleId),
@@ -730,53 +899,15 @@ export async function createPosReturn(
       throw new AppError(409, ErrorCode.InvalidState, 'Can only return against a completed sale');
     }
 
-    const itemById = new Map(original.items.map((i) => [i.id, i]));
-    assertReturnWithinSold(
-      input.lines,
-      itemById,
-      await loadReturnedQtyByItem(
-        tx,
-        original.items.map((i) => i.id),
-      ),
-    );
-    let refundPaise = 0;
-    let taxableReversed = 0;
-    let taxReversed = 0;
     const returnSaleId = newId(IdPrefix.PosSale);
-
-    for (const rl of input.lines) {
-      const orig = itemById.get(rl.originalSaleItemId);
-      if (!orig) throw new AppError(404, ErrorCode.NotFound, 'Return line not on original sale');
-      if (rl.qty <= 0 || rl.qty > orig.qty) {
-        throw AppError.validation('Return qty exceeds purchased qty');
-      }
-      // Pro-rata refund off the original line's net (incl. tax) and tax components.
-      const lineRefund = Math.round((orig.netLinePaise * rl.qty) / orig.qty);
-      const lineTaxable = Math.round((orig.taxableValuePaise * rl.qty) / orig.qty);
-      const lineTax = lineRefund - lineTaxable;
-      refundPaise += lineRefund;
-      taxableReversed += lineTaxable;
-      taxReversed += lineTax;
-
-      if (rl.restock !== false) {
-        const [updated] = await tx
-          .update(variants)
-          .set({ stock: sql`${variants.stock} + ${rl.qty}` })
-          .where(eq(variants.id, orig.variantId))
-          .returning({ stock: variants.stock });
-        await tx.insert(inventoryAdjustments).values({
-          id: newId(IdPrefix.InventoryAdjustment),
-          variantId: orig.variantId,
-          delta: rl.qty,
-          newStock: updated?.stock ?? 0,
-          reason: 'pos_return_restock',
-          actorKind: 'retailer',
-          actorId: input.cashierAccountId,
-          refKind: 'pos_sale',
-          refId: returnSaleId,
-        });
-      }
-    }
+    const { plans, refundPaise, credit } = await reverseOriginal(tx, {
+      original,
+      lines: input.lines,
+      actorId: input.cashierAccountId,
+      restockReason: 'pos_return_restock',
+      refId: returnSaleId,
+      creditReason: `Return: ${input.reason}`,
+    });
 
     const refundApplied = input.refundTenders.reduce((s, t) => s + t.amountPaise, 0);
     if (refundApplied !== refundPaise) {
@@ -786,9 +917,14 @@ export async function createPosReturn(
         `Refund tenders (${refundApplied}) must equal the refund due (${refundPaise})`,
       );
     }
+    await assertRefundAllowed(tx, {
+      session,
+      originalSaleId: original.id,
+      tenders: input.refundTenders,
+      canOverride: input.canOverride,
+    });
 
-    const cgst = Math.floor(taxReversed / 2);
-    const sgst = taxReversed - cgst;
+    const r = reversedLedger(credit);
     await tx.insert(posSales).values({
       id: returnSaleId,
       storeId: input.storeId,
@@ -796,6 +932,7 @@ export async function createPosReturn(
       status: 'completed',
       daySessionId: session.id,
       note: `Return: ${input.reason}`,
+      customerId: original.customerId,
       customerNameSnap: original.customerNameSnap,
       customerPhoneSnap: original.customerPhoneSnap,
       customerGstinSnap: original.customerGstinSnap,
@@ -804,60 +941,42 @@ export async function createPosReturn(
       storeGstinSnap: original.storeGstinSnap,
       storeStateCodeSnap: original.storeStateCodeSnap,
       storeAddressSnap: original.storeAddressSnap,
+      taxSplitKind: original.taxSplitKind,
       pricingMode: original.pricingMode,
       // Stored as negative ledger values — this row reduces the day's takings.
       itemsGrossPaise: -refundPaise,
-      taxableValuePaise: -taxableReversed,
-      cgstPaise: -cgst,
-      sgstPaise: -sgst,
-      taxPaise: -taxReversed,
+      taxableValuePaise: -r.taxable,
+      cgstPaise: -r.cgst,
+      sgstPaise: -r.sgst,
+      igstPaise: -r.igst,
+      taxPaise: -r.tax,
+      roundOffPaise: -r.roundOff,
       payablePaise: -refundPaise,
       originalSaleId: original.id,
       idempotencyKey: input.idempotencyKey,
+      requestHash: hash,
       completedAt: new Date(),
     });
-
-    for (const rl of input.lines) {
-      const orig = itemById.get(rl.originalSaleItemId)!;
-      const lineRefund = Math.round((orig.netLinePaise * rl.qty) / orig.qty);
-      await tx.insert(posReturnLines).values({
-        id: newId(IdPrefix.PosReturnLine),
-        returnSaleId,
-        originalSaleItemId: rl.originalSaleItemId,
-        variantId: orig.variantId,
-        qty: rl.qty,
-        refundPaise: lineRefund,
-        restock: rl.restock !== false,
-      });
-    }
-
-    for (const t of input.refundTenders) {
-      await tx.insert(posPayments).values({
-        id: newId(IdPrefix.PosPayment),
-        saleId: returnSaleId,
-        method: t.method,
-        direction: 'refund',
-        amountPaise: t.amountPaise,
-        reference: t.reference ?? null,
-      });
-    }
-
-    let creditNoteId: string | null = null;
-    if (original.invoiceId) {
-      creditNoteId = (
-        await insertCreditNote(tx, {
-          parentInvoiceId: original.invoiceId,
-          reason: `Return: ${input.reason}`,
-          issuedAt: new Date(),
-          picks: await counterCreditPicks(
-            tx,
-            original.invoiceId,
-            input.lines.map((l) => ({ saleItemId: l.originalSaleItemId, qty: l.qty })),
-          ),
-        })
-      ).creditNoteId;
-    }
-    return { returnSaleId, refundPaise, creditNoteId };
+    await insertReturnLines(tx, returnSaleId, plans);
+    await insertTenders(tx, returnSaleId, 'refund', input.refundTenders);
+    await recordAudit(
+      {
+        actor: { kind: 'retailer', sub: input.cashierAccountId },
+        action: 'pos.sale.return',
+        resourceKind: 'pos_sale',
+        resourceId: returnSaleId,
+        after: {
+          originalSaleId: original.id,
+          refundPaise,
+          refundTenders: input.refundTenders.map((t) => ({ method: t.method, amountPaise: t.amountPaise })),
+          creditNoteId: credit.creditNoteId,
+          managerOverride: input.canOverride,
+        },
+        note: input.reason,
+      },
+      { tx },
+    );
+    return { returnSaleId, refundPaise, creditNoteId: credit.creditNoteId };
   });
 }
 
@@ -871,29 +990,21 @@ type PosExchangeResult = {
   creditNoteId: string | null;
 };
 
-/**
- * Rebuild an exchange's result from its stored rows for an idempotent replay. A key is bound to
- * ONE exchange of ONE sale in ONE store; reuse for anything else is a conflict, not a replay.
- */
+/** Rebuild an exchange's result from its stored rows for an idempotent replay. */
 async function exchangeReplay(
-  q: Pick<typeof Db, 'select' | 'query'>,
+  tx: Tx,
   existing: typeof posSales.$inferSelect,
-  input: { storeId: string; originalSaleId: string },
+  input: { originalSaleId: string },
+  hash: string,
 ): Promise<PosExchangeResult> {
-  if (existing.storeId !== input.storeId || existing.originalSaleId !== input.originalSaleId) {
-    throw new AppError(
-      409,
-      ErrorCode.IdempotencyConflict,
-      'This idempotency key was already used for a different request',
-    );
-  }
-  const returned = await q
+  assertReplayOf(existing, input, hash);
+  const returned = await tx
     .select({ refundPaise: posReturnLines.refundPaise })
     .from(posReturnLines)
     .where(eq(posReturnLines.returnSaleId, existing.id));
   const returnRefundPaise = returned.reduce((s, l) => s + l.refundPaise, 0);
   const invoice = existing.invoiceId
-    ? await q.query.invoices.findFirst({
+    ? await tx.query.invoices.findFirst({
         where: eq(invoices.id, existing.invoiceId),
         columns: { invoiceNumber: true },
       })
@@ -916,7 +1027,7 @@ export type PosExchangeInput = {
   originalSaleId: string;
   reason: string;
   /** Lines from the original sale being handed back. */
-  returnLines: { originalSaleItemId: string; qty: number; restock?: boolean | undefined }[];
+  returnLines: ReturnLineRequest[];
   /** Replacement variants being sold. */
   newLines: PosLineInput[];
   /** Used when the new items cost MORE than the returned ones (net > 0). */
@@ -924,6 +1035,7 @@ export type PosExchangeInput = {
   /** Used when the returned items are worth MORE (net < 0) — refund the difference. */
   refundTenders?: PosTenderInput[] | undefined;
   pricingMode?: PosPricingMode | undefined;
+  canOverride: boolean;
 };
 
 /**
@@ -931,116 +1043,68 @@ export type PosExchangeInput = {
  * variant(s), settling only the NET difference. Modelled as ONE net `posSales` row
  * (`originalSaleId` set) with the new items as `posSaleItems`, the returned items as
  * `posReturnLines`, one net payment leg, a NEW tax invoice for the new items, and a credit
- * note against the original invoice for the returned items. New + returned sides share the
- * original's `taxSplitKind` (same customer) so the net GST split guard always holds.
+ * note against the original invoice for the returned items. The row takes the original's
+ * tax split (same customer), so the net GST guard always holds.
  */
 export async function createPosExchange(
   database: typeof Db,
   input: PosExchangeInput,
-): Promise<{
-  exchangeSaleId: string;
-  newInvoiceId: string;
-  newInvoiceNumber: string;
-  returnRefundPaise: number;
-  newPayablePaise: number;
-  netPaise: number;
-  creditNoteId: string | null;
-}> {
-  // Replays answer with the original result BEFORE any over-return check runs.
-  const existing = await database.query.posSales.findFirst({
-    where: eq(posSales.idempotencyKey, input.idempotencyKey),
-  });
-  if (existing) return await exchangeReplay(database, existing, input);
-
-  const store = await loadActiveStore(database, input.storeId);
+): Promise<PosExchangeResult> {
   const newLines = mergeLines(input.newLines);
-
-  const original = await database.query.posSales.findFirst({
-    where: eq(posSales.id, input.originalSaleId),
-    with: { items: true },
-  });
-  if (!original || original.storeId !== store.id) {
-    throw new AppError(404, ErrorCode.NotFound, 'Original sale not found');
-  }
-  if (original.status !== 'completed') {
-    throw new AppError(409, ErrorCode.InvalidState, 'Can only exchange against a completed sale');
-  }
-
-  // New side inherits the original's tax treatment (same customer) so the net split stays valid.
-  const taxSplitKind = posTaxSplitFor(store.stateCode, original.customerGstinSnap ?? undefined);
-  const { pricing } = await resolvePricingVariants(database, store.id, newLines);
-  const newPriced = pricePosSale({
-    variants: pricing,
-    lines: newLines,
-    gstScheme: store.gstScheme,
-    taxSplitKind,
-    ...(input.pricingMode !== undefined && { pricingMode: input.pricingMode }),
+  const store = await loadActiveStore(database, input.storeId);
+  const hash = requestHash({
+    kind: 'exchange',
+    originalSaleId: input.originalSaleId,
+    reason: input.reason,
+    returnLines: input.returnLines,
+    newLines: [...newLines].sort((a, b) => (a.variantId < b.variantId ? -1 : 1)),
+    collectTenders: input.collectTenders,
+    refundTenders: input.refundTenders,
+    pricingMode: input.pricingMode,
   });
 
-  const exchangeSaleId = newId(IdPrefix.PosSale);
-
-  const result = await database.transaction(async (tx) => {
-    // Row lock on the original sale: concurrent returns/exchanges of it run one at a time.
+  return await database.transaction(async (tx) => {
+    const prior = await claimKey(tx, store.id, input.idempotencyKey);
+    if (prior) return await exchangeReplay(tx, prior, input, hash);
     await lockSale(tx, input.originalSaleId);
-    // ...so a same-key request that lost the race replays the winner instead of failing.
-    const raced = await tx.query.posSales.findFirst({
-      where: eq(posSales.idempotencyKey, input.idempotencyKey),
+    const session = await takeOpenDay(tx, {
+      storeId: store.id,
+      accountId: input.cashierAccountId,
+      now: new Date(),
+      lock: hasCash(input.refundTenders) ? 'update' : 'share',
     });
-    if (raced) return { replay: await exchangeReplay(tx, raced, input) };
-    // The pre-transaction read had no lock; re-check the sale is still completed.
-    const locked = await tx.query.posSales.findFirst({
+
+    const original = await tx.query.posSales.findFirst({
       where: eq(posSales.id, input.originalSaleId),
-      columns: { status: true },
+      with: { items: true },
     });
-    if (locked?.status !== 'completed') {
+    if (!original || original.storeId !== store.id) {
+      throw new AppError(404, ErrorCode.NotFound, 'Original sale not found');
+    }
+    if (original.status !== 'completed') {
       throw new AppError(409, ErrorCode.InvalidState, 'Can only exchange against a completed sale');
     }
-    const session = await takeOpenDay(tx, { storeId: store.id, accountId: input.cashierAccountId, now: new Date() });
 
-    const itemById = new Map(original.items.map((i) => [i.id, i]));
-    assertReturnWithinSold(
-      input.returnLines,
-      itemById,
-      await loadReturnedQtyByItem(
-        tx,
-        original.items.map((i) => i.id),
-      ),
-    );
+    // The new side is priced like any sale, and shares the original's tax treatment (same customer).
+    const { pricing } = await resolvePricingVariants(tx, store.id, newLines);
+    const newPriced = pricePosSale({
+      variants: pricing,
+      lines: newLines,
+      gstScheme: store.gstScheme,
+      taxSplitKind: original.taxSplitKind,
+      ...(input.pricingMode !== undefined && { pricingMode: input.pricingMode }),
+    });
+    const exchangeSaleId = newId(IdPrefix.PosSale);
 
-    // ── Return side: restock + accumulate reversed value ──
-    let refundValue = 0;
-    let taxableReversed = 0;
-    let taxReversed = 0;
-    for (const rl of input.returnLines) {
-      const orig = itemById.get(rl.originalSaleItemId);
-      if (!orig) throw new AppError(404, ErrorCode.NotFound, 'Return line not on original sale');
-      if (rl.qty <= 0 || rl.qty > orig.qty) {
-        throw AppError.validation('Return qty exceeds purchased qty');
-      }
-      const lineRefund = Math.round((orig.netLinePaise * rl.qty) / orig.qty);
-      const lineTaxable = Math.round((orig.taxableValuePaise * rl.qty) / orig.qty);
-      refundValue += lineRefund;
-      taxableReversed += lineTaxable;
-      taxReversed += lineRefund - lineTaxable;
-      if (rl.restock !== false) {
-        const [updated] = await tx
-          .update(variants)
-          .set({ stock: sql`${variants.stock} + ${rl.qty}` })
-          .where(eq(variants.id, orig.variantId))
-          .returning({ stock: variants.stock });
-        await tx.insert(inventoryAdjustments).values({
-          id: newId(IdPrefix.InventoryAdjustment),
-          variantId: orig.variantId,
-          delta: rl.qty,
-          newStock: updated?.stock ?? 0,
-          reason: 'pos_return_restock',
-          actorKind: 'retailer',
-          actorId: input.cashierAccountId,
-          refKind: 'pos_sale',
-          refId: exchangeSaleId,
-        });
-      }
-    }
+    // ── Return side: restock, and a credit note against the original invoice ──
+    const { plans, refundPaise: R, credit } = await reverseOriginal(tx, {
+      original,
+      lines: input.returnLines,
+      actorId: input.cashierAccountId,
+      restockReason: 'pos_return_restock',
+      refId: exchangeSaleId,
+      creditReason: `Exchange return: ${input.reason}`,
+    });
 
     // ── New side: decrement stock atomically (never oversell) ──
     for (const l of newLines) {
@@ -1069,7 +1133,6 @@ export async function createPosExchange(
 
     // ── Net settlement ──
     const N = newPriced.payablePaise;
-    const R = refundValue;
     const net = N - R;
     const collect = input.collectTenders ?? [];
     const refund = input.refundTenders ?? [];
@@ -1077,27 +1140,24 @@ export async function createPosExchange(
     let changePaise = 0;
     if (net > 0) {
       if (refund.length > 0) throw AppError.validation('No refund tenders when the customer owes a difference');
-      const applied = collect.reduce((s, t) => s + t.amountPaise, 0);
-      if (applied !== net) {
-        throw new AppError(400, ErrorCode.ValidationError, `Payments (${applied}) must equal the amount due (${net})`);
-      }
-      tenderedPaise = collect.reduce((s, t) => s + (t.tenderedPaise ?? t.amountPaise), 0);
-      changePaise = Math.max(0, tenderedPaise - net);
+      ({ tenderedPaise, changePaise } = validateTenders(collect, net));
     } else if (net < 0) {
       if (collect.length > 0) throw AppError.validation('No collect tenders when refunding a difference');
       const applied = refund.reduce((s, t) => s + t.amountPaise, 0);
       if (applied !== -net) {
         throw new AppError(400, ErrorCode.ValidationError, `Refund (${applied}) must equal the refund due (${-net})`);
       }
+      await assertRefundAllowed(tx, {
+        session,
+        originalSaleId: original.id,
+        tenders: refund,
+        canOverride: input.canOverride,
+      });
     } else if (collect.length > 0 || refund.length > 0) {
       throw AppError.validation('An even exchange takes no tenders');
     }
 
-    // Split the reversed tax by the same kind the net row uses, so the GST guard holds.
-    const retCgst = taxSplitKind === 'inter_state' ? 0 : Math.floor(taxReversed / 2);
-    const retSgst = taxSplitKind === 'inter_state' ? 0 : taxReversed - retCgst;
-    const retIgst = taxSplitKind === 'inter_state' ? taxReversed : 0;
-
+    const r = reversedLedger(credit);
     await tx.insert(posSales).values({
       id: exchangeSaleId,
       storeId: store.id,
@@ -1105,6 +1165,7 @@ export async function createPosExchange(
       status: 'completed',
       daySessionId: session.id,
       note: `Exchange: ${input.reason}`,
+      customerId: original.customerId,
       customerNameSnap: original.customerNameSnap,
       customerPhoneSnap: original.customerPhoneSnap,
       customerGstinSnap: original.customerGstinSnap,
@@ -1113,64 +1174,31 @@ export async function createPosExchange(
       storeGstinSnap: store.gstin,
       storeStateCodeSnap: store.stateCode,
       storeAddressSnap: store.address,
-      taxSplitKind,
+      taxSplitKind: original.taxSplitKind,
       pricingMode: input.pricingMode ?? 'tax_inclusive',
       // Net ledger — returned value nets down the new sale so the day reconciles on one row.
       itemsGrossPaise: newPriced.itemsGrossPaise - R,
       lineDiscountPaise: newPriced.lineDiscountPaise,
       billDiscountPaise: 0,
-      taxableValuePaise: newPriced.taxableValuePaise - taxableReversed,
-      cgstPaise: newPriced.cgstPaise - retCgst,
-      sgstPaise: newPriced.sgstPaise - retSgst,
-      igstPaise: newPriced.igstPaise - retIgst,
-      taxPaise: newPriced.taxPaise - taxReversed,
-      roundOffPaise: newPriced.roundOffPaise,
+      taxableValuePaise: newPriced.taxableValuePaise - r.taxable,
+      cgstPaise: newPriced.cgstPaise - r.cgst,
+      sgstPaise: newPriced.sgstPaise - r.sgst,
+      igstPaise: newPriced.igstPaise - r.igst,
+      taxPaise: newPriced.taxPaise - r.tax,
+      roundOffPaise: newPriced.roundOffPaise - r.roundOff,
       payablePaise: net,
       tenderedPaise,
       changePaise,
       originalSaleId: original.id,
       idempotencyKey: input.idempotencyKey,
+      requestHash: hash,
       completedAt: new Date(),
     });
 
     const newSaleItemIds = await insertSaleItems(tx, exchangeSaleId, newPriced);
-
-    for (const rl of input.returnLines) {
-      const orig = itemById.get(rl.originalSaleItemId)!;
-      const lineRefund = Math.round((orig.netLinePaise * rl.qty) / orig.qty);
-      await tx.insert(posReturnLines).values({
-        id: newId(IdPrefix.PosReturnLine),
-        returnSaleId: exchangeSaleId,
-        originalSaleItemId: rl.originalSaleItemId,
-        variantId: orig.variantId,
-        qty: rl.qty,
-        refundPaise: lineRefund,
-        restock: rl.restock !== false,
-      });
-    }
-
-    for (const t of collect) {
-      await tx.insert(posPayments).values({
-        id: newId(IdPrefix.PosPayment),
-        saleId: exchangeSaleId,
-        method: t.method,
-        direction: 'collect',
-        amountPaise: t.amountPaise,
-        tenderedPaise: t.tenderedPaise ?? null,
-        changePaise: t.method === 'cash' ? Math.max(0, (t.tenderedPaise ?? t.amountPaise) - t.amountPaise) : 0,
-        reference: t.reference ?? null,
-      });
-    }
-    for (const t of refund) {
-      await tx.insert(posPayments).values({
-        id: newId(IdPrefix.PosPayment),
-        saleId: exchangeSaleId,
-        method: t.method,
-        direction: 'refund',
-        amountPaise: t.amountPaise,
-        reference: t.reference ?? null,
-      });
-    }
+    await insertReturnLines(tx, exchangeSaleId, plans);
+    await insertTenders(tx, exchangeSaleId, 'collect', collect);
+    await insertTenders(tx, exchangeSaleId, 'refund', refund);
 
     // New tax invoice for the new items.
     const { invoiceId, invoiceNumber } = await insertPosInvoice(tx, {
@@ -1184,50 +1212,46 @@ export async function createPosExchange(
       },
       lines: newPriced.lines,
       saleItemIds: newSaleItemIds,
-      taxSplitKind,
+      taxSplitKind: original.taxSplitKind,
       cgstPaise: newPriced.cgstPaise,
       roundOffPaise: newPriced.roundOffPaise,
     });
     await tx.update(posSales).set({ invoiceId }).where(eq(posSales.id, exchangeSaleId));
+    await recordAudit(
+      {
+        actor: { kind: 'retailer', sub: input.cashierAccountId },
+        action: 'pos.sale.exchange',
+        resourceKind: 'pos_sale',
+        resourceId: exchangeSaleId,
+        after: { originalSaleId: original.id, returnRefundPaise: R, newPayablePaise: N, netPaise: net, managerOverride: input.canOverride },
+        note: input.reason,
+      },
+      { tx },
+    );
 
-    // Credit note against the original invoice for the returned items.
-    let creditNoteId: string | null = null;
-    if (original.invoiceId && refundValue > 0) {
-      creditNoteId = (
-        await insertCreditNote(tx, {
-          parentInvoiceId: original.invoiceId,
-          reason: `Exchange return: ${input.reason}`,
-          issuedAt: new Date(),
-          picks: await counterCreditPicks(
-            tx,
-            original.invoiceId,
-            input.returnLines.map((l) => ({ saleItemId: l.originalSaleItemId, qty: l.qty })),
-          ),
-        })
-      ).creditNoteId;
-    }
-
-    return { invoiceId, invoiceNumber, refundValue, newPayable: N, net, creditNoteId };
+    return {
+      exchangeSaleId,
+      newInvoiceId: invoiceId,
+      newInvoiceNumber: invoiceNumber,
+      returnRefundPaise: R,
+      newPayablePaise: N,
+      netPaise: net,
+      creditNoteId: credit.creditNoteId,
+    };
   });
-
-  if ('replay' in result) return result.replay;
-
-  return {
-    exchangeSaleId,
-    newInvoiceId: result.invoiceId,
-    newInvoiceNumber: result.invoiceNumber,
-    returnRefundPaise: result.refundValue,
-    newPayablePaise: result.newPayable,
-    netPaise: result.net,
-    creditNoteId: result.creditNoteId,
-  };
 }
 
 // ───────────────────────── internal writers ─────────────────────────
 
 async function insertSaleItems(tx: Tx, saleId: string, priced: PosPricing): Promise<string[]> {
   const ids: string[] = [];
-  for (const l of priced.lines) {
+  // What the customer paid is shared over the lines by what each costs, so the rupee round-off lands on a line and a
+  // return of every line refunds the payable to the paisa.
+  const payableShares = allocateProportional(
+    priced.payablePaise,
+    priced.lines.map((l) => l.netLinePaise),
+  );
+  for (const [i, l] of priced.lines.entries()) {
     const id = newId(IdPrefix.PosSaleItem);
     ids.push(id);
     await tx.insert(posSaleItems).values({
@@ -1250,6 +1274,7 @@ async function insertSaleItems(tx: Tx, saleId: string, priced: PosPricing): Prom
       taxableValuePaise: l.taxableValuePaise,
       gstPaise: l.gstPaise,
       netLinePaise: l.netLinePaise,
+      linePayablePaise: payableShares[i]!,
     });
   }
   return ids;

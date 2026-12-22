@@ -1,5 +1,6 @@
 import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { recordAudit } from '@/shared/audit.js';
+import { isAllowed } from '@/shared/permissions.js';
 import { closeDay, reopenDay, sessionCash } from '@/shared/pos/day-session.js';
 import { istDate, istDayRange } from '@/shared/time/ist.js';
 import { and, desc, eq, gte, ilike, inArray, isNull, lt, or, sql } from 'drizzle-orm';
@@ -24,7 +25,8 @@ import {
   createPosExchange,
   createPosReturn,
   holdPosSale,
-  loadReturnedQtyByItem,
+  loadReturnedByItem,
+  quotePosReturn,
   quotePosSale,
   voidPosSale,
 } from '@/shared/pos/create-pos-sale.js';
@@ -55,6 +57,7 @@ import type {
   QuoteBody,
   ReceiptQuery,
   ResolveScanQuery,
+  ReturnQuoteBody,
   ReturnSaleBody,
   ScanBody,
   SummaryQuery,
@@ -69,6 +72,15 @@ async function getStoreId(retailerId: string): Promise<string> {
   });
   if (!retailer?.storeId) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
   return retailer.storeId;
+}
+
+/** Whether the caller is a manager at the till (may refund by another method and out of an empty drawer). Read from the DB, not the token. */
+async function isManager(retailerId: string): Promise<boolean> {
+  const account = await db.query.retailerAccounts.findFirst({
+    where: eq(retailerAccounts.id, retailerId),
+    columns: { subRole: true },
+  });
+  return account?.subRole ? isAllowed('retailer', account.subRole, 'pos.manage') : false;
 }
 
 // ───────────────────────── lookup (scan/search) ─────────────────────────
@@ -281,8 +293,14 @@ export async function returnSale(input: { auth: Auth; id: string; body: z.infer<
     reason: input.body.reason,
     lines: input.body.lines,
     refundTenders: input.body.refundTenders,
+    canOverride: await isManager(input.auth.sub),
   });
   return ok(result);
+}
+
+export async function quoteReturn(input: { auth: Auth; id: string; body: z.infer<typeof ReturnQuoteBody> }) {
+  const storeId = await getStoreId(input.auth.sub);
+  return ok(await quotePosReturn(db, { storeId, originalSaleId: input.id, lines: input.body.lines }));
 }
 
 export async function exchangeSale(input: { auth: Auth; id: string; body: z.infer<typeof ExchangeSaleBody> }) {
@@ -298,6 +316,7 @@ export async function exchangeSale(input: { auth: Auth; id: string; body: z.infe
     collectTenders: input.body.collectTenders,
     refundTenders: input.body.refundTenders,
     pricingMode: input.body.pricingMode,
+    canOverride: await isManager(input.auth.sub),
   });
   return ok(result);
 }
@@ -357,7 +376,7 @@ export async function getSale(input: { auth: Auth; id: string }) {
   if (!sale) throw new AppError(404, ErrorCode.NotFound, 'Sale not found');
   // Per original line: how much has already come back through completed returns / exchanges, so
   // the app can cap the return qty picker (the server enforces it regardless, 409).
-  const returned = await loadReturnedQtyByItem(
+  const returned = await loadReturnedByItem(
     db,
     sale.items.map((i) => i.id),
   );
@@ -368,7 +387,7 @@ export async function getSale(input: { auth: Auth; id: string }) {
       ? { id: invoice.id, invoiceNumber: invoice.invoiceNumber, pdfUrl: await documentPdfUrl(invoice) }
       : null,
     items: sale.items.map((i) => {
-      const returnedQty = returned.get(i.id) ?? 0;
+      const returnedQty = returned.get(i.id)?.qty ?? 0;
       return { ...i, returnedQty, returnableQty: Math.max(0, i.qty - returnedQty) };
     }),
   });

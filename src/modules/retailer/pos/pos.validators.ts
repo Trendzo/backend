@@ -111,6 +111,19 @@ export const VoidSaleBody = z.object({
   reason: z.string().min(1).max(240),
 });
 
+/** The lines of a return, priced by the server before any tender is asked for. */
+export const ReturnQuoteBody = z.object({
+  lines: z
+    .array(
+      z.object({
+        originalSaleItemId: z.string().min(1),
+        qty: z.number().int().positive(),
+        restock: z.boolean().optional(),
+      }),
+    )
+    .min(1),
+});
+
 export const ReturnSaleBody = z.object({
   idempotencyKey: z.string().min(8).max(120),
   reason: z.string().min(1).max(240),
