@@ -5,6 +5,7 @@ import * as ctrl from './invoicing.controller.js';
 import {
   GenerateGstReturnBody,
   IssueCommissionInvoiceBody,
+  RepairDocumentsBody,
   IssueCreditNoteBody,
   IssueInvoiceBody,
 } from './invoicing.validators.js';
@@ -52,6 +53,12 @@ const adminInvoicingRoutes: FastifyPluginAsyncZod = async (app) => {
       schema: { body: IssueCommissionInvoiceBody },
     },
     async (req) => ctrl.issueCommissionInvoiceManual({ auth: getAuth(req), body: req.body }),
+  );
+
+  app.post(
+    '/invoices/repair',
+    { preHandler: requirePermission('invoicing.issue'), schema: { body: RepairDocumentsBody } },
+    async (req) => ctrl.repairDocumentsManual({ auth: getAuth(req), body: req.body, requestId: req.id }),
   );
 };
 

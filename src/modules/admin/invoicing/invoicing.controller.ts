@@ -15,6 +15,7 @@ import {
   issueInvoiceForOrder,
 } from '@/shared/invoicing/issuance.js';
 import { buildGstr1ForPeriod, gstr1ToCsv } from '@/shared/invoicing/gstr1.js';
+import { repairDocuments } from '@/shared/invoicing/repair-documents.js';
 import { generateTcsReconciliationCsv } from '@/shared/settlement/tcs-csv.js';
 import { issueCommissionInvoiceForPayout } from '@/shared/settlement/commission-invoice.js';
 import type {
@@ -22,6 +23,7 @@ import type {
   IssueCommissionInvoiceBody,
   IssueCreditNoteBody,
   IssueInvoiceBody,
+  RepairDocumentsBody,
 } from './invoicing.validators.js';
 
 export async function listGstReturns() {
@@ -138,4 +140,28 @@ export async function issueCreditNoteManual(input: {
     return issued;
   });
   return ok(result);
+}
+
+/**
+ * Find and fix the tax documents that should exist and do not. It only issues what the system would have issued
+ * by itself, from the same stored facts, so the control is who ran it: each repaired document has an audit row that
+ * commits with it. A dry run (the default) reports exactly what a real run would do.
+ */
+export async function repairDocumentsManual(input: { auth: Auth; body: z.infer<typeof RepairDocumentsBody>; requestId?: string | undefined }) {
+  const report = await repairDocuments(db, {
+    dryRun: input.body.dryRun,
+    onRepaired: (tx, done) =>
+      recordAudit(
+        {
+          actor: input.auth,
+          action: `invoice.repair_${done.step}`,
+          resourceKind: 'invoice',
+          resourceId: done.subjectId,
+          after: done.detail,
+          ...(input.requestId ? { requestId: input.requestId } : {}),
+        },
+        { tx },
+      ),
+  });
+  return ok(report);
 }

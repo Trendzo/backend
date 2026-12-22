@@ -73,7 +73,7 @@ class DryRunRollback extends Error {
   }
 }
 
-async function inRepairTx<T>(database: typeof Db, dryRun: boolean, work: (tx: Parameters<Parameters<typeof Db.transaction>[0]>[0]) => Promise<T>): Promise<T> {
+export async function inRepairTx<T>(database: typeof Db, dryRun: boolean, work: (tx: Parameters<Parameters<typeof Db.transaction>[0]>[0]) => Promise<T>): Promise<T> {
   let out: { value: T } | undefined;
   try {
     await database.transaction(async (tx) => {

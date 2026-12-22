@@ -16,6 +16,11 @@ export const IssueCreditNoteBody = z.object({
   reason: z.string().trim().min(1).max(500),
 });
 
+/** A repair previews by default: nothing is written unless the caller says so. */
+export const RepairDocumentsBody = z.object({
+  dryRun: z.boolean().default(true),
+});
+
 export const IssueCommissionInvoiceBody = z.object({
   payoutId: z.string().trim().min(1),
 });
