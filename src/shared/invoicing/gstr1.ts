@@ -80,7 +80,11 @@ function placeOf(inv: { placeOfSupply: string | null; invoiceNumber: string }): 
 /** An online order is sold through ClosetX; everything else (counter sale, commission invoice) is the issuer's own supply. */
 const channelOf = (inv: { orderId: string | null }): 'online' | 'counter' => (inv.orderId ? 'online' : 'counter');
 
-export async function loadGstFacts(input: { scope: GstScope; start: Date; end: Date }): Promise<GstFact[]> {
+/**
+ * Every document line a period's books are made of: invoice lines issued in it, and credit-note lines raised in
+ * it with the invoice line each reverses. One definition for the returns and the profit report.
+ */
+export async function loadDocumentLines(input: { scope: GstScope; start: Date; end: Date }) {
   const { scope, start, end } = input;
   const invoiceScope =
     scope.kind === 'seller'
@@ -135,6 +139,11 @@ export async function loadGstFacts(input: { scope: GstScope; start: Date; end: D
     .innerJoin(invoiceLines, eq(invoiceLines.id, creditNoteLines.invoiceLineId))
     .innerJoin(invoices, eq(invoices.id, creditNotes.parentInvoiceId))
     .where(and(invoiceScope, gte(creditNotes.issuedAt, start), lt(creditNotes.issuedAt, end)));
+  return { invoiceRows, noteRows };
+}
+
+export async function loadGstFacts(input: { scope: GstScope; start: Date; end: Date }): Promise<GstFact[]> {
+  const { invoiceRows, noteRows } = await loadDocumentLines(input);
 
   // A document cannot be edited, so a line issued without an HSN takes the product's current one: adding the code
   // to the product is how the seller completes an earlier period.

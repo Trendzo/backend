@@ -30,6 +30,7 @@ import {
 } from '@/db/schema/index.js';
 import type { DbOrTx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { snapshotSaleCosts } from '@/shared/inventory/cost.js';
 import { resolveGstRateBp } from '@/shared/pos/gst-rates.js';
 import type { PricingBreakdown } from '@/shared/discounts/types.js';
 import {
@@ -517,6 +518,7 @@ export async function placeOrder(
         netLinePaise: netLine,
       });
     }
+    await snapshotSaleCosts(tx, { orderId });
 
     // Payment row. Wallet already collected its portion; the gateway only charges
     // the remainder. When wallet fully covers the order the remainder is 0 and the

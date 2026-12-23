@@ -14,6 +14,8 @@ import {
   unique,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import { orderItems } from './orders.js';
+import { posSaleItems } from './pos.js';
 import { variants } from './products.js';
 import { retailerStores } from './store.js';
 
@@ -338,5 +340,32 @@ export const supplierPaymentAllocations = pgTable(
     }),
     amountGuard: check('supplier_payment_allocations_amount_guard', sql`${t.amountPaise} > 0`),
     billIdx: index('supplier_payment_allocations_bill_idx').on(t.billId),
+  }),
+);
+
+/** What each sold unit had cost when it was sold; no row means unknown then. Apart from the sale rows, which buyers read. */
+export const orderItemCosts = pgTable(
+  'order_item_costs',
+  {
+    orderItemId: text('order_item_id')
+      .primaryKey()
+      .references(() => orderItems.id, { onDelete: 'cascade' }),
+    unitCostPaise: bigint('unit_cost_paise', { mode: 'number' }).notNull(),
+  },
+  (t) => ({
+    amountGuard: check('order_item_costs_amount_guard', sql`${t.unitCostPaise} >= 0`),
+  }),
+);
+
+export const posSaleItemCosts = pgTable(
+  'pos_sale_item_costs',
+  {
+    posSaleItemId: text('pos_sale_item_id')
+      .primaryKey()
+      .references(() => posSaleItems.id, { onDelete: 'cascade' }),
+    unitCostPaise: bigint('unit_cost_paise', { mode: 'number' }).notNull(),
+  },
+  (t) => ({
+    amountGuard: check('pos_sale_item_costs_amount_guard', sql`${t.unitCostPaise} >= 0`),
   }),
 );

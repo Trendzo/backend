@@ -1,6 +1,6 @@
 /**
- * The export pack of one seller (or of ClosetX) for one return period: the portal JSON and the spreadsheet of
- * registers, stored privately, recorded in `export_runs`. Generating again makes a new run; old ones stay.
+ * The export pack of one seller (or of ClosetX) for one return period: the portal JSON, the spreadsheet of
+ * registers and the Tally vouchers, stored privately, recorded in `export_runs`. Generating again makes a new run; old ones stay.
  */
 import { createHash } from 'node:crypto';
 import { desc, eq, isNull } from 'drizzle-orm';
@@ -13,7 +13,11 @@ import { gstr1Tables, loadGstr1, type GstFact, type GstTable } from '@/shared/in
 import { getPlatformEntity } from '@/shared/platform-entity.js';
 import { getSignedReadUrl, isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
 import { istDate, parseReturnPeriod } from '@/shared/time/ist.js';
+import { payables } from '@/shared/purchases/ledger.js';
+import { purchaseRegister } from '@/shared/purchases/register.js';
 import { buildGstr1Json } from './gstr1-json.js';
+import { purchaseTables } from './purchase-sheets.js';
+import { buildTallyXml, purchaseVouchers, salesVouchers } from './tally-xml.js';
 import { writeWorkbook } from './xlsx.js';
 
 export type ExportScope = { kind: 'seller'; storeId: string } | { kind: 'platform' };
@@ -59,13 +63,27 @@ export async function createGstExport(input: { scope: ExportScope; period: strin
   const { facts, gstr1 } = await loadGstr1({ scope: input.scope, period: input.period });
   const period = parseReturnPeriod(input.period);
   const json = buildGstr1Json({ gstin: await filingGstin(input.scope, facts), period, gstr1 });
-  const workbook = await writeWorkbook([registerTable(facts, 'invoice'), registerTable(facts, 'credit_note'), ...gstr1Tables(gstr1)]);
+  // ClosetX's own pack is its sales only; a seller's carries what she bought too.
+  const bought =
+    input.scope.kind === 'seller'
+      ? await purchaseRegister(input.scope.storeId, istDate(period.start), istDate(new Date(period.end.getTime() - 1)))
+      : null;
+  const workbook = await writeWorkbook([
+    registerTable(facts, 'invoice'),
+    registerTable(facts, 'credit_note'),
+    ...gstr1Tables(gstr1),
+    ...(input.scope.kind === 'seller' && bought
+      ? purchaseTables(bought, await payables(db, input.scope.storeId, istDate(new Date())), istDate(new Date()))
+      : []),
+  ]);
+  const tally = buildTallyXml([...salesVouchers(facts), ...(bought ? purchaseVouchers(bought) : [])]);
 
   const runId = newId('exp');
   const files: ExportFile[] = [];
   for (const file of [
     { name: `gstr1-${input.period}.json`, body: Buffer.from(JSON.stringify(json), 'utf8'), contentType: 'application/json' },
     { name: `ca-pack-${input.period}.xlsx`, body: workbook, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+    { name: `tally-${input.period}.xml`, body: Buffer.from(tally, 'utf8'), contentType: 'application/xml' },
   ]) {
     const up = await uploadObject(file.body, {
       folder: folderOf(input.scope),

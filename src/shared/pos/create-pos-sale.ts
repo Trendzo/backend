@@ -28,6 +28,7 @@ import {
   retailerStores,
   variants,
 } from '@/db/schema/index.js';
+import { snapshotSaleCosts } from '@/shared/inventory/cost.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { counterCreditPicks, insertCreditNote } from '@/shared/invoicing/credit-note.js';
@@ -1277,5 +1278,6 @@ async function insertSaleItems(tx: Tx, saleId: string, priced: PosPricing): Prom
       linePayablePaise: payableShares[i]!,
     });
   }
+  await snapshotSaleCosts(tx, { posSaleId: saleId });
   return ids;
 }

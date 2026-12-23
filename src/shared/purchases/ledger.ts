@@ -84,14 +84,16 @@ export async function payables(exec: Executor, storeId: string, today: string) {
 /** Spend by category between two dates, returns deducted, voided entries left out. */
 export async function expenseTotals(exec: Executor, storeId: string, from: string, to: string) {
   const res = await exec.execute(sql`
-    SELECT category, sum(taxable)::bigint AS taxable, sum(tax)::bigint AS tax FROM (
+    SELECT category, sum(taxable)::bigint AS taxable, sum(tax)::bigint AS tax,
+           coalesce(sum(tax) FILTER (WHERE itc_status = 'ineligible'), 0)::bigint AS unclaimable
+    FROM (
       SELECT l.expense_category AS category, l.taxable_paise AS taxable,
-             l.cgst_paise + l.sgst_paise + l.igst_paise + l.cess_paise AS tax
+             l.cgst_paise + l.sgst_paise + l.igst_paise + l.cess_paise AS tax, l.itc_status
       FROM purchase_bill_lines l JOIN purchase_bills b ON b.id = l.bill_id
       WHERE b.store_id = ${storeId} AND b.status IN ('posted', 'reversed')
         AND l.expense_category IS NOT NULL AND b.bill_date BETWEEN ${from} AND ${to}
       UNION ALL
-      SELECT l.expense_category, -rl.taxable_paise, -(rl.cgst_paise + rl.sgst_paise + rl.igst_paise + rl.cess_paise)
+      SELECT l.expense_category, -rl.taxable_paise, -(rl.cgst_paise + rl.sgst_paise + rl.igst_paise + rl.cess_paise), l.itc_status
       FROM purchase_return_lines rl
       JOIN purchase_returns r ON r.id = rl.return_id
       JOIN purchase_bill_lines l ON l.id = rl.bill_line_id
@@ -101,5 +103,6 @@ export async function expenseTotals(exec: Executor, storeId: string, from: strin
     category: r.category!,
     taxablePaise: Number(r.taxable),
     taxPaise: Number(r.tax),
+    unclaimableTaxPaise: Number(r.unclaimable),
   }));
 }

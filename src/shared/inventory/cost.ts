@@ -24,3 +24,19 @@ export async function setCost(tx: Executor, variantId: string, costPaise: number
     .values({ variantId, costPaise })
     .onConflictDoUpdate({ target: variantCosts.variantId, set: { costPaise, updatedAt: sql`now()` } });
 }
+
+/**
+ * Record what the units of a new sale had cost, inside the sale's transaction. A product whose cost is not
+ * known yet gets no row: unknown is not zero.
+ */
+export async function snapshotSaleCosts(tx: Executor, sale: { posSaleId: string } | { orderId: string }): Promise<void> {
+  await tx.execute(
+    'orderId' in sale
+      ? sql`INSERT INTO order_item_costs (order_item_id, unit_cost_paise)
+            SELECT i.id, c.cost_paise FROM order_items i JOIN variant_costs c ON c.variant_id = i.variant_id
+             WHERE i.order_id = ${sale.orderId}`
+      : sql`INSERT INTO pos_sale_item_costs (pos_sale_item_id, unit_cost_paise)
+            SELECT i.id, c.cost_paise FROM pos_sale_items i JOIN variant_costs c ON c.variant_id = i.variant_id
+             WHERE i.sale_id = ${sale.posSaleId}`,
+  );
+}

@@ -44,7 +44,7 @@ describe('the retailer export pack', () => {
     const res = await generate(world.retailerToken, month());
     expect(res.statusCode, res.body).toBe(200);
     const run = data(res) as { id: string; files: { name: string; sha256: string; downloadUrl: string }[] };
-    expect(run.files.map((f) => f.name)).toEqual([`gstr1-${month()}.json`, `ca-pack-${month()}.xlsx`]);
+    expect(run.files.map((f) => f.name)).toEqual([`gstr1-${month()}.json`, `ca-pack-${month()}.xlsx`, `tally-${month()}.xml`]);
 
     const [row] = await db.select().from(exportRuns).where(eq(exportRuns.id, run.id));
     for (const file of row!.files) {
@@ -57,7 +57,7 @@ describe('the retailer export pack', () => {
 
     const book = new ExcelJS.Workbook();
     await book.xlsx.load(memoryObjects.get(row!.files[1]!.key)!.body as unknown as ArrayBuffer);
-    expect(book.worksheets.map((s) => s.name)).toEqual(['Sales', 'Credit notes', 'B2B', 'B2CL', 'B2CS', 'CDNR', 'CDNUR', 'HSN B2B', 'HSN B2C', 'Documents', 'Marketplace']);
+    expect(book.worksheets.map((s) => s.name)).toEqual(['Sales', 'Credit notes', 'B2B', 'B2CL', 'B2CS', 'CDNR', 'CDNUR', 'HSN B2B', 'HSN B2C', 'Documents', 'Marketplace', 'Purchases', 'Purchase returns', 'Expenses', 'Outstanding']);
     expect(String(book.getWorksheet('Sales')!.getRow(1).getCell(1).value)).toContain('prepared for review');
     expect(book.getWorksheet('Sales')!.rowCount).toBe(3);
 

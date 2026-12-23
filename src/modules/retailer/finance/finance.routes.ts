@@ -9,7 +9,7 @@ import { CreateBillBody, ListBillsQuery, ReturnBody, SaveBillBody } from './bill
 import * as payments from './payments.controller.js';
 import { AllocationsBody, ExpenseBody, ListPaymentsQuery, PaymentBody, VoidBody } from './payments.validators.js';
 import * as reports from './reports.controller.js';
-import { ExpenseSummaryQuery } from './reports.controller.js';
+import { CostBody, CostsQuery, ExpenseSummaryQuery, ProfitQuery } from './reports.controller.js';
 import * as suppliers from './suppliers.controller.js';
 import { CreateSupplierBody, ListSuppliersQuery, UpdateSupplierBody } from './suppliers.validators.js';
 
@@ -87,6 +87,15 @@ const retailerFinanceRoutes: FastifyPluginAsyncZod = async (app) => {
 
   app.get('/suppliers/:id/ledger', { ...view, schema: { params: IdParam } }, async (req) =>
     reports.ledger({ auth: getAuth(req), id: req.params.id }),
+  );
+  app.get('/profit', { ...view, schema: { querystring: ProfitQuery } }, async (req) =>
+    reports.profit({ auth: getAuth(req), query: req.query }),
+  );
+  app.get('/costs', { ...view, schema: { querystring: CostsQuery } }, async (req) =>
+    reports.costs({ auth: getAuth(req), query: req.query }),
+  );
+  app.put('/costs/:variantId', { ...manage, schema: { params: z.object({ variantId: z.string().min(1) }), body: CostBody } }, async (req) =>
+    reports.changeCost({ auth: getAuth(req), variantId: req.params.variantId, body: req.body }),
   );
   app.get('/payables', view, async (req) => reports.outstanding({ auth: getAuth(req) }));
   app.get('/expenses/summary', { ...view, schema: { querystring: ExpenseSummaryQuery } }, async (req) =>
