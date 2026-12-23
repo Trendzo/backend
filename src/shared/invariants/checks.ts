@@ -380,6 +380,46 @@ const stockLedger = sqlCheck({
     WHERE v.stock <> coalesce(t.s, 0)`,
 });
 
+// ───────────────────────────── buy side ─────────────────────────────
+
+const billOverpaid = sqlCheck({
+  key: 'bill_overpaid',
+  title: 'Purchase bill paid for more than it is owed',
+  rule: 'What is set against a supplier bill, plus what was returned on it, never exceeds what it asked for.',
+  query: () => sql`
+    SELECT b.id, jsonb_build_object('storeId', b.store_id, 'payablePaise', b.payable_paise, 'paidPaise', a.paid, 'returnedPaise', r.back) AS detail
+    FROM purchase_bills b
+    CROSS JOIN LATERAL (SELECT coalesce(sum(amount_paise), 0) AS paid FROM supplier_payment_allocations WHERE bill_id = b.id) a
+    CROSS JOIN LATERAL (SELECT coalesce(sum(payable_reduction_paise), 0) AS back FROM purchase_returns WHERE bill_id = b.id) r
+    WHERE a.paid + r.back > b.payable_paise`,
+});
+
+const paymentOverallocated = sqlCheck({
+  key: 'payment_overallocated',
+  title: 'Supplier payment set against more than it paid',
+  rule: 'A payment is never set against bills for more than its amount, and a voided one against none.',
+  query: () => sql`
+    SELECT p.id, jsonb_build_object('storeId', p.store_id, 'amountPaise', p.amount_paise, 'allocatedPaise', sum(a.amount_paise)) AS detail
+    FROM supplier_payments p JOIN supplier_payment_allocations a ON a.payment_id = p.id
+    GROUP BY p.id
+    HAVING sum(a.amount_paise) > p.amount_paise OR p.voided_at IS NOT NULL`,
+});
+
+const itcLinkDangling = sqlCheck({
+  key: 'itc_link_dangling',
+  title: 'GSTR-2B decision points at nothing',
+  rule: 'A purchase document a retailer linked to a GSTR-2B line exists and belongs to that store.',
+  query: () => sql`
+    SELECT d.store_id || ':' || d.line_key AS id, jsonb_build_object('linkKind', d.link_kind, 'linkId', d.link_id) AS detail
+    FROM itc_decisions d
+    WHERE d.link_id IS NOT NULL AND NOT CASE d.link_kind
+      WHEN 'purchase_bill' THEN EXISTS (SELECT 1 FROM purchase_bills x WHERE x.id = d.link_id AND x.store_id = d.store_id)
+      WHEN 'purchase_return' THEN EXISTS (SELECT 1 FROM purchase_returns x WHERE x.id = d.link_id AND x.store_id = d.store_id)
+      WHEN 'commission_invoice' THEN EXISTS (SELECT 1 FROM invoices x WHERE x.id = d.link_id AND x.store_id = d.store_id)
+      ELSE EXISTS (SELECT 1 FROM credit_notes x JOIN invoices i ON i.id = x.parent_invoice_id WHERE x.id = d.link_id AND i.store_id = d.store_id)
+    END`,
+});
+
 // ───────────────────────────── seller statement ─────────────────────────────
 
 /** Not SQL: the identity is between two computations, so it is evaluated with the functions that pay. */
@@ -542,6 +582,9 @@ export const INVARIANT_CHECKS: readonly InvariantCheck[] = [
   payoutTcsSnapshot,
   statementBalance,
   stockLedger,
+  billOverpaid,
+  paymentOverallocated,
+  itcLinkDangling,
   commissionInvoices,
   commissionGstin,
   posDayCash,

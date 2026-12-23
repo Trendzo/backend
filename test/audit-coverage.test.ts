@@ -50,8 +50,8 @@ const MONEY_CONTROLLERS = [
  */
 const KNOWN_GAPS: Record<string, string> = {};
 
-function compliant(name: string): boolean {
-  const file = resolve(process.cwd(), 'src/modules/admin', `${name}.controller.ts`);
+function compliant(name: string, portal: 'admin' | 'retailer' = 'admin'): boolean {
+  const file = resolve(process.cwd(), 'src/modules', portal, `${name}.controller.ts`);
   const source = readFileSync(file, 'utf8');
   const audits = source.match(/recordAudit\(/g)?.length ?? 0;
   const auditsInTx = source.match(/\{\s*tx\s*[,}]/g)?.length ?? 0;
@@ -64,6 +64,11 @@ describe('admin money controllers write audit rows in the money transaction', ()
   it('every controller is compliant or explicitly listed as a known gap, and the list only shrinks', () => {
     const notCompliant = MONEY_CONTROLLERS.filter((c) => !compliant(c)).sort();
     expect(notCompliant).toEqual(Object.keys(KNOWN_GAPS).sort());
+  });
+
+  // A retailer's own books: no approval, but every change still leaves its trail in the same transaction.
+  it.each(['bills', 'payments', 'suppliers', 'reports'])('retailer finance %s writes are audited in their transaction', (name) => {
+    expect(compliant(`finance/${name}`, 'retailer')).toBe(true);
   });
 
   it('every listed controller exists', () => {
