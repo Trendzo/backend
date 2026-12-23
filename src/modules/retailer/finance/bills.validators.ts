@@ -16,7 +16,8 @@ const BillLine = z
     qty: z.number().int().min(1).max(1_000_000),
     unitCostPaise: paise,
     discountPaise: paise.optional(),
-    rateBp: z.number().int().min(0).max(4_000).optional(),
+    /** Absent or null: not entered yet (a draft only). */
+    rateBp: z.number().int().min(0).max(4_000).nullable().optional(),
     cessPaise: paise.optional(),
     itcStatus: z.enum(['eligible', 'ineligible', 'deferred']).optional(),
   })

@@ -73,15 +73,20 @@ async function moveForPayment(
 const lockSupplier = (tx: Tx, supplierId: string) =>
   tx.select({ id: suppliers.id }).from(suppliers).where(eq(suppliers.id, supplierId)).for('update');
 
-/** Money paid ahead cannot be both handed back and set against a bill. */
-async function assertAdvanceCovered(tx: Tx, storeId: string, supplierId: string) {
+/** Money paid ahead and neither set against a bill nor handed back. */
+async function advanceHeld(tx: Tx, storeId: string, supplierId: string): Promise<number> {
   const res = await tx.execute(sql`
     SELECT coalesce(sum(CASE WHEN p.direction = 'out'
              THEN p.amount_paise - coalesce((SELECT sum(amount_paise) FROM supplier_payment_allocations a WHERE a.payment_id = p.id), 0)
              ELSE -p.amount_paise END), 0)::bigint AS advance
     FROM supplier_payments p
     WHERE p.store_id = ${storeId} AND p.supplier_id = ${supplierId} AND p.voided_at IS NULL`);
-  if (Number((res.rows[0] as { advance: string }).advance) < 0) {
+  return Number((res.rows[0] as { advance: string }).advance);
+}
+
+/** Money paid ahead cannot be both handed back and set against a bill. */
+async function assertAdvanceCovered(tx: Tx, storeId: string, supplierId: string) {
+  if ((await advanceHeld(tx, storeId, supplierId)) < 0) {
     throw new AppError(409, ErrorCode.InvalidState, 'That is more than the advance held with this supplier');
   }
 }
@@ -136,6 +141,22 @@ async function oldestFirst(tx: Tx, storeId: string, supplierId: string, amountPa
     left -= Math.max(share, 0);
     return share > 0 ? [{ billId: b.id, amountPaise: share }] : [];
   });
+}
+
+/** What is already set, plus as much of the unused money as the unpaid bills and the advance allow. */
+async function topUp(
+  tx: Tx,
+  storeId: string,
+  payment: { supplierId: string | null; amountPaise: number },
+  current: Allocation[],
+): Promise<Allocation[]> {
+  const unused = payment.amountPaise - current.reduce((n, a) => n + a.amountPaise, 0);
+  const spare = Math.min(unused, await advanceHeld(tx, storeId, payment.supplierId!));
+  const merged = new Map(current.map((a) => [a.billId, a.amountPaise]));
+  for (const a of await oldestFirst(tx, storeId, payment.supplierId!, Math.max(spare, 0))) {
+    merged.set(a.billId, (merged.get(a.billId) ?? 0) + a.amountPaise);
+  }
+  return [...merged].map(([billId, amountPaise]) => ({ billId, amountPaise }));
 }
 
 export async function recordPayment(tx: Tx, input: PaymentInput & { storeId: string; actorId: string }) {
@@ -211,7 +232,7 @@ async function findPayment(exec: Executor, storeId: string, paymentId: string) {
 
 const allocatedBills = (exec: Executor, paymentId: string) =>
   exec
-    .select({ billId: supplierPaymentAllocations.billId })
+    .select({ billId: supplierPaymentAllocations.billId, amountPaise: supplierPaymentAllocations.amountPaise })
     .from(supplierPaymentAllocations)
     .where(eq(supplierPaymentAllocations.paymentId, paymentId));
 
@@ -269,22 +290,27 @@ export async function voidPayment(
  * Set what a payment is allocated to, as a whole: how an advance settles a later bill, and how a wrong
  * allocation is corrected. Sending the same list again changes nothing.
  */
-export async function setAllocations(tx: Tx, input: { storeId: string; paymentId: string; allocations: Allocation[] }) {
+export async function setAllocations(
+  tx: Tx,
+  /** No list: keep what is set and apply the rest of this payment to the oldest due bills. */
+  input: { storeId: string; paymentId: string; allocations?: Allocation[] | undefined },
+) {
   const found = await findPayment(tx, input.storeId, input.paymentId);
   if (found.direction !== 'out' || !found.supplierId || found.expenseBillId) {
     throw new AppError(409, ErrorCode.InvalidState, 'Only a payment made to a supplier can be allocated');
   }
-  assertWithin(input.allocations, found.amountPaise);
   await lockSupplier(tx, found.supplierId);
-  const before = (await allocatedBills(tx, found.id)).map((a) => a.billId);
-  await lockBills(tx, [...new Set([...before, ...input.allocations.map((a) => a.billId)])]);
+  const current = await allocatedBills(tx, found.id);
+  const allocations = input.allocations ?? (await topUp(tx, input.storeId, found, current));
+  assertWithin(allocations, found.amountPaise);
+  await lockBills(tx, [...new Set([...current, ...allocations].map((a) => a.billId))]);
   const payment = await lockPayment(tx, input.storeId, found.id);
   await tx.delete(supplierPaymentAllocations).where(eq(supplierPaymentAllocations.paymentId, payment.id));
-  await assertPayable(tx, input.storeId, payment.supplierId, input.allocations);
-  if (input.allocations.length > 0) {
+  await assertPayable(tx, input.storeId, payment.supplierId, allocations);
+  if (allocations.length > 0) {
     await tx
       .insert(supplierPaymentAllocations)
-      .values(input.allocations.map((a) => ({ ...a, paymentId: payment.id, storeId: input.storeId })));
+      .values(allocations.map((a) => ({ ...a, paymentId: payment.id, storeId: input.storeId })));
   }
   await assertAdvanceCovered(tx, input.storeId, found.supplierId);
   return payment;

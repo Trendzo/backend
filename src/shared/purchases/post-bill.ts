@@ -43,8 +43,12 @@ export async function postBill(
   if (lines.length === 0) throw AppError.validation('Add at least one line before posting');
 
   const { ctx, supplier } = await billContext(tx, input.storeId, bill);
+  // Where the supplier can charge tax, a missing rate is an omission, not nil-rated: nil is entered as 0.
+  const taxed = ctx.supplierRegistered || ctx.reverseCharge;
+  const unrated = lines.find((l) => l.rateBp === null);
+  if (taxed && unrated) throw AppError.validation(`Choose the GST rate for: ${unrated.description}`);
   const computed = lines.map((l) =>
-    computeBillLine({ ...l, expenseCategory: l.expenseCategory as ExpenseCategory | null }, ctx),
+    computeBillLine({ ...l, rateBp: l.rateBp ?? 0, expenseCategory: l.expenseCategory as ExpenseCategory | null }, ctx),
   );
   for (const [i, line] of computed.entries()) {
     await tx.update(purchaseBillLines).set(line).where(eq(purchaseBillLines.id, lines[i]!.id));

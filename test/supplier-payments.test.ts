@@ -39,9 +39,9 @@ const ok = async (...args: Parameters<typeof call>) => {
 const supplier = (openingBalancePaise = 0) =>
   ok('POST', '/finance/suppliers', { name: `Vendor ${++seq}`, openingBalancePaise });
 /** A posted bill of `amount` (an unregistered supplier's, so no tax). */
-async function bill(supplierId: string, amount: number) {
+async function bill(supplierId: string, amount: number, extra: { dueDate?: string } = {}) {
   const draft = await ok('POST', '/finance/purchase-bills', {
-    clientKey: key(), supplierId, supplierBillNo: `P-${++seq}`, billDate: today,
+    clientKey: key(), supplierId, supplierBillNo: `P-${++seq}`, billDate: today, ...extra,
     lines: [{ expenseCategory: 'supplies', description: 'Hangers', qty: 1, unitCostPaise: amount }],
   });
   return ok('POST', `/finance/purchase-bills/${draft.id}/post`);
@@ -78,15 +78,25 @@ describe('supplier payments', () => {
 
   it('settles the oldest due bills first when no list is sent, and none when the list is empty', async () => {
     const s = await supplier();
-    const first = await bill(s.id, 100_00);
-    const second = await bill(s.id, 100_00);
-    expect((await pay(s.id, 50_00, { allocations: [] })).status).toBe(200);
-    expect((await standing(s.id)).advancePaise).toBe(50_00);
-    expect((await pay(s.id, 130_00)).status).toBe(200);
+    const dueIn = (days: number) => istDate(new Date(Date.now() + days * 86_400_000));
+    // The later-due bill is entered first, so entry order cannot pass for due order.
+    const later = await bill(s.id, 100_00, { dueDate: dueIn(30) });
+    const sooner = await bill(s.id, 100_00, { dueDate: dueIn(1) });
+    const advance = (await ok('POST', '/finance/payments', { supplierId: s.id, amountPaise: 50_00, method: 'upi', paidDate: today, clientKey: key(), allocations: [] })).id;
     const owed = async (id: string) => (await ok('GET', `/finance/purchase-bills/${id}`)).outstandingPaise;
-    expect((await owed(first.id)) + (await owed(second.id))).toBe(70_00);
-    expect([await owed(first.id), await owed(second.id)]).toContain(0);
-    await expectAgreement(s.id, 20_00);
+    expect((await standing(s.id)).advancePaise).toBe(50_00);
+    expect((await pay(s.id, 80_00)).status).toBe(200);
+    expect([await owed(sooner.id), await owed(later.id)]).toEqual([20_00, 100_00]);
+
+    // The advance is then applied the same way, and only once.
+    const unused = async () =>
+      (await ok('GET', `/finance/payments?supplierId=${s.id}`)).find((p: { id: string }) => p.id === advance).unallocatedPaise;
+    expect(await unused()).toBe(50_00);
+    await ok('PUT', `/finance/payments/${advance}/allocations`, {});
+    await ok('PUT', `/finance/payments/${advance}/allocations`, {});
+    expect([await owed(sooner.id), await owed(later.id)]).toEqual([0, 70_00]);
+    expect(await unused()).toBe(0);
+    await expectAgreement(s.id, 70_00);
   });
 
   it('never pays a bill twice, however many ask at once', async () => {

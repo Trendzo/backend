@@ -1,6 +1,6 @@
 /** A draft bill as it is stored: checked references, computed lines and header. */
 import { and, eq, inArray } from 'drizzle-orm';
-import { financeAttachments, purchaseBillLines, variants } from '@/db/schema/index.js';
+import { financeAttachments, productListings, purchaseBillLines, variants } from '@/db/schema/index.js';
 import type { Executor, Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
@@ -22,15 +22,18 @@ export type BillDraft = {
 
 /** Every variant and attachment named must be this store's own: a clear 404 rather than a foreign-key error. */
 async function assertOwnReferences(exec: Executor, storeId: string, draft: BillDraft) {
+  const hsnOf = new Map<string, string | null>();
   const ids = [...new Set(draft.lines.flatMap((l) => (l.variantId ? [l.variantId] : [])))];
   if (ids.length > 0) {
     const found = await exec
-      .select({ id: variants.id, pricePaise: variants.pricePaise })
+      .select({ id: variants.id, pricePaise: variants.pricePaise, hsn: productListings.hsn })
       .from(variants)
+      .innerJoin(productListings, eq(productListings.id, variants.listingId))
       .where(and(eq(variants.storeId, storeId), inArray(variants.id, ids)));
     if (found.length !== ids.length) throw new AppError(404, ErrorCode.NotFound, 'Product not found');
     // An unpriced variant is a draft's placeholder, replaced when real sizes are added: a bill must not pin it.
     if (found.some((v) => v.pricePaise === 0)) throw AppError.validation('Set a selling price on the product first');
+    for (const v of found) hsnOf.set(v.id, v.hsn);
   }
   if (draft.attachmentId) {
     const [file] = await exec
@@ -39,13 +42,14 @@ async function assertOwnReferences(exec: Executor, storeId: string, draft: BillD
       .where(and(eq(financeAttachments.storeId, storeId), eq(financeAttachments.id, draft.attachmentId)));
     if (!file) throw new AppError(404, ErrorCode.NotFound, 'Attachment not found');
   }
+  return hsnOf;
 }
 
 /** The header and lines a draft is stored as. */
 export async function prepareDraft(tx: Tx, storeId: string, draft: BillDraft) {
-  await assertOwnReferences(tx, storeId, draft);
+  const hsnOf = await assertOwnReferences(tx, storeId, draft);
   const { supplier, ctx } = await billContext(tx, storeId, draft);
-  const lines = draft.lines.map((l) => computeBillLine(l, ctx));
+  const lines = draft.lines.map((l) => computeBillLine({ ...l, hsn: l.hsn ?? hsnOf.get(l.variantId ?? '') }, ctx));
   const billDate = draft.billDate ?? null;
   const dueDate =
     draft.dueDate ??

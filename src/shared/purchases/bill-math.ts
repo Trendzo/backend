@@ -16,7 +16,7 @@ export type BillLineInput = {
   qty: number;
   unitCostPaise: number;
   discountPaise?: number | undefined;
-  rateBp?: number | undefined;
+  rateBp?: number | null | undefined;
   cessPaise?: number | undefined;
   itcStatus?: ItcStatus | undefined;
 };
@@ -34,7 +34,7 @@ export function computeBillLine(line: BillLineInput, ctx: BillContext) {
   const discountPaise = line.discountPaise ?? 0;
   const taxablePaise = line.qty * line.unitCostPaise - discountPaise;
   if (taxablePaise < 0) throw AppError.validation(`Discount is more than the line amount: ${line.description}`);
-  const rateBp = line.rateBp ?? 0;
+  const rateBp = line.rateBp ?? 0; // for the arithmetic; an unentered rate is stored as such
   const cessPaise = line.cessPaise ?? 0;
   if ((rateBp > 0 || cessPaise > 0) && !ctx.supplierRegistered && !ctx.reverseCharge) {
     throw AppError.validation('A supplier without a GSTIN cannot charge GST: set the rate to 0, or mark reverse charge');
@@ -49,7 +49,7 @@ export function computeBillLine(line: BillLineInput, ctx: BillContext) {
     unitCostPaise: line.unitCostPaise,
     discountPaise,
     taxablePaise,
-    rateBp,
+    rateBp: line.rateBp ?? null,
     cgstPaise: gst.cgstPaise,
     sgstPaise: gst.sgstPaise,
     igstPaise: gst.igstPaise,

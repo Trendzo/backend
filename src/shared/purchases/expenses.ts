@@ -38,7 +38,7 @@ export async function recordExpense(tx: Tx, input: ExpenseInput & { storeId: str
         description: input.description,
         qty: 1,
         unitCostPaise: input.amountPaise,
-        rateBp: input.rateBp,
+        rateBp: input.rateBp ?? 0,
       },
     ],
   });

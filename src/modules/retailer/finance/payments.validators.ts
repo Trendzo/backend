@@ -13,7 +13,7 @@ const allocations = z
   .max(200)
   .refine((a) => new Set(a.map((x) => x.billId)).size === a.length, 'Name each bill once');
 
-export const AllocationsBody = z.object({ allocations }).strict();
+export const AllocationsBody = z.object({ allocations: allocations.optional() }).strict();
 
 export const PaymentBody = z
   .object({

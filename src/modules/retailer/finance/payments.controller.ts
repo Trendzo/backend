@@ -1,7 +1,7 @@
-import { and, desc, eq, gte, lte } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
-import { purchaseBills, supplierPayments } from '@/db/schema/index.js';
+import { purchaseBills, supplierPaymentAllocations, supplierPayments } from '@/db/schema/index.js';
 import { recordAudit } from '@/shared/audit.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { violatesConstraint } from '@/shared/db/errors.js';
@@ -32,7 +32,27 @@ export async function listPayments(input: { auth: Auth; query: z.infer<typeof Li
     orderBy: [desc(supplierPayments.paidDate), desc(supplierPayments.createdAt)],
     limit,
   });
-  return ok(rows);
+  const used = new Map(
+    rows.length === 0
+      ? []
+      : (
+          await db
+            .select({ id: supplierPaymentAllocations.paymentId, paise: sql<number>`sum(${supplierPaymentAllocations.amountPaise})::bigint` })
+            .from(supplierPaymentAllocations)
+            .where(inArray(supplierPaymentAllocations.paymentId, rows.map((p) => p.id)))
+            .groupBy(supplierPaymentAllocations.paymentId)
+        ).map((r) => [r.id, Number(r.paise)]),
+  );
+  return ok(
+    rows.map((p) => ({
+      ...p,
+      /** Money paid to a supplier that no bill has absorbed. */
+      unallocatedPaise:
+        p.direction === 'out' && p.supplierId && !p.expenseBillId && !p.voidedAt
+          ? p.amountPaise - (used.get(p.id) ?? 0)
+          : 0,
+    })),
+  );
 }
 
 export async function createPayment(input: { auth: Auth; body: z.infer<typeof PaymentBody> }) {

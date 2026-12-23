@@ -133,7 +133,7 @@ describe('purchase bills', () => {
     const bill = await draft(s.id, [
       goods(v, 6, 200_00),
       goods(v, 4, 200_00),
-      { expenseCategory: 'freight', description: 'Transport', qty: 1, unitCostPaise: 500_00 },
+      { expenseCategory: 'freight', description: 'Transport', rateBp: 0, qty: 1, unitCostPaise: 500_00 },
     ]);
     expect(await stockAndCost(v)).toEqual({ stock: 10, cost: 100_00 });
     expect(bill).toMatchObject({ taxablePaise: 2500_00, cgstPaise: 50_00, sgstPaise: 50_00, igstPaise: 0, payablePaise: 2600_00 });
@@ -156,7 +156,7 @@ describe('purchase bills', () => {
 
   it('takes the printed total as round-off within a rupee, and no further', async () => {
     const s = await supplier();
-    const line = { expenseCategory: 'supplies', description: 'Tags', qty: 1, unitCostPaise: 999_50 };
+    const line = { expenseCategory: 'supplies', description: 'Tags', rateBp: 0, qty: 1, unitCostPaise: 999_50 };
     const bill = await posted(s.id, [line], { statedTotalPaise: 1000_00 });
     expect(bill).toMatchObject({ roundOffPaise: 50, totalPaise: 1000_00 });
     const res = await call('POST', '/finance/purchase-bills', { clientKey: key(), supplierId: s.id, statedTotalPaise: 1002_00, lines: [line] });
@@ -170,6 +170,17 @@ describe('purchase bills', () => {
     expect(refused.status, refused.body).toBe(422);
     const bill = await posted(unregistered.id, [line], { reverseCharge: true });
     expect(bill).toMatchObject({ totalPaise: 1180_00, payablePaise: 1000_00 });
+  });
+
+  it('keeps an unentered GST rate as unentered, and will not post it as nil', async () => {
+    const s = await supplier();
+    const v = await freshVariant();
+    const { rateBp: _unread, ...line } = goods(v, 2, 100_00);
+    const made = await draft(s.id, [line]);
+    expect(made.lines[0].rateBp).toBeNull();
+    const refused = await call('POST', `/finance/purchase-bills/${made.id}/post`);
+    expect(refused.status, refused.body).toBe(422);
+    expect(refused.body).toContain('GST rate');
   });
 
   it('posts once when asked twice at once', async () => {

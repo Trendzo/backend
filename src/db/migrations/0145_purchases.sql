@@ -102,7 +102,7 @@ CREATE TABLE "purchase_bill_lines" (
   "unit_cost_paise" bigint NOT NULL,
   "discount_paise" bigint NOT NULL DEFAULT 0,
   "taxable_paise" bigint NOT NULL,
-  "rate_bp" integer NOT NULL DEFAULT 0,
+  "rate_bp" integer,
   "cgst_paise" bigint NOT NULL DEFAULT 0,
   "sgst_paise" bigint NOT NULL DEFAULT 0,
   "igst_paise" bigint NOT NULL DEFAULT 0,

@@ -179,7 +179,8 @@ export const purchaseBillLines = pgTable(
     unitCostPaise: amount('unit_cost_paise'),
     discountPaise: money('discount_paise'),
     taxablePaise: amount('taxable_paise'),
-    rateBp: integer('rate_bp').notNull().default(0),
+    /** Null only on a draft: not read off the bill yet. Posting settles it. */
+    rateBp: integer('rate_bp'),
     cgstPaise: money('cgst_paise'),
     sgstPaise: money('sgst_paise'),
     igstPaise: money('igst_paise'),
