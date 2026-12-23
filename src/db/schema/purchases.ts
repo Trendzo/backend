@@ -8,6 +8,7 @@ import {
   index,
   integer,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   unique,
@@ -91,7 +92,7 @@ export const purchaseBills = pgTable(
       .notNull()
       .references(() => retailerStores.id),
     supplierId: text('supplier_id'),
-    status: text('status', { enum: ['draft', 'posted', 'reversed', 'cancelled'] })
+    status: text('status', { enum: ['draft', 'posted', 'reversed', 'voided', 'cancelled'] })
       .notNull()
       .default('draft'),
     supplierBillNo: text('supplier_bill_no'),
@@ -139,11 +140,11 @@ export const purchaseBills = pgTable(
       .on(t.storeId, t.clientKey)
       .where(sql`"client_key" IS NOT NULL`),
     storeDateIdx: index('purchase_bills_store_date_idx').on(t.storeId, t.billDate),
-    statusGuard: check('purchase_bills_status_guard', sql`${t.status} IN ('draft', 'posted', 'reversed', 'cancelled')`),
+    statusGuard: check('purchase_bills_status_guard', sql`${t.status} IN ('draft', 'posted', 'reversed', 'voided', 'cancelled')`),
     splitGuard: check('purchase_bills_split_guard', sql`${t.taxSplit} IN ('intra_state', 'inter_state')`),
     postedGuard: check(
       'purchase_bills_posted_guard',
-      sql`${t.status} NOT IN ('posted', 'reversed')
+      sql`${t.status} NOT IN ('posted', 'reversed', 'voided')
         OR (${t.billDate} IS NOT NULL AND ${t.fiscalYear} IS NOT NULL AND ${t.postedAt} IS NOT NULL
             AND (${t.supplierId} IS NULL OR ${t.billNoNorm} IS NOT NULL))`,
     ),
@@ -268,5 +269,71 @@ export const purchaseReturnLines = pgTable(
   (t) => ({
     lineIdx: index('purchase_return_lines_line_idx').on(t.billLineId),
     qtyGuard: check('purchase_return_lines_qty_guard', sql`${t.qty} > 0`),
+  }),
+);
+
+export const supplierPayments = pgTable(
+  'supplier_payments',
+  {
+    id: text('id').primaryKey(),
+    storeId: text('store_id')
+      .notNull()
+      .references(() => retailerStores.id),
+    supplierId: text('supplier_id'),
+    direction: text('direction', { enum: ['out', 'in'] }).notNull().default('out'),
+    amountPaise: amount('amount_paise'),
+    method: text('method', { enum: ['cash', 'upi', 'bank', 'cheque'] }).notNull(),
+    fromDrawer: boolean('from_drawer').notNull().default(false),
+    reference: text('reference'),
+    paidDate: text('paid_date').notNull(),
+    expenseBillId: text('expense_bill_id').references(() => purchaseBills.id),
+    voidedAt: timestamp('voided_at', { withTimezone: true, mode: 'date' }),
+    voidedBy: text('voided_by'),
+    voidReason: text('void_reason'),
+    clientKey: text('client_key'),
+    createdBy: text('created_by').notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => ({
+    storeIdUq: unique('supplier_payments_store_id_uq').on(t.storeId, t.id),
+    supplierFk: foreignKey({
+      name: 'supplier_payments_supplier_fk',
+      columns: [t.storeId, t.supplierId],
+      foreignColumns: [suppliers.storeId, suppliers.id],
+    }),
+    directionGuard: check('supplier_payments_direction_guard', sql`${t.direction} IN ('out', 'in')`),
+    methodGuard: check('supplier_payments_method_guard', sql`${t.method} IN ('cash', 'upi', 'bank', 'cheque')`),
+    amountGuard: check('supplier_payments_amount_guard', sql`${t.amountPaise} > 0`),
+    drawerGuard: check('supplier_payments_drawer_guard', sql`NOT ${t.fromDrawer} OR ${t.method} = 'cash'`),
+    partyGuard: check('supplier_payments_party_guard', sql`${t.supplierId} IS NOT NULL OR ${t.expenseBillId} IS NOT NULL`),
+    supplierIdx: index('supplier_payments_supplier_idx').on(t.storeId, t.supplierId, t.paidDate),
+    clientKeyUq: uniqueIndex('supplier_payments_client_key_uq')
+      .on(t.storeId, t.clientKey)
+      .where(sql`"client_key" IS NOT NULL`),
+  }),
+);
+
+export const supplierPaymentAllocations = pgTable(
+  'supplier_payment_allocations',
+  {
+    paymentId: text('payment_id').notNull(),
+    billId: text('bill_id').notNull(),
+    storeId: text('store_id').notNull(),
+    amountPaise: amount('amount_paise'),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.paymentId, t.billId] }),
+    paymentFk: foreignKey({
+      name: 'supplier_payment_allocations_payment_fk',
+      columns: [t.storeId, t.paymentId],
+      foreignColumns: [supplierPayments.storeId, supplierPayments.id],
+    }),
+    billFk: foreignKey({
+      name: 'supplier_payment_allocations_bill_fk',
+      columns: [t.storeId, t.billId],
+      foreignColumns: [purchaseBills.storeId, purchaseBills.id],
+    }),
+    amountGuard: check('supplier_payment_allocations_amount_guard', sql`${t.amountPaise} > 0`),
+    billIdx: index('supplier_payment_allocations_bill_idx').on(t.billId),
   }),
 );

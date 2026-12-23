@@ -6,6 +6,10 @@ import { requirePermission } from '@/shared/permissions.js';
 import * as attachments from './attachments.controller.js';
 import * as bills from './bills.controller.js';
 import { CreateBillBody, ListBillsQuery, ReturnBody, SaveBillBody } from './bills.validators.js';
+import * as payments from './payments.controller.js';
+import { ExpenseBody, ListPaymentsQuery, PaymentBody, VoidBody } from './payments.validators.js';
+import * as reports from './reports.controller.js';
+import { ExpenseSummaryQuery } from './reports.controller.js';
 import * as suppliers from './suppliers.controller.js';
 import { CreateSupplierBody, ListSuppliersQuery, UpdateSupplierBody } from './suppliers.validators.js';
 
@@ -60,6 +64,30 @@ const retailerFinanceRoutes: FastifyPluginAsyncZod = async (app) => {
   );
   app.post('/purchase-bills/:id/returns', { ...manage, schema: { params: IdParam, body: ReturnBody } }, async (req) =>
     bills.createReturn({ auth: getAuth(req), id: req.params.id, body: req.body }),
+  );
+
+  app.get('/payments', { ...view, schema: { querystring: ListPaymentsQuery } }, async (req) =>
+    payments.listPayments({ auth: getAuth(req), query: req.query }),
+  );
+  app.post('/payments', { ...manage, schema: { body: PaymentBody } }, async (req) =>
+    payments.createPayment({ auth: getAuth(req), body: req.body }),
+  );
+  app.post('/payments/:id/void', { ...manage, schema: { params: IdParam, body: VoidBody } }, async (req) =>
+    payments.cancelPayment({ auth: getAuth(req), id: req.params.id, body: req.body }),
+  );
+  app.post('/expenses', { preHandler: requirePermission('expenses.record'), schema: { body: ExpenseBody } }, async (req) =>
+    payments.createExpense({ auth: getAuth(req), body: req.body }),
+  );
+  app.post('/purchase-bills/:id/void', { ...manage, schema: { params: IdParam, body: VoidBody } }, async (req) =>
+    payments.cancelExpense({ auth: getAuth(req), id: req.params.id, body: req.body }),
+  );
+
+  app.get('/suppliers/:id/ledger', { ...view, schema: { params: IdParam } }, async (req) =>
+    reports.ledger({ auth: getAuth(req), id: req.params.id }),
+  );
+  app.get('/payables', view, async (req) => reports.outstanding({ auth: getAuth(req) }));
+  app.get('/expenses/summary', { ...view, schema: { querystring: ExpenseSummaryQuery } }, async (req) =>
+    reports.expenses({ auth: getAuth(req), query: req.query }),
   );
 };
 

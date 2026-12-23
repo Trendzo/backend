@@ -1,5 +1,5 @@
 -- Buy side: suppliers, their bills, and goods sent back. A posted bill is a record: it moves stock and cost
--- once, is never edited, and is corrected by a purchase return.
+-- once, is never edited, and is corrected by a purchase return (goods) or a void (an expense).
 
 -- Lets a bill line require that its variant belongs to the bill's store.
 ALTER TABLE "variants" ADD CONSTRAINT "variants_store_id_uq" UNIQUE ("store_id", "id");
@@ -57,11 +57,11 @@ CREATE TABLE "purchase_bills" (
   CONSTRAINT "purchase_bills_store_id_uq" UNIQUE ("store_id", "id"),
   CONSTRAINT "purchase_bills_supplier_fk" FOREIGN KEY ("store_id", "supplier_id") REFERENCES "suppliers"("store_id", "id"),
   CONSTRAINT "purchase_bills_attachment_fk" FOREIGN KEY ("store_id", "attachment_id") REFERENCES "finance_attachments"("store_id", "id"),
-  CONSTRAINT "purchase_bills_status_guard" CHECK ("status" IN ('draft', 'posted', 'reversed', 'cancelled')),
+  CONSTRAINT "purchase_bills_status_guard" CHECK ("status" IN ('draft', 'posted', 'reversed', 'voided', 'cancelled')),
   CONSTRAINT "purchase_bills_split_guard" CHECK ("tax_split" IN ('intra_state', 'inter_state')),
   -- A draft may be a bare photo; a posted bill is complete, and a supplier's bill carries its number.
   CONSTRAINT "purchase_bills_posted_guard" CHECK (
-    "status" NOT IN ('posted', 'reversed')
+    "status" NOT IN ('posted', 'reversed', 'voided')
     OR ("bill_date" IS NOT NULL AND "fiscal_year" IS NOT NULL AND "posted_at" IS NOT NULL
         AND ("supplier_id" IS NULL OR "bill_no_norm" IS NOT NULL))
   ),
@@ -185,13 +185,13 @@ CREATE TRIGGER "purchase_bill_lines_freeze" BEFORE INSERT OR UPDATE OR DELETE ON
   FOR EACH ROW EXECUTE FUNCTION closetx_freeze_bill_lines();
 --> statement-breakpoint
 
--- And so is the bill itself: after posting, only posted -> reversed.
+-- And so is the bill itself: after posting, only posted -> reversed or voided.
 CREATE FUNCTION closetx_freeze_bill() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF OLD.status = 'draft' THEN
     RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
   END IF;
-  IF TG_OP = 'UPDATE' AND OLD.status = 'posted' AND NEW.status = 'reversed'
+  IF TG_OP = 'UPDATE' AND OLD.status = 'posted' AND NEW.status IN ('reversed', 'voided')
      AND to_jsonb(NEW) - 'status' - 'updated_at' = to_jsonb(OLD) - 'status' - 'updated_at' THEN
     RETURN NEW;
   END IF;

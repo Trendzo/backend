@@ -1,7 +1,7 @@
-import { and, asc, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, lte, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
-import { financeAttachments, purchaseBillLines, purchaseBills, purchaseReturns, variants } from '@/db/schema/index.js';
+import { purchaseBillLines, purchaseBills, purchaseReturns } from '@/db/schema/index.js';
 import { recordAudit } from '@/shared/audit.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { violatesConstraint } from '@/shared/db/errors.js';
@@ -9,12 +9,10 @@ import type { Executor, Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
-import { billContext } from '@/shared/purchases/bill-context.js';
-import { computeBillLine, computeBillTotals, normalizeBillNo } from '@/shared/purchases/bill-math.js';
+import { prepareDraft, writeLines } from '@/shared/purchases/draft.js';
 import { lockBill, postBill } from '@/shared/purchases/post-bill.js';
 import { returnGoods } from '@/shared/purchases/return-goods.js';
 import { storeIdOf } from '@/shared/retailer/store-scope.js';
-import { istDayRange, istFiscalYear } from '@/shared/time/ist.js';
 import type { CreateBillBody, ListBillsQuery, ReturnBody, SaveBillBody } from './bills.validators.js';
 
 type Auth = AccessTokenPayload;
@@ -41,64 +39,6 @@ const duplicate = (err: unknown) => {
   }
   throw err;
 };
-
-/** Every variant and attachment named must be this store's own: a clear 404 rather than a foreign-key error. */
-async function assertOwnReferences(exec: Executor, storeId: string, draft: Draft) {
-  const ids = [...new Set(draft.lines.flatMap((l) => (l.variantId ? [l.variantId] : [])))];
-  if (ids.length > 0) {
-    const found = await exec
-      .select({ id: variants.id, pricePaise: variants.pricePaise })
-      .from(variants)
-      .where(and(eq(variants.storeId, storeId), inArray(variants.id, ids)));
-    if (found.length !== ids.length) throw new AppError(404, ErrorCode.NotFound, 'Product not found');
-    // An unpriced variant is a draft's placeholder, replaced when real sizes are added: a bill must not pin it.
-    if (found.some((v) => v.pricePaise === 0)) throw AppError.validation('Set a selling price on the product first');
-  }
-  if (draft.attachmentId) {
-    const [file] = await exec
-      .select({ id: financeAttachments.id })
-      .from(financeAttachments)
-      .where(and(eq(financeAttachments.storeId, storeId), eq(financeAttachments.id, draft.attachmentId)));
-    if (!file) throw new AppError(404, ErrorCode.NotFound, 'Attachment not found');
-  }
-}
-
-/** The header and lines a draft is stored as. */
-async function prepare(tx: Tx, storeId: string, draft: Draft) {
-  await assertOwnReferences(tx, storeId, draft);
-  const { supplier, ctx } = await billContext(tx, storeId, draft);
-  const lines = draft.lines.map((l) => computeBillLine(l, ctx));
-  const billDate = draft.billDate ?? null;
-  const dueDate =
-    draft.dueDate ??
-    (billDate && supplier
-      ? new Date(Date.parse(`${billDate}T00:00:00Z`) + supplier.creditDays * 86_400_000).toISOString().slice(0, 10)
-      : null);
-  if (dueDate && billDate && dueDate < billDate) throw AppError.validation('The due date is before the bill date');
-  const billNoNorm = draft.supplierBillNo ? normalizeBillNo(draft.supplierBillNo) || null : null;
-  const header = {
-    supplierId: draft.supplierId ?? null,
-    supplierBillNo: draft.supplierBillNo ?? null,
-    billNoNorm,
-    billDate,
-    dueDate,
-    fiscalYear: billDate ? istFiscalYear(istDayRange(billDate).start) : null,
-    taxSplit: ctx.split,
-    reverseCharge: draft.reverseCharge,
-    attachmentId: draft.attachmentId ?? null,
-    note: draft.note ?? null,
-    ...computeBillTotals(lines, draft.reverseCharge, draft.statedTotalPaise),
-  };
-  return { header, lines };
-}
-
-async function writeLines(tx: Tx, storeId: string, billId: string, lines: Awaited<ReturnType<typeof prepare>>['lines']) {
-  await tx.delete(purchaseBillLines).where(eq(purchaseBillLines.billId, billId));
-  if (lines.length === 0) return;
-  await tx.insert(purchaseBillLines).values(
-    lines.map((l, position) => ({ ...l, id: newId(IdPrefix.PurchaseBillLine), storeId, billId, position })),
-  );
-}
 
 const audit = (tx: Tx, actor: Auth, action: string, id: string, after: Record<string, unknown>) =>
   recordAudit({ actor, action, resourceKind: 'purchase_bill', resourceId: id, after }, { tx });
@@ -138,7 +78,7 @@ export async function createBill(input: { auth: Auth; body: z.infer<typeof Creat
   if (earlier) return earlier;
   try {
     return await db.transaction(async (tx) => {
-      const { header, lines } = await prepare(tx, storeId, draft);
+      const { header, lines } = await prepareDraft(tx, storeId, draft);
       const id = newId(IdPrefix.PurchaseBill);
       await tx.insert(purchaseBills).values({ ...header, id, storeId, clientKey, createdBy: input.auth.sub });
       await writeLines(tx, storeId, id, lines);
@@ -160,7 +100,7 @@ export async function replaceBill(input: { auth: Auth; id: string; body: Draft }
       if (bill.status !== 'draft') {
         throw new AppError(409, ErrorCode.InvalidState, `A ${bill.status} bill cannot be edited`);
       }
-      const { header, lines } = await prepare(tx, storeId, input.body);
+      const { header, lines } = await prepareDraft(tx, storeId, input.body);
       await tx.update(purchaseBills).set({ ...header, updatedAt: sql`now()` }).where(eq(purchaseBills.id, bill.id));
       await writeLines(tx, storeId, bill.id, lines);
       await audit(tx, input.auth, 'purchase_bill.update', bill.id, header);

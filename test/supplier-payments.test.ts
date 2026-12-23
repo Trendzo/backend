@@ -1,0 +1,162 @@
+/** Payments, expenses and voids: the supplier ledger, the ageing and the drawer always agree. */
+import { eq } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '@/app.js';
+import { db, pool } from '@/db/client.js';
+import { retailerAccounts, retailerStores } from '@/db/schema/index.js';
+import { signAccessToken } from '@/shared/auth/jwt.js';
+import { newId } from '@/shared/ids.js';
+import { istDate } from '@/shared/time/ist.js';
+import { auth, createMoneyWorld, uniquePhone, type MoneyWorld } from './helpers/money-kit.js';
+
+let app: ReturnType<typeof buildApp>;
+let world: MoneyWorld;
+const today = istDate(new Date());
+beforeAll(async () => {
+  app = buildApp();
+  await app.ready();
+  world = await createMoneyWorld(app, { posBilling: true });
+  await db.update(retailerStores).set({ stateCode: '27' }).where(eq(retailerStores.id, world.storeId));
+});
+afterAll(async () => {
+  await app.close();
+  await pool.end();
+});
+
+let seq = 0;
+const key = () => `payment-test-${++seq}`;
+
+async function call(method: 'GET' | 'POST', url: string, payload?: object, token = world.retailerToken) {
+  const res = await app.inject({ method, url: `/api/v1/retailer${url}`, headers: auth(token), ...(payload && { payload }) });
+  return { status: res.statusCode, body: res.body, data: JSON.parse(res.body).data };
+}
+const ok = async (...args: Parameters<typeof call>) => {
+  const res = await call(...args);
+  expect(res.status, res.body).toBe(200);
+  return res.data;
+};
+
+const supplier = (openingBalancePaise = 0) =>
+  ok('POST', '/finance/suppliers', { name: `Vendor ${++seq}`, openingBalancePaise });
+/** A posted bill of `amount` (an unregistered supplier's, so no tax). */
+async function bill(supplierId: string, amount: number) {
+  const draft = await ok('POST', '/finance/purchase-bills', {
+    clientKey: key(), supplierId, supplierBillNo: `P-${++seq}`, billDate: today,
+    lines: [{ expenseCategory: 'supplies', description: 'Hangers', qty: 1, unitCostPaise: amount }],
+  });
+  return ok('POST', `/finance/purchase-bills/${draft.id}/post`);
+}
+const pay = (supplierId: string, amountPaise: number, extra: object = {}) =>
+  call('POST', '/finance/payments', { supplierId, amountPaise, method: 'upi', paidDate: today, clientKey: key(), ...extra });
+
+const standing = async (supplierId: string) =>
+  (await ok('GET', '/finance/payables')).find((p: { supplierId: string }) => p.supplierId === supplierId);
+async function ledgerBalance(supplierId: string) {
+  const { entries } = await ok('GET', `/finance/suppliers/${supplierId}/ledger`);
+  return entries.length ? entries.at(-1).balancePaise : 0;
+}
+/** Unpaid bills + opening balance − advance = the ledger balance. */
+async function expectAgreement(supplierId: string, balance: number) {
+  const p = await standing(supplierId);
+  expect(p.balancePaise).toBe(balance);
+  expect(await ledgerBalance(supplierId)).toBe(balance);
+  const unpaid = p.notDuePaise + p.days1to30Paise + p.days31to60Paise + p.days61to90Paise + p.over90Paise;
+  expect(unpaid + p.openingPaise - p.advancePaise).toBe(balance);
+}
+
+describe('supplier payments', () => {
+  it('allocates to bills, keeps the rest as an advance, and agrees with the ledger', async () => {
+    const s = await supplier(100_00);
+    const a = await bill(s.id, 1000_00);
+    await expectAgreement(s.id, 1100_00);
+    expect((await pay(s.id, 700_00, { allocations: [{ billId: a.id, amountPaise: 600_00 }] })).status).toBe(200);
+    await expectAgreement(s.id, 400_00);
+    expect((await standing(s.id)).advancePaise).toBe(100_00);
+    const over = await pay(s.id, 500_00, { allocations: [{ billId: a.id, amountPaise: 500_00 }] });
+    expect(over.status, over.body).toBe(422);
+  });
+
+  it('never pays a bill twice, however many ask at once', async () => {
+    const s = await supplier();
+    const a = await bill(s.id, 500_00);
+    const results = await Promise.all([1, 2].map(() => pay(s.id, 500_00, { allocations: [{ billId: a.id, amountPaise: 500_00 }] })));
+    expect(results.filter((r) => r.status === 200)).toHaveLength(1);
+    await expectAgreement(s.id, 0);
+  });
+
+  it('owes the bill again after a void, and will not void twice', async () => {
+    const s = await supplier();
+    const a = await bill(s.id, 300_00);
+    const paid = await pay(s.id, 300_00, { allocations: [{ billId: a.id, amountPaise: 300_00 }] });
+    await ok('POST', `/finance/payments/${paid.data.id}/void`, { reason: 'wrong supplier' });
+    await expectAgreement(s.id, 300_00);
+    expect((await call('POST', `/finance/payments/${paid.data.id}/void`, { reason: 'again' })).status).toBe(409);
+  });
+
+  it('turns money paid on returned goods into an advance, and records its refund', async () => {
+    const s = await supplier();
+    const a = await bill(s.id, 800_00);
+    await pay(s.id, 800_00, { allocations: [{ billId: a.id, amountPaise: 800_00 }] });
+    await ok('POST', `/finance/purchase-bills/${a.id}/returns`, {
+      clientKey: key(), returnDate: today, lines: [{ billLineId: a.lines[0].id, qty: 1 }],
+    });
+    await expectAgreement(s.id, -800_00);
+    expect((await pay(s.id, 800_00, { direction: 'in' })).status).toBe(200);
+    await expectAgreement(s.id, 0);
+  });
+
+  it('takes drawer cash only if it is there, and puts it back on a void', async () => {
+    const s = await supplier();
+    const drawer = () => call('GET', '/pos/day/movements');
+    const cash = { method: 'cash', fromDrawer: true };
+    expect((await pay(s.id, 100_00, cash)).status).toBe(409);
+    await ok('POST', '/pos/day/movements', { direction: 'in', amountPaise: 250_00, reason: 'float_top_up', clientKey: key() });
+    const paid = await pay(s.id, 100_00, cash);
+    expect(paid.status, paid.body).toBe(200);
+    await ok('POST', `/finance/payments/${paid.data.id}/void`, { reason: 'not handed over' });
+    const moves = (await drawer()).data.map((m: { direction: string; amountPaise: number }) => `${m.direction}:${m.amountPaise}`);
+    expect(moves).toEqual(['in:25000', 'out:10000', 'in:10000']);
+  });
+});
+
+describe('expenses', () => {
+  const expense = (body: object = {}, token = world.retailerToken) =>
+    call('POST', '/finance/expenses', {
+      category: 'utilities', description: 'Power', amountPaise: 50_00, expenseDate: today,
+      paid: { method: 'cash', fromDrawer: true }, clientKey: key(), ...body,
+    }, token);
+  const spent = async () =>
+    (await ok('GET', `/finance/expenses/summary?from=${today}&to=${today}`)).find((c: { category: string }) => c.category === 'utilities')
+      ?.taxablePaise ?? 0;
+
+  it('posts and pays in one step, once, and is undone by a void', async () => {
+    const before = await spent();
+    const body = { clientKey: key() };
+    const first = await expense(body);
+    expect(first.status, first.body).toBe(200);
+    expect((await expense(body)).data.id).toBe(first.data.id);
+    expect(await spent()).toBe(before + 50_00);
+    const voided = await ok('POST', `/finance/purchase-bills/${first.data.id}/void`, { reason: 'entered twice' });
+    expect(voided.status).toBe('voided');
+    expect(await spent()).toBe(before);
+    const payments = await ok('GET', '/finance/payments');
+    expect(payments.find((p: { expenseBillId: string }) => p.expenseBillId === first.data.id).voidedAt).toBeTruthy();
+  });
+
+  it('keeps floor staff to petty cash from the drawer', async () => {
+    const id = newId('ret');
+    await db.insert(retailerAccounts).values({
+      id, storeId: world.storeId, email: `${id}@test.example`, phone: uniquePhone(), passwordHash: 'x', ownerName: 'Floor', subRole: 'staff', status: 'active',
+    });
+    const staff = signAccessToken({ sub: id, kind: 'retailer', subRole: 'staff' });
+    expect((await expense({ paid: { method: 'bank' } }, staff)).status).toBe(403);
+    expect((await expense({}, staff)).status).toBe(200);
+  });
+
+  it('leaves nothing behind when the drawer cannot pay', async () => {
+    const before = await spent();
+    const res = await expense({ amountPaise: 9_000_000_00 });
+    expect(res.status, res.body).toBe(409);
+    expect(await spent()).toBe(before);
+  });
+});

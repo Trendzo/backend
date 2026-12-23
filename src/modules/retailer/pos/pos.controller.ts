@@ -1,10 +1,10 @@
+import { accountCan } from '@/shared/retailer/store-scope.js';
 import { moveDrawerCash } from '@/shared/pos/drawer.js';
 import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { recordAudit } from '@/shared/audit.js';
 import { escapeLike } from '@/shared/db/like.js';
 import { sum } from '@/shared/db/sum.js';
 import { SCAN_TICKET_TTL_SECONDS, signScanTicket } from '@/shared/pos/scan-ticket.js';
-import { isAllowed } from '@/shared/permissions.js';
 import { closeDay, reopenDay, drawerBalance, sessionCash } from '@/shared/pos/day-session.js';
 import { istDate, istDayRange } from '@/shared/time/ist.js';
 import { and, desc, eq, gte, ilike, inArray, isNull, lt, or, sql, asc } from 'drizzle-orm';
@@ -82,13 +82,7 @@ async function getStoreId(retailerId: string): Promise<string> {
 }
 
 /** Whether the caller is a manager at the till (may refund by another method and out of an empty drawer). Read from the DB, not the token. */
-async function isManager(retailerId: string): Promise<boolean> {
-  const account = await db.query.retailerAccounts.findFirst({
-    where: eq(retailerAccounts.id, retailerId),
-    columns: { subRole: true },
-  });
-  return account?.subRole ? isAllowed('retailer', account.subRole, 'pos.manage') : false;
-}
+const isManager = (retailerId: string) => accountCan(retailerId, 'pos.manage');
 
 // ───────────────────────── lookup (scan/search) ─────────────────────────
 

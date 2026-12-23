@@ -41,7 +41,7 @@ export const SaveBillBody = z
 export const CreateBillBody = SaveBillBody.extend({ clientKey });
 
 export const ListBillsQuery = z.object({
-  status: z.enum(['draft', 'posted', 'reversed', 'cancelled']).optional(),
+  status: z.enum(['draft', 'posted', 'reversed', 'voided', 'cancelled']).optional(),
   supplierId: z.string().optional(),
   from: date.optional(),
   to: date.optional(),

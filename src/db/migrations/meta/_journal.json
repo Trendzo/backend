@@ -981,6 +981,13 @@
       "when": 1794700006000,
       "tag": "0146_drawer_movements",
       "breakpoints": true
+    },
+    {
+      "idx": 140,
+      "version": "7",
+      "when": 1794700007000,
+      "tag": "0147_supplier_payments",
+      "breakpoints": true
     }
   ]
 }

@@ -435,6 +435,7 @@ const GUEST_CANNOT_WRITE = [
   'retailer_staff_invites.invited_by_account_id',
   'reverse_pickups.store_id',
   'store_media.store_id',
+  'supplier_payments.store_id',
   'suppliers.store_id',
 ];
 

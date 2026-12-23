@@ -13,6 +13,7 @@ import { istDate, istDayRange } from '@/shared/time/ist.js';
 import { loadStore } from './bill-context.js';
 import { grossOf, lineCostPaise, sumAmounts, TAX_AMOUNT_KEYS, type TaxAmounts } from './bill-math.js';
 import { lockBill } from './post-bill.js';
+import { releaseExcess } from './payments.js';
 import { moveGoods } from './stock-movement.js';
 
 export type ReturnInput = {
@@ -113,6 +114,8 @@ export async function returnGoods(tx: Tx, input: ReturnInput & { storeId: string
   if (inFull) {
     await tx.update(purchaseBills).set({ status: 'reversed', updatedAt: sql`now()` }).where(eq(purchaseBills.id, bill.id));
   }
+  // What was already paid beyond the reduced bill becomes an advance with the supplier.
+  await releaseExcess(tx, bill.id);
   await moveGoods(
     tx,
     'return',

@@ -13,13 +13,18 @@ export async function loadStore(exec: Executor, storeId: string) {
 }
 
 /** The store's own supplier, open for business. */
-export async function activeSupplier(exec: Executor, storeId: string, supplierId: string) {
+export async function activeSupplier(
+  exec: Executor,
+  storeId: string,
+  supplierId: string,
+  opts: { allowArchived?: boolean } = {},
+) {
   const [supplier] = await exec
     .select()
     .from(suppliers)
     .where(and(eq(suppliers.id, supplierId), eq(suppliers.storeId, storeId)));
   if (!supplier) throw new AppError(404, ErrorCode.NotFound, 'Supplier not found');
-  if (supplier.archivedAt) {
+  if (supplier.archivedAt && !opts.allowArchived) {
     throw new AppError(409, ErrorCode.InvalidState, `${supplier.name} is archived: restore the supplier first`);
   }
   return supplier;
