@@ -16,6 +16,7 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
+import { payoutDeductions } from '@/shared/settlement/deductions.js';
 import { computeAwaitingClose } from '@/shared/settlement/payout-math.js';
 import { previewCycle } from '@/shared/settlement/run-cycle.js';
 import type { LimitQuery } from './settlement.validators.js';
@@ -50,6 +51,8 @@ function shapePayoutRow(
     grossPaise: Number(p.grossPaise),
     commissionPaise: Number(p.commissionPaise),
     commissionTaxPaise: Number(p.commissionTaxPaise),
+    tcsPaise: Number(p.tcsPaise),
+    tdsPaise: Number(p.tdsPaise),
     refundsHeldPaise: Number(p.refundsHeldPaise),
     adjustmentsPaise: Number(p.adjustmentsPaise),
     amountPaise: Number(p.netPaise),
@@ -63,35 +66,6 @@ function shapePayoutRow(
     statementUrl: p.statementUrl,
     createdAt: p.createdAt.toISOString(),
   };
-}
-
-function buildDeductions(p: typeof payouts.$inferSelect) {
-  const deductions: Array<{ kind: string; label: string; amountPaise: number }> = [];
-  if (Number(p.commissionPaise) > 0)
-    deductions.push({
-      kind: 'commission',
-      label: 'Platform commission',
-      amountPaise: Number(p.commissionPaise),
-    });
-  if (Number(p.commissionTaxPaise) > 0)
-    deductions.push({
-      kind: 'commission_tax',
-      label: 'GST on commission',
-      amountPaise: Number(p.commissionTaxPaise),
-    });
-  if (Number(p.refundsHeldPaise) > 0)
-    deductions.push({
-      kind: 'refunds',
-      label: 'Refunds held',
-      amountPaise: Number(p.refundsHeldPaise),
-    });
-  if (Number(p.adjustmentsPaise) !== 0)
-    deductions.push({
-      kind: 'adjustments',
-      label: 'Adjustments',
-      amountPaise: Math.abs(Number(p.adjustmentsPaise)),
-    });
-  return deductions;
 }
 
 async function getStoreId(retailerId: string): Promise<string> {
@@ -157,7 +131,7 @@ export async function getPayout(input: { auth: Auth; id: string }) {
 
   return ok({
     ...shapePayoutRow(p, p.bankAccount),
-    deductions: buildDeductions(p),
+    deductions: payoutDeductions(p),
   });
 }
 
@@ -225,6 +199,7 @@ export async function getUpcomingPayout(input: { auth: Auth }) {
     commissionPaise: Number(payable.commissionPaise),
     commissionTaxPaise: Number(payable.commissionTaxPaise),
     tcsPaise: Number(payable.tcsPaise),
+    tdsPaise: Number(payable.tdsPaise),
     refundsPaise: Number(payable.refundsHeldPaise),
     heldPaise: Number(payable.disputeHoldPaise),
     pendingAdjustmentsPaise: Number(payable.adjustmentsPaise + payable.disputeLiabilitiesPaise),
@@ -236,6 +211,7 @@ export async function getUpcomingPayout(input: { auth: Auth }) {
       discountReimbursement: s.reimbursementPaise,
       commission: s.commissionPaise,
       tcs: s.tcsPaise,
+      tds: s.tdsPaise,
       net: s.netPaise,
     })),
     orderCount: payable.orderCount,
@@ -272,7 +248,8 @@ export async function getPayoutDeductions(input: { auth: Auth; id: string }) {
       commissionPaise: Number(p.commissionPaise),
       commissionTaxPaise: Number(p.commissionTaxPaise),
       refundsHeldPaise: Number(p.refundsHeldPaise),
-      tcsPaise: 0, // tracked at order level — retailer can see via billing statement
+      tcsPaise: Number(p.tcsPaise),
+      tdsPaise: Number(p.tdsPaise),
       priorOverPayoutsPaise: recoveries.reduce((s, r) => s + r.refundedPaise, 0),
       disputeHoldPaise: Number(p.disputeHoldPaise),
       adjustmentsPaise: Number(p.adjustmentsPaise),

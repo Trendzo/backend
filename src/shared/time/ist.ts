@@ -17,6 +17,16 @@ export function istFiscalYear(at: Date): string {
   return `${startYear}-${String((startYear + 1) % 100).padStart(2, '0')}`;
 }
 
+/** [start, end) of the Indian financial year (April to March) an instant falls in. */
+export function istFiscalYearRange(at: Date): { start: Date; end: Date } {
+  const { year, month } = istYearMonth(at);
+  const startYear = month >= 4 ? year : year - 1;
+  return {
+    start: new Date(Date.UTC(startYear, 3, 1) - IST_OFFSET_MS),
+    end: new Date(Date.UTC(startYear + 1, 3, 1) - IST_OFFSET_MS),
+  };
+}
+
 /** `YYYY-MM-DD` of an instant on the Indian calendar. */
 export function istDate(at: Date): string {
   return new Date(at.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);

@@ -316,7 +316,7 @@ const deliveredNotClosing = sqlCheck({
 const payoutComponents = sqlCheck({
   key: 'payout_components',
   title: 'Payout does not equal its orders',
-  rule: 'A live payout\'s gross, fees, returns, reimbursement, store cash, commission, GST on commission, TCS and refunds each equal the sum over its payout_orders rows.',
+  rule: 'A live payout\'s gross, fees, returns, reimbursement, store cash, commission, GST on commission, TCS, TDS and refunds each equal the sum over its payout_orders rows.',
   scope: sql`p.calc_version >= 2`,
   query: (p) => sql`
     SELECT p.id, jsonb_build_object('storeId', p.store_id, 'orders', coalesce(s.n, 0),
@@ -327,13 +327,14 @@ const payoutComponents = sqlCheck({
     LEFT JOIN (SELECT payout_id, count(*) n, sum(gross_paise) gross, sum(fees_withheld_paise) fees,
                       sum(returned_items_paise) returned, sum(reimbursement_paise) reimb, sum(store_cash_held_paise) cash,
                       sum(commission_paise) commission, sum(commission_tax_paise) commission_tax,
-                      sum(tcs_paise) tcs, sum(refunds_paise) refunds
+                      sum(tcs_paise) tcs, sum(tds_paise) tds, sum(refunds_paise) refunds
                FROM payout_orders GROUP BY payout_id) s ON s.payout_id = p.id
     WHERE p.status IN ('pending', 'processing', 'completed') AND ${p}
       AND ( p.gross_paise <> coalesce(s.gross, 0) OR p.fees_withheld_paise <> coalesce(s.fees, 0)
          OR p.returned_items_paise <> coalesce(s.returned, 0) OR p.discount_reimbursement_paise <> coalesce(s.reimb, 0)
          OR p.store_cash_held_paise <> coalesce(s.cash, 0) OR p.commission_paise <> coalesce(s.commission, 0)
          OR p.commission_tax_paise <> coalesce(s.commission_tax, 0) OR p.tcs_paise <> coalesce(s.tcs, 0)
+         OR p.tds_paise <> coalesce(s.tds, 0)
          OR p.refunds_held_paise <> coalesce(s.refunds, 0) )`,
 });
 

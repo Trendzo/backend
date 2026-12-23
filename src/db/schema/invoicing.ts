@@ -403,6 +403,7 @@ export const payouts = pgTable(
     // Cash the store itself collected (counter / store-handled COD): already in its hands.
     storeCashHeldPaise: bigint('store_cash_held_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     tcsPaise: bigint('tcs_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    tdsPaise: bigint('tds_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     // Signed: dispute-liability adjustments only (credit +, debit -).
     disputeLiabilitiesPaise: bigint('dispute_liabilities_paise', { mode: 'bigint' })
       .notNull()
@@ -455,7 +456,7 @@ export const payouts = pgTable(
           AND (${t.netPaise} = 0 OR ${t.carriedForwardPaise} = 0)
           AND ${t.netPaise} - ${t.carriedForwardPaise} =
               ${t.grossPaise} - ${t.feesWithheldPaise} - ${t.returnedItemsPaise} + ${t.discountReimbursementPaise}
-              - ${t.storeCashHeldPaise} - ${t.commissionPaise} - ${t.commissionTaxPaise} - ${t.tcsPaise}
+              - ${t.storeCashHeldPaise} - ${t.commissionPaise} - ${t.commissionTaxPaise} - ${t.tcsPaise} - ${t.tdsPaise}
               - ${t.refundsHeldPaise} - ${t.disputeHoldPaise} + ${t.adjustmentsPaise}
               + ${t.disputeLiabilitiesPaise} - ${t.recoveriesPaise} - ${t.carriedInPaise}
         )`,
@@ -550,6 +551,10 @@ export const payoutOrders = pgTable(
     tcsPaise: bigint('tcs_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     // The rate the TCS above was taken at (the order's snapshot): a later rate change never rewrites a payout.
     tcsRateBpSnap: integer('tcs_rate_bp_snap').notNull().default(0),
+    // TDS and the rule it was taken under, so recomputing a paid order gives the figure that was paid.
+    tdsPaise: bigint('tds_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    tdsRateBpSnap: integer('tds_rate_bp_snap').notNull().default(0),
+    tdsBaseSnap: text('tds_base_snap', { enum: ['taxable', 'gross'] }),
     refundsPaise: bigint('refunds_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     netPaise: bigint('net_paise', { mode: 'bigint' }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
@@ -563,7 +568,11 @@ export const payoutOrders = pgTable(
         OR ${t.netPaise} =
            ${t.grossPaise} - ${t.feesWithheldPaise} - ${t.returnedItemsPaise} + ${t.reimbursementPaise}
            - ${t.storeCashHeldPaise} - ${t.commissionPaise} - ${t.commissionTaxPaise} - ${t.tcsPaise}
-           - ${t.refundsPaise}`,
+           - ${t.tdsPaise} - ${t.refundsPaise}`,
+    ),
+    tdsSnapshotGuard: check(
+      'payout_orders_tds_snapshot',
+      sql`${t.tdsPaise} = 0 OR (${t.tdsRateBpSnap} > 0 AND ${t.tdsBaseSnap} IN ('taxable', 'gross'))`,
     ),
   }),
 );
@@ -825,6 +834,11 @@ export const billingStatements = pgTable(
     adjustmentsPaise: bigint('adjustments_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     netPayoutPaise: bigint('net_payout_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     pdfUrl: text('pdf_url'),
+    /** The netted statement as it stood when the month was closed (`RetailerStatement`). */
+    statement: jsonb('statement'),
+    closingPaise: bigint('closing_paise', { mode: 'bigint' }),
+    /** Private object key of the PDF. `pdf_url` holds only statements rendered before 0141. */
+    pdfKey: text('pdf_key'),
     status: billingStatementStatus('status').notNull().default('open'),
     closedAt: timestamp('closed_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),

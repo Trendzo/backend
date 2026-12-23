@@ -4,6 +4,7 @@ import { db } from '@/db/client.js';
 import { billingStatements, payouts, settlementExceptions } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { payoutDeductions } from '@/shared/settlement/deductions.js';
 import { previewCycle, runCycle } from '@/shared/settlement/run-cycle.js';
 import { recordAudit } from '@/shared/audit.js';
 import { casStatus } from '@/shared/db/cas.js';
@@ -85,32 +86,6 @@ export async function getPayout(id: string) {
   });
   if (!p) throw new AppError(404, ErrorCode.NotFound, 'Payout not found');
 
-  const deductions: Array<{ kind: string; label: string; amountPaise: number }> = [];
-  if (Number(p.commissionPaise) > 0)
-    deductions.push({
-      kind: 'commission',
-      label: 'Platform commission',
-      amountPaise: Number(p.commissionPaise),
-    });
-  if (Number(p.commissionTaxPaise) > 0)
-    deductions.push({
-      kind: 'commission_tax',
-      label: 'GST on commission',
-      amountPaise: Number(p.commissionTaxPaise),
-    });
-  if (Number(p.refundsHeldPaise) > 0)
-    deductions.push({
-      kind: 'refunds',
-      label: 'Refunds held',
-      amountPaise: Number(p.refundsHeldPaise),
-    });
-  if (Number(p.adjustmentsPaise) !== 0)
-    deductions.push({
-      kind: 'adjustments',
-      label: 'Adjustments',
-      amountPaise: Math.abs(Number(p.adjustmentsPaise)),
-    });
-
   return ok({
     id: p.id,
     storeId: p.storeId,
@@ -121,6 +96,8 @@ export async function getPayout(id: string) {
     grossPaise: Number(p.grossPaise),
     commissionPaise: Number(p.commissionPaise),
     commissionTaxPaise: Number(p.commissionTaxPaise),
+    tcsPaise: Number(p.tcsPaise),
+    tdsPaise: Number(p.tdsPaise),
     refundsHeldPaise: Number(p.refundsHeldPaise),
     adjustmentsPaise: Number(p.adjustmentsPaise),
     netPaise: Number(p.netPaise),
@@ -133,7 +110,7 @@ export async function getPayout(id: string) {
     settledAt: p.completedAt ? p.completedAt.toISOString() : null,
     statementUrl: p.statementUrl,
     createdAt: p.createdAt.toISOString(),
-    deductions,
+    deductions: payoutDeductions(p),
   });
 }
 
@@ -414,6 +391,7 @@ function serializeAggregate(a: CycleAggregate) {
     commissionPaise: Number(a.commissionPaise),
     commissionTaxPaise: Number(a.commissionTaxPaise),
     tcsPaise: Number(a.tcsPaise),
+    tdsPaise: Number(a.tdsPaise),
     refundsHeldPaise: Number(a.refundsHeldPaise),
     disputeHoldPaise: Number(a.disputeHoldPaise),
     adjustmentsPaise: Number(a.adjustmentsPaise),

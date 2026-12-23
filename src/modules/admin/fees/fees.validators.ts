@@ -16,6 +16,16 @@ export const FeesUpdateBody = ApprovalFields.extend({
   tcsRateBp: z.number().int().nonnegative().max(10000).optional(),
   // When the new rate starts. Part of the approved payload, so it is explicit rather than "now".
   tcsEffectiveFrom: z.string().datetime().optional(),
+  // TDS under 194-O: one dated row carries the whole rule. Both rates 0 switches it off from that date.
+  tds: z
+    .object({
+      rateBp: z.number().int().min(0).max(10000),
+      noPanRateBp: z.number().int().min(0).max(10000),
+      thresholdPaise: z.number().int().nonnegative(),
+      base: z.enum(['taxable', 'gross']),
+      effectiveFrom: z.string().datetime(),
+    })
+    .optional(),
   // Who bears the GST on a platform-funded discount. Applies to orders placed after the change.
   couponGstMode: z.enum(['customer', 'platform']).optional(),
 });
