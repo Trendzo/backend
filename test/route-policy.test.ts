@@ -50,6 +50,7 @@ describe('retailer route tier policy', () => {
     const sacred = [
       '/retailer/orders', '/retailer/pos', '/retailer/payouts', '/retailer/returns', '/retailer/coupons',
       '/retailer/offers', '/retailer/bulk-mockups', '/retailer/billing', '/retailer/inventory', '/retailer/analytics',
+      '/retailer/finance',
     ];
     const leaked = retailerRoutes().filter(
       (r) => sacred.some((p) => r.url.replace('/api/v1', '').startsWith(p)) && minTierFor(r.method, r.url) !== 'verified',

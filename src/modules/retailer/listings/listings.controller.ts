@@ -2,6 +2,7 @@
  * Retailer listings + variants CRUD, bulk-status, audit, effective-pricing.
  */
 import { and, eq, gt, inArray } from 'drizzle-orm';
+import { setStockContext } from '@/shared/inventory/stock-context.js';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
@@ -1220,7 +1221,9 @@ export async function patchVariant(input: {
       attributesLabel: _label,
       ...scalarPatch
     } = input.body;
-    const [updated] = await db
+    const [updated] = await db.transaction(async (tx) => {
+      await setStockContext(tx, { reason: 'manual_edit', actorKind: 'retailer', actorId: input.auth.sub });
+      return tx
       .update(variants)
       .set({
         ...compact(scalarPatch),
@@ -1238,22 +1241,12 @@ export async function patchVariant(input: {
       })
       .where(eq(variants.id, existing.id))
       .returning();
+    });
     if (newGallery) {
       await db
         .update(productListings)
         .set({ galleryUrls: newGallery, updatedAt: new Date() })
         .where(eq(productListings.id, existing.listingId));
-    }
-    if (input.body.stock !== undefined) {
-      await db.insert(inventoryAdjustments).values({
-        id: newId(IdPrefix.InventoryAdjustment),
-        variantId: existing.id,
-        delta: input.body.stock - existing.stock,
-        newStock: input.body.stock,
-        reason: 'manual_edit',
-        actorKind: 'retailer',
-        actorId: input.auth.sub,
-      });
     }
     const before: Record<string, unknown> = {};
     const after: Record<string, unknown> = {};
@@ -2045,6 +2038,7 @@ export async function upsertDefaultVariant(input: {
   }
   try {
     const updated = await db.transaction(async (tx) => {
+      await setStockContext(tx, { reason: 'manual_edit', actorKind: 'retailer', actorId: input.auth.sub });
       const [row] = await tx
         .update(variants)
         .set({
@@ -2061,17 +2055,6 @@ export async function upsertDefaultVariant(input: {
           .update(productListings)
           .set({ galleryUrls: newGallery, updatedAt: new Date() })
           .where(eq(productListings.id, listing.id));
-      }
-      if (body.stock !== existing.stock) {
-        await tx.insert(inventoryAdjustments).values({
-          id: newId(IdPrefix.InventoryAdjustment),
-          variantId: existing.id,
-          delta: body.stock - existing.stock,
-          newStock: body.stock,
-          reason: 'manual_edit',
-          actorKind: 'retailer',
-          actorId: input.auth.sub,
-        });
       }
       if (body.pricePaise !== existing.pricePaise) {
         await tx.insert(listingAuditEntries).values({

@@ -9,10 +9,12 @@
 import { invoiceLines, invoices } from '@/db/schema/index.js';
 import type { Executor } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { defaultUqc } from '@/shared/gst-portal/uqc.js';
 import { newId } from '@/shared/ids.js';
 import { computeTcs } from '@/shared/money/tcs.js';
 import { enqueueJob } from '@/shared/jobs/outbox.js';
 import { MoneyJobKind } from '@/shared/jobs/kinds.js';
+import { listingTaxByItem } from './listing-tax.js';
 import { nextDocumentNumber, type DocumentSeries } from './numbering.js';
 
 export type InvoiceLineDraft = {
@@ -85,6 +87,7 @@ export async function insertInvoice(
     issuedAt: draft.issuedAt,
   });
   const invoiceId = newId('inv');
+  const listingTax = await listingTaxByItem(tx, draft.lines);
   await tx.insert(invoices).values({
     id: invoiceId,
     kind: draft.kind,
@@ -131,6 +134,7 @@ export async function insertInvoice(
       orderId: l.orderId ?? null,
       description: l.description,
       hsn: l.hsn,
+      uqc: listingTax(l)?.uqc ?? defaultUqc(l.hsn),
       qty: l.qty,
       unitPricePaise: l.unitPricePaise,
       grossPaise: l.grossPaise,

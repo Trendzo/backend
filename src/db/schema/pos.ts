@@ -9,6 +9,8 @@ import {
   timestamp,
   uniqueIndex,
   type AnyPgColumn,
+  unique,
+  foreignKey,
 } from 'drizzle-orm/pg-core';
 import {
   posDaySessionStatus,
@@ -362,6 +364,43 @@ export const posDaySessions = pgTable(
   },
   (t) => ({
     storeDateIdx: uniqueIndex('pos_day_sessions_store_date_idx').on(t.storeId, t.businessDate),
+    storeIdUq: unique('pos_day_sessions_store_id_uq').on(t.storeId, t.id),
+  }),
+);
+
+/** Cash in or out of the drawer that is not a sale or a refund. */
+export const drawerMovements = pgTable(
+  'drawer_movements',
+  {
+    id: text('id').primaryKey(),
+    storeId: text('store_id').notNull(),
+    daySessionId: text('day_session_id').notNull(),
+    direction: text('direction', { enum: ['in', 'out'] }).notNull(),
+    amountPaise: integer('amount_paise').notNull(),
+    reason: text('reason', { enum: ['float_top_up', 'safe_drop', 'expense', 'supplier_payment', 'other'] }).notNull(),
+    refKind: text('ref_kind'),
+    refId: text('ref_id'),
+    note: text('note'),
+    clientKey: text('client_key'),
+    createdBy: text('created_by').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (t) => ({
+    sessionFk: foreignKey({
+      name: 'drawer_movements_session_fk',
+      columns: [t.storeId, t.daySessionId],
+      foreignColumns: [posDaySessions.storeId, posDaySessions.id],
+    }).onDelete('cascade'),
+    directionGuard: check('drawer_movements_direction_guard', sql`${t.direction} in ('in', 'out')`),
+    reasonGuard: check(
+      'drawer_movements_reason_guard',
+      sql`${t.reason} in ('float_top_up', 'safe_drop', 'expense', 'supplier_payment', 'other')`,
+    ),
+    amountGuard: check('drawer_movements_amount_guard', sql`${t.amountPaise} > 0`),
+    sessionIdx: index('drawer_movements_session_idx').on(t.daySessionId),
+    clientKeyUq: uniqueIndex('drawer_movements_client_key_uq')
+      .on(t.storeId, t.clientKey)
+      .where(sql`"client_key" IS NOT NULL`),
   }),
 );
 

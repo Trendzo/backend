@@ -103,7 +103,7 @@ describe('one commission invoice per payout cycle', () => {
 
   it('a retailer in another state is billed IGST', async () => {
     const world = await createMoneyWorld(app);
-    await db.update(retailerStores).set({ stateCode: 'KA' }).where(eq(retailerStores.id, world.storeId));
+    await db.update(retailerStores).set({ stateCode: '29', gstin: '29AAFCK1234M1Z1' }).where(eq(retailerStores.id, world.storeId));
     await makeClosedOrder(world);
     const payoutId = await payout(world);
     await complete(world, payoutId);

@@ -9,6 +9,7 @@ import {
   ExceptionListQuery,
   HistoricalRunBody,
   OwedQuery,
+  TdsRegisterQuery,
   ResolveExceptionBody,
   BillingCloseBody,
   BillingStatementsQuery,
@@ -141,6 +142,18 @@ const adminSettlementRoutes: FastifyPluginAsyncZod = async (app) => {
       schema: { params: IdParam },
     },
     async (req) => ctrl.getBillingStatementPdf({ id: req.params.id }),
+  );
+
+  app.get(
+    '/tds-register.csv',
+    { preHandler: requirePermission('payouts.view'), schema: { querystring: TdsRegisterQuery } },
+    async (req, reply) => {
+      const csv = await ctrl.getTdsRegister({ period: req.query.period });
+      return reply
+        .header('content-type', 'text/csv; charset=utf-8')
+        .header('content-disposition', `attachment; filename="tds-194o-${req.query.period}.csv"`)
+        .send(csv);
+    },
   );
 
   app.post(

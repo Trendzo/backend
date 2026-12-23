@@ -90,6 +90,8 @@ export const retailerStores = pgTable(
     // acceptance-window timeout). Default false = retailer accepts each order by hand.
     autoAcceptOrders: boolean('auto_accept_orders').notNull().default(false),
 
+    // How often the store files GSTR-1; decides the default period of the CA export.
+    gstFilingFrequency: text('gst_filing_frequency').$type<'monthly' | 'quarterly'>().notNull().default('monthly'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .defaultNow(),
@@ -98,6 +100,10 @@ export const retailerStores = pgTable(
     statusIdx: index('retailer_stores_status_idx').on(t.status),
     legalEntityIdx: index('retailer_stores_legal_entity_idx').on(t.legalEntityId),
     // pause_* fields are only meaningful when status='paused' — ERD CONSTRAINTS rule
+    filingFrequencyCheck: check(
+      'retailer_stores_gst_filing_frequency',
+      sql`${t.gstFilingFrequency} IN ('monthly', 'quarterly')`,
+    ),
     pauseGuard: check(
       'retailer_stores_pause_guard',
       sql`${t.status} = 'paused' OR (${t.pauseVisibility} IS NULL AND ${t.pauseReason} IS NULL AND ${t.pauseUntil} IS NULL)`,

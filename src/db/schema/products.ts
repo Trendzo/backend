@@ -9,7 +9,7 @@ import {
   pgTable,
   text,
   timestamp,
-  uniqueIndex,
+  uniqueIndex, unique,
 } from 'drizzle-orm/pg-core';
 import { brands } from './brands.js';
 import { categories } from './categories.js';
@@ -47,6 +47,8 @@ export const productListings = pgTable(
     // Sanitize-on-write — anything stored here is safe to render verbatim.
     descriptionLong: text('description_long'),
     hsn: text('hsn'), // GST HSN code
+    // Unit of the return's HSN summary; null = the HSN chapter's default (shared/gst-portal/uqc.ts).
+    uqc: text('uqc'),
     gender: gender('gender'),
     listingPolicy: listingPolicy('listing_policy').notNull().default('return'),
     galleryUrls: jsonb('gallery_urls').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
@@ -185,6 +187,8 @@ export const variants = pgTable(
     skuPerStoreIdx: uniqueIndex('variants_store_sku_idx')
       .on(t.storeId, t.sku)
       .where(sql`${t.sku} IS NOT NULL`),
+    /** Lets a purchase bill line require that its variant belongs to the bill's store. */
+    storeIdUq: unique('variants_store_id_uq').on(t.storeId, t.id),
     // Barcode unique per store when present — mirrors the SKU rule. A physical tag
     // scans to exactly one variant within a store.
     barcodePerStoreIdx: uniqueIndex('variants_store_barcode_idx')

@@ -69,3 +69,5 @@ export const HistoricalRunBody = z.object({
   /** Required below it: a lone admin must say why. */
   reason: z.string().trim().min(5).max(500).optional(),
 });
+
+export const TdsRegisterQuery = z.object({ period: z.string().regex(/^\d{4}-Q[1-4]$/, 'period must be YYYY-Qn') });

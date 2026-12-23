@@ -13,12 +13,12 @@
  */
 import { sellerIdentity, sellerStateCode } from '@/shared/store/seller-identity.js';
 import { and, eq, inArray, or, sql } from 'drizzle-orm';
+import { setStockContext } from '@/shared/inventory/stock-context.js';
 import type { db as Db } from '@/db/client.js';
 import { recordAudit } from '@/shared/audit.js';
 import { casStatus } from '@/shared/db/cas.js';
 import type { DbOrTx, Tx } from '@/shared/db/executor.js';
 import {
-  inventoryAdjustments,
   invoices,
   posPayments,
   posReturnLines,
@@ -28,6 +28,7 @@ import {
   retailerStores,
   variants,
 } from '@/db/schema/index.js';
+import { snapshotSaleCosts } from '@/shared/inventory/cost.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { counterCreditPicks, insertCreditNote } from '@/shared/invoicing/credit-note.js';
@@ -41,7 +42,8 @@ import {
 } from './pricing.js';
 import { insertPosInvoice } from './pos-invoice.js';
 import { resolveCustomer, type PosCustomerInput } from './customers.js';
-import { expectedCash, takeOpenDay, type DaySession } from './day-session.js';
+import { takeOpenDay, type DaySession } from './day-session.js';
+import { assertDrawerHas } from './drawer.js';
 import { assertSameRequest, claimKey, requestHash } from './idempotency.js';
 
 type Store = typeof retailerStores.$inferSelect;
@@ -340,6 +342,13 @@ export async function completePosSale(
     const saleId = input.holdSaleId ?? newId(IdPrefix.PosSale);
 
     // Decrement shared stock atomically — never oversell against online reservations.
+    await setStockContext(tx, {
+      reason: 'pos_sale',
+      actorKind: 'retailer',
+      actorId: input.cashierAccountId,
+      refKind: 'pos_sale',
+      refId: saleId,
+    });
     for (const l of lines) {
       const [updated] = await tx
         .update(variants)
@@ -351,17 +360,6 @@ export async function completePosSale(
       if (!updated) {
         throw new AppError(409, ErrorCode.OrderStockUnavailable, `Insufficient stock for one or more items`);
       }
-      await tx.insert(inventoryAdjustments).values({
-        id: newId(IdPrefix.InventoryAdjustment),
-        variantId: l.variantId,
-        delta: -l.qty,
-        newStock: updated.stock,
-        reason: 'pos_sale',
-        actorKind: 'retailer',
-        actorId: input.cashierAccountId,
-        refKind: 'pos_sale',
-        refId: saleId,
-      });
     }
 
     const saleValues = {
@@ -644,24 +642,19 @@ async function reverseOriginal(
   const returned = await loadReturnedByItem(tx, original.items.map((i) => i.id));
   const { plans, refundPaise } = planReturn(input.lines, itemById, returned);
 
+  await setStockContext(tx, {
+    reason: input.restockReason,
+    actorKind: 'retailer',
+    actorId: input.actorId,
+    refKind: 'pos_sale',
+    refId: input.refId,
+  });
   for (const p of plans) {
     if (!p.restock) continue;
-    const [updated] = await tx
+    await tx
       .update(variants)
       .set({ stock: sql`${variants.stock} + ${p.qty}` })
-      .where(eq(variants.id, p.item.variantId))
-      .returning({ stock: variants.stock });
-    await tx.insert(inventoryAdjustments).values({
-      id: newId(IdPrefix.InventoryAdjustment),
-      variantId: p.item.variantId,
-      delta: p.qty,
-      newStock: updated?.stock ?? 0,
-      reason: input.restockReason,
-      actorKind: 'retailer',
-      actorId: input.actorId,
-      refKind: 'pos_sale',
-      refId: input.refId,
-    });
+      .where(eq(variants.id, p.item.variantId));
   }
 
   const perItem = new Map<string, number>();
@@ -728,16 +721,14 @@ async function assertRefundAllowed(
     }
   }
   const cash = asked.get('cash') ?? 0;
-  if (cash > 0 && cash > (await expectedCash(tx, input.session))) {
-    throw new AppError(409, ErrorCode.PosDrawerShort, 'There is not that much cash in the drawer: ask a manager');
-  }
+  if (cash > 0) await assertDrawerHas(tx, input.session, cash);
 }
 
 // ───────────────────────── void ─────────────────────────
 
 export async function voidPosSale(
   database: typeof Db,
-  input: { storeId: string; saleId: string; actorId: string; reason: string },
+  input: { storeId: string; saleId: string; actorId: string; reason: string; canOverride: boolean },
 ): Promise<{ saleId: string; creditNoteId: string | null }> {
   return await database.transaction(async (tx) => {
     await lockSale(tx, input.saleId);
@@ -753,7 +744,18 @@ export async function voidPosSale(
     }
     // A void undoes the sale inside the drawer it was rung in. Once that day is closed (or over) the cash has been
     // counted and handed on, so the sale is taken back by a return, which is dated and counted today.
-    const session = await takeOpenDay(tx, { storeId: input.storeId, accountId: input.actorId, now: new Date() });
+    // Voiding a cash sale takes its cash back out, which a paid-out since may have left the drawer without. As for a
+    // cash refund, only a manager may let the drawer go short.
+    const [{ cash }] = (await tx
+      .select({ cash: sql<number>`coalesce(sum(${posPayments.amountPaise}), 0)::bigint` })
+      .from(posPayments)
+      .where(and(eq(posPayments.saleId, sale.id), eq(posPayments.method, 'cash'), eq(posPayments.direction, 'collect')))) as [{ cash: number }];
+    const session = await takeOpenDay(tx, {
+      storeId: input.storeId,
+      accountId: input.actorId,
+      now: new Date(),
+      lock: Number(cash) > 0 ? 'update' : 'share',
+    });
     if (sale.daySessionId !== session.id) {
       throw new AppError(
         409,
@@ -776,6 +778,8 @@ export async function voidPosSale(
         'This sale already has returns or exchanges and can no longer be voided',
       );
     }
+
+    if (Number(cash) > 0 && !input.canOverride) await assertDrawerHas(tx, session, Number(cash));
 
     const { credit } = await reverseOriginal(tx, {
       original: sale,
@@ -1108,6 +1112,13 @@ export async function createPosExchange(
     });
 
     // ── New side: decrement stock atomically (never oversell) ──
+    await setStockContext(tx, {
+      reason: 'pos_sale',
+      actorKind: 'retailer',
+      actorId: input.cashierAccountId,
+      refKind: 'pos_sale',
+      refId: exchangeSaleId,
+    });
     for (const l of newLines) {
       const [updated] = await tx
         .update(variants)
@@ -1119,17 +1130,6 @@ export async function createPosExchange(
       if (!updated) {
         throw new AppError(409, ErrorCode.OrderStockUnavailable, `Insufficient stock for one or more items`);
       }
-      await tx.insert(inventoryAdjustments).values({
-        id: newId(IdPrefix.InventoryAdjustment),
-        variantId: l.variantId,
-        delta: -l.qty,
-        newStock: updated.stock,
-        reason: 'pos_sale',
-        actorKind: 'retailer',
-        actorId: input.cashierAccountId,
-        refKind: 'pos_sale',
-        refId: exchangeSaleId,
-      });
     }
 
     // ── Net settlement ──
@@ -1278,5 +1278,6 @@ async function insertSaleItems(tx: Tx, saleId: string, priced: PosPricing): Prom
       linePayablePaise: payableShares[i]!,
     });
   }
+  await snapshotSaleCosts(tx, { posSaleId: saleId });
   return ids;
 }

@@ -24,6 +24,7 @@ export const DocumentSeries = {
   creditNote: 'CRN',
   posCreditNote: 'PCN',
   commissionInvoice: 'CMS',
+  purchaseReturn: 'PRN',
 } as const;
 export type DocumentSeries = (typeof DocumentSeries)[keyof typeof DocumentSeries];
 

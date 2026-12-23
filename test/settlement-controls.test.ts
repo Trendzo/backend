@@ -687,7 +687,12 @@ describe('a second admin approval, end to end', () => {
     const world = await createMoneyWorld(app);
     const checker = await secondAdmin();
     // Starts far in the future, so it schedules a rate without touching any order placed in this run.
-    const change = { tcsRateBp: 100, tcsEffectiveFrom: new Date(Date.UTC(2090, 0, 1, 0, 0, Math.floor(Math.random() * 3000))).toISOString() };
+    const startsAt = new Date(Date.UTC(2090, 0, 1, 0, 0, Math.floor(Math.random() * 3000))).toISOString();
+    const change = {
+      tcsRateBp: 100,
+      tcsEffectiveFrom: startsAt,
+      tds: { rateBp: 10, noPanRateBp: 500, thresholdPaise: 50_000_000, base: 'gross', effectiveFrom: startsAt },
+    };
     try {
       await setThresholds(BIG);
       const first = await as(world.adminToken, '/fees', change, 'PATCH');

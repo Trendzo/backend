@@ -98,6 +98,8 @@ export const PlaceGroupOrderBody = z.object({
   voucherCode: z.string().trim().optional(),
   pointsToRedeem: z.number().int().nonnegative().optional(),
   idempotencyKey: z.string().min(1).optional(),
+  // A business buyer's GSTIN: every child order's invoice is issued to it.
+  buyerGstin: BuyerGstinSchema.optional(),
   pickupSlotId: z.string().min(1).optional(),
   pickupSlotStart: z.coerce.date().optional(),
   pickupSlotEnd: z.coerce.date().optional(),

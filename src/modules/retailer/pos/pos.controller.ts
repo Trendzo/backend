@@ -1,12 +1,13 @@
+import { accountCan } from '@/shared/retailer/store-scope.js';
+import { moveDrawerCash } from '@/shared/pos/drawer.js';
 import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
 import { recordAudit } from '@/shared/audit.js';
 import { escapeLike } from '@/shared/db/like.js';
 import { sum } from '@/shared/db/sum.js';
 import { SCAN_TICKET_TTL_SECONDS, signScanTicket } from '@/shared/pos/scan-ticket.js';
-import { isAllowed } from '@/shared/permissions.js';
-import { closeDay, reopenDay, sessionCash } from '@/shared/pos/day-session.js';
+import { closeDay, reopenDay, drawerBalance, sessionCash } from '@/shared/pos/day-session.js';
 import { istDate, istDayRange } from '@/shared/time/ist.js';
-import { and, desc, eq, gte, ilike, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, inArray, isNull, lt, or, sql, asc } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
@@ -19,6 +20,7 @@ import {
   productListings,
   retailerAccounts,
   variants,
+  drawerMovements,
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
@@ -66,6 +68,7 @@ import type {
   ScanBody,
   SummaryQuery,
   VoidSaleBody,
+  DrawerMovementBody,
 } from './pos.validators.js';
 
 type Auth = AccessTokenPayload;
@@ -79,13 +82,7 @@ async function getStoreId(retailerId: string): Promise<string> {
 }
 
 /** Whether the caller is a manager at the till (may refund by another method and out of an empty drawer). Read from the DB, not the token. */
-async function isManager(retailerId: string): Promise<boolean> {
-  const account = await db.query.retailerAccounts.findFirst({
-    where: eq(retailerAccounts.id, retailerId),
-    columns: { subRole: true },
-  });
-  return account?.subRole ? isAllowed('retailer', account.subRole, 'pos.manage') : false;
-}
+const isManager = (retailerId: string) => accountCan(retailerId, 'pos.manage');
 
 // ───────────────────────── lookup (scan/search) ─────────────────────────
 
@@ -288,6 +285,7 @@ export async function voidSale(input: { auth: Auth; id: string; body: z.infer<ty
     saleId: input.id,
     actorId: input.auth.sub,
     reason: input.body.reason,
+    canOverride: await isManager(input.auth.sub),
   });
   return ok(result);
 }
@@ -515,19 +513,44 @@ const findSession = (storeId: string, businessDate: string) =>
  * (null), so whoever counts the drawer cannot be steered by it. A date nothing happened on reports zeros.
  */
 async function drawerFigures(session: DaySessionRow | undefined) {
-  if (!session) return { cashCollectedPaise: 0, cashRefundedPaise: 0, expectedCashPaise: 0 };
-  if (session.status === 'open') {
-    return { cashCollectedPaise: null, cashRefundedPaise: null, expectedCashPaise: null };
-  }
-  const { collectedPaise, refundedPaise } = await sessionCash(db, session.id);
-  return {
-    cashCollectedPaise: collectedPaise,
-    cashRefundedPaise: refundedPaise,
-    expectedCashPaise: session.openingFloatPaise + collectedPaise - refundedPaise,
-  };
+  const figures = (collected: number | null, refunded: number | null, paidIn: number | null, paidOut: number | null, expected: number | null) => ({
+    cashCollectedPaise: collected,
+    cashRefundedPaise: refunded,
+    cashPaidInPaise: paidIn,
+    cashPaidOutPaise: paidOut,
+    expectedCashPaise: expected,
+  });
+  if (!session) return figures(0, 0, 0, 0, 0);
+  if (session.status === 'open') return figures(null, null, null, null, null);
+  const c = await sessionCash(db, session.id);
+  return figures(c.collectedPaise, c.refundedPaise, c.paidInPaise, c.paidOutPaise, drawerBalance(session.openingFloatPaise, c));
 }
 
 const retailerActor = (auth: Auth) => ({ kind: 'retailer' as const, sub: auth.sub });
+
+export async function listDrawerMovements(input: { auth: Auth; query: z.infer<typeof DayCurrentQuery> }) {
+  const storeId = await getStoreId(input.auth.sub);
+  const session = await findSession(storeId, input.query.date ?? istDate(new Date()));
+  if (!session) return ok([]);
+  return ok(
+    await db.query.drawerMovements.findMany({
+      where: eq(drawerMovements.daySessionId, session.id),
+      orderBy: asc(drawerMovements.createdAt),
+    }),
+  );
+}
+
+export async function addDrawerMovement(input: { auth: Auth; body: z.infer<typeof DrawerMovementBody> }) {
+  const storeId = await getStoreId(input.auth.sub);
+  return db.transaction(async (tx) => {
+    const { movement, replayed } = await moveDrawerCash(tx, { ...input.body, storeId, actorId: input.auth.sub });
+    if (!replayed) await recordAudit(
+      { actor: retailerActor(input.auth), action: 'pos.drawer.move', resourceKind: 'drawer_movement', resourceId: movement.id, after: movement },
+      { tx },
+    );
+    return ok(movement);
+  });
+}
 
 export async function dayCurrent(input: { auth: Auth; query: z.infer<typeof DayCurrentQuery> }) {
   const storeId = await getStoreId(input.auth.sub);

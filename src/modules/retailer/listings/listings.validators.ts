@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { UQC_CODES } from '@/shared/gst-portal/uqc.js';
 import { PositivePaiseSchema, StockSchema } from '@/shared/validation/common.js';
 
 /**
@@ -123,6 +124,8 @@ export const PatchListingBody = z
     occasion: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
     ageGroups: z.array(AgeRangeEnum).max(AGE_RANGES.length).optional(),
     hsn: z.string().trim().max(8).optional(),
+    // Unit for the GST return's HSN summary; unset follows the HSN chapter.
+    uqc: z.enum(UQC_CODES).optional(),
     templateId: z.string().nullable().optional(),
     variantMode: VariantModeEnum.optional(),
     status: z.enum(['draft', 'active', 'retired']).optional(),

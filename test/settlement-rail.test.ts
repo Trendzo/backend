@@ -10,7 +10,7 @@ import { auditLog, billingStatements, payouts, platformConfig } from '@/db/schem
 import { istMonthBounds } from '@/shared/settlement/statement.js';
 import { parseBankStatementCsv, rupeesToPaise } from '@/shared/settlement/bank-statement.js';
 import { runCycle } from '@/shared/settlement/run-cycle.js';
-import { createMoneyWorld, makeClosedOrder, type MoneyWorld } from './helpers/money-kit.js';
+import { backdateStore, createMoneyWorld, makeClosedOrder, type MoneyWorld } from './helpers/money-kit.js';
 
 let app: ReturnType<typeof buildApp>;
 beforeAll(async () => {
@@ -171,6 +171,8 @@ describe('monthly statements', () => {
       bankAccountId: world.bankAccountId,
       actor: { type: 'admin', id: world.adminId },
     });
+    // Only a finished month can be closed.
+    await backdateStore(world.storeId, 40);
     const [p] = await db.select().from(payouts).where(eq(payouts.id, payoutId));
     const ist = new Date(p!.cycleEnd.getTime() + 5.5 * 3_600_000);
     const period = `${ist.getUTCFullYear()}-${String(ist.getUTCMonth() + 1).padStart(2, '0')}`;

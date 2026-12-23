@@ -1,5 +1,5 @@
 /**
- * Vitest global setup: boot a throwaway embedded Postgres on :5434, create the test DB,
+ * Vitest global setup: boot a throwaway embedded Postgres on :5434 (or TEST_PG_PORT), create the test DB,
  * and build its schema from the checked-in SQL migrations, the exact path production
  * deploys use (`applyMigrations`). A migration that cannot run on an empty database, or
  * a table the migrations never created, therefore fails the whole suite instead of
@@ -14,7 +14,7 @@ import EmbeddedPostgres from 'embedded-postgres';
 import pg from 'pg';
 import { applyMigrations } from '../src/db/run-migrations.js';
 
-const PORT = 5434;
+const PORT = Number(process.env.TEST_PG_PORT ?? 5434);
 const DB = 'closetx_test';
 const URL = `postgresql://test:test@localhost:${PORT}/${DB}`;
 

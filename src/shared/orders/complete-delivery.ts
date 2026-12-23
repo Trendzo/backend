@@ -12,6 +12,7 @@
  * race or a rejected cash report rolls everything back and a replay changes nothing.
  */
 import { eq, sql } from 'drizzle-orm';
+import { setStockContext } from '@/shared/inventory/stock-context.js';
 import { deliveryAttempts, orderItems, orders, variants } from '@/db/schema/index.js';
 import { inTransaction, type DbOrTx, type Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -50,6 +51,7 @@ async function finalizeStock(tx: Tx, orderId: string): Promise<void> {
     .select({ variantId: orderItems.variantId, qty: orderItems.qty })
     .from(orderItems)
     .where(eq(orderItems.orderId, orderId));
+  await setStockContext(tx, { reason: 'order_confirmation', actorKind: 'system', refKind: 'order', refId: orderId });
   for (const it of items) {
     await tx
       .update(variants)

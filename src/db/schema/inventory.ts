@@ -14,7 +14,7 @@
  */
 
 import { relations } from 'drizzle-orm';
-import { integer, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import { boolean, integer, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
 import { inventoryAdjustmentReason } from './enums.js';
 import { variants } from './products.js';
 
@@ -40,6 +40,8 @@ export const inventoryAdjustments = pgTable('inventory_adjustments', {
   refId: text('ref_id'),
   at: timestamp('at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   note: text('note'),
+  // Written by the database trigger on `variants` (0143). These rows sum to the variant's stock.
+  byDb: boolean('by_db').notNull().default(false),
 });
 
 export const inventoryAdjustmentsRelations = relations(inventoryAdjustments, ({ one }) => ({

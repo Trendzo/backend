@@ -36,7 +36,8 @@ async function runCheck(check: InvariantCheck): Promise<InvariantCheckResult> {
         await tx.execute(sql`SELECT set_config('statement_timeout', ${CHECK_TIMEOUT}, true)`);
         return await check.run({ database: tx, thresholds: await readThresholds(tx) });
       },
-      { accessMode: 'read only' },
+      // One snapshot: a check that compares two reads must not see a payment land between them.
+      { accessMode: 'read only', isolationLevel: 'repeatable read' },
     );
     return {
       key: check.key,
