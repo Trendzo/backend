@@ -458,6 +458,7 @@ export async function importInventory(input: { auth: Auth; body: z.infer<typeof 
 
   await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'inv-import:' + store.id}))`);
+    await setStockContext(tx, { reason: 'csv_import', actorKind: 'retailer', actorId: input.auth.sub });
 
     for (const p of plan) {
       if (p.action !== 'listing_create' || !p.listingCreate) continue;

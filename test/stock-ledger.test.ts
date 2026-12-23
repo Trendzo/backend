@@ -6,7 +6,7 @@ import { and, asc, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
-import { inventoryAdjustments, variants } from '@/db/schema/index.js';
+import { inventoryAdjustments, productListings, variants } from '@/db/schema/index.js';
 import { setStockContext } from '@/shared/inventory/stock-context.js';
 import { auth, createMoneyWorld, makeClosedOrder, type MoneyWorld } from './helpers/money-kit.js';
 
@@ -81,6 +81,30 @@ describe('stock ledger', () => {
     });
     expect(res.statusCode, res.body).toBeLessThan(300);
     expect(JSON.parse(res.body).data.adjustment).toMatchObject({ delta: 2, reason: 'audit_correction', actorKind: 'retailer' });
+    await expectAddsUp();
+  });
+
+  it('a CSV import states itself as the source, for new and existing variants', async () => {
+    const v = await anyVariant();
+    const listing = (await db.query.productListings.findFirst({ where: eq(productListings.id, v.listingId) }))!;
+    await db.update(variants).set({ sku: 'LEDGER-CSV-1' }).where(eq(variants.id, v.id));
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/retailer/inventory/import',
+      headers: auth(world.retailerToken),
+      payload: {
+        rows: [
+          { sku: 'LEDGER-CSV-1', stock: v.stock + 4 },
+          { sku: 'LEDGER-CSV-2', productName: listing.name, attributes: 'size=XXL', pricePaise: 100_00, stock: 6 },
+        ],
+      },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const data = JSON.parse(res.body).data;
+    expect(data.createdVariants, res.body).toHaveLength(1);
+    const from = { reason: 'csv_import', actorKind: 'retailer' };
+    expect((await ledger(v.id)).at(-1)).toMatchObject({ ...from, delta: 4 });
+    expect((await ledger(data.createdVariants[0].variantId)).at(-1)).toMatchObject({ ...from, delta: 6, newStock: 6 });
     await expectAddsUp();
   });
 });
