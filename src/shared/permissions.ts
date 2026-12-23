@@ -205,6 +205,8 @@ export const RETAILER_ACTIONS = [
   'pos.manage',
   // Reports / AI / notifications / community
   'reports.view',
+  // Generate and download the CA export pack (GSTR-1 file and registers).
+  'gst.export',
   'ai_catalog.generate',
   'notifications.read',
   'community.moderate',

@@ -47,6 +47,8 @@ export const productListings = pgTable(
     // Sanitize-on-write — anything stored here is safe to render verbatim.
     descriptionLong: text('description_long'),
     hsn: text('hsn'), // GST HSN code
+    // Unit of the return's HSN summary; null = the HSN chapter's default (shared/gst-portal/uqc.ts).
+    uqc: text('uqc'),
     gender: gender('gender'),
     listingPolicy: listingPolicy('listing_policy').notNull().default('return'),
     galleryUrls: jsonb('gallery_urls').$type<string[]>().notNull().default(sql`'[]'::jsonb`),

@@ -48,3 +48,31 @@ export function istDayRange(date: string): { start: Date; end: Date } {
   const start = new Date(new Date(`${date}T00:00:00.000Z`).getTime() - IST_OFFSET_MS);
   return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000) };
 }
+
+export type ReturnPeriod = {
+  start: Date;
+  end: Date;
+  /** The portal's `fp`: MMYYYY of the month, or of the quarter's last month. */
+  fp: string;
+  filingType: 'M' | 'Q';
+};
+
+/** `YYYY-MM`, or `YYYY-Qn` where YYYY is the FY's first year and Q1 is April–June (so `2026-Q4` is Jan–Mar 2027). */
+export const RETURN_PERIOD_RE = /^(\d{4})-(0[1-9]|1[0-2]|Q[1-4])$/;
+
+export function parseReturnPeriod(period: string): ReturnPeriod {
+  const m = RETURN_PERIOD_RE.exec(period);
+  if (!m) throw new Error('period must be YYYY-MM or YYYY-Qn');
+  const year = Number(m[1]);
+  const part = m[2]!;
+  const quarter = part.startsWith('Q');
+  const firstMonthIndex = quarter ? (Number(part[1]) - 1) * 3 + 3 : Number(part) - 1;
+  const months = quarter ? 3 : 1;
+  const lastMonth = new Date(Date.UTC(year, firstMonthIndex + months - 1, 1));
+  return {
+    start: new Date(Date.UTC(year, firstMonthIndex, 1) - IST_OFFSET_MS),
+    end: new Date(Date.UTC(year, firstMonthIndex + months, 1) - IST_OFFSET_MS),
+    fp: `${String(lastMonth.getUTCMonth() + 1).padStart(2, '0')}${lastMonth.getUTCFullYear()}`,
+    filingType: quarter ? 'Q' : 'M',
+  };
+}

@@ -291,6 +291,7 @@ export const invoiceLines = pgTable(
     orderId: text('order_id').references(() => orders.id),
     description: text('description').notNull(),
     hsn: text('hsn'),
+    uqc: text('uqc'),
     qty: integer('qty').notNull(),
     unitPricePaise: integer('unit_price_paise').notNull(),
     grossPaise: integer('gross_paise').notNull(),

@@ -3,10 +3,13 @@ import { z } from 'zod';
 import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
 import { toCsv } from '@/shared/reports/meta.js';
+import { RETURN_PERIOD_RE } from '@/shared/time/ist.js';
 import * as ctrl from './reports.controller.js';
 import * as gstCtrl from './gst-reports.controller.js';
 
 const PeriodParam = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'period must be YYYY-MM');
+/** A return is for a month or (QRMP) a quarter of the financial year. */
+const ReturnPeriodParam = z.string().regex(RETURN_PERIOD_RE, 'period must be YYYY-MM or YYYY-Qn');
 
 const GstPeriodQuery = z.object({
   period: PeriodParam.optional(),
@@ -208,16 +211,16 @@ const retailerReportsRoutes: FastifyPluginAsyncZod = async (app) => {
     async (req) => gstCtrl.getGstHsnSummary({ auth: getAuth(req), query: req.query }),
   );
 
-  // The return itself, one Indian calendar month: as tables, and as a CSV to hand to a bookkeeper.
+  // The return itself, one Indian month or quarter: as tables, and as a CSV to hand to a bookkeeper.
   app.get(
     '/reports/gst/gstr1',
-    { preHandler: requirePermission('reports.view'), schema: { querystring: z.object({ period: PeriodParam }) } },
+    { preHandler: requirePermission('reports.view'), schema: { querystring: z.object({ period: ReturnPeriodParam }) } },
     async (req) => gstCtrl.getGstr1({ auth: getAuth(req), period: req.query.period }),
   );
 
   app.get(
     '/reports/gst/gstr1.csv',
-    { preHandler: requirePermission('reports.view'), schema: { querystring: z.object({ period: PeriodParam }) } },
+    { preHandler: requirePermission('reports.view'), schema: { querystring: z.object({ period: ReturnPeriodParam }) } },
     async (req, reply) => {
       const csv = await gstCtrl.getGstr1Csv({ auth: getAuth(req), period: req.query.period });
       return reply
@@ -225,6 +228,14 @@ const retailerReportsRoutes: FastifyPluginAsyncZod = async (app) => {
         .header('content-disposition', `attachment; filename="gstr1-${req.query.period}.csv"`)
         .send(csv);
     },
+  );
+
+  // The CA export pack: portal JSON plus the registers as a spreadsheet, kept with its history.
+  app.get('/reports/gst/exports', { preHandler: requirePermission('gst.export') }, async (req) => gstCtrl.listExports({ auth: getAuth(req) }));
+  app.post(
+    '/reports/gst/exports',
+    { preHandler: requirePermission('gst.export'), schema: { body: z.object({ period: ReturnPeriodParam }) } },
+    async (req) => gstCtrl.createExport({ auth: getAuth(req), period: req.body.period }),
   );
 };
 

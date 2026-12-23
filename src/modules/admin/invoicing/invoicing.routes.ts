@@ -1,6 +1,8 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
+import { z } from 'zod';
 import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
+import { RETURN_PERIOD_RE } from '@/shared/time/ist.js';
 import * as ctrl from './invoicing.controller.js';
 import {
   GenerateGstReturnBody,
@@ -26,6 +28,16 @@ const adminInvoicingRoutes: FastifyPluginAsyncZod = async (app) => {
       schema: { body: GenerateGstReturnBody },
     },
     async (req) => ctrl.generateGstReturn({ body: req.body }),
+  );
+
+  app.get('/gst-exports', { preHandler: requirePermission('invoicing.gst_returns.generate') }, async () => ctrl.listPlatformExports());
+  app.post(
+    '/gst-exports',
+    {
+      preHandler: requirePermission('invoicing.gst_returns.generate'),
+      schema: { body: z.object({ period: z.string().regex(RETURN_PERIOD_RE, 'period must be YYYY-MM or YYYY-Qn') }) },
+    },
+    async (req) => ctrl.createPlatformExport({ auth: getAuth(req), period: req.body.period }),
   );
 
   app.post(
