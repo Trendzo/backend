@@ -18,7 +18,8 @@ export default defineConfig({
     // Set before any worker loads config/env.ts; dotenv won't override an existing value,
     // so this points the app at the local test DB instead of the Neon URL in .env.
     env: {
-      DATABASE_URL: 'postgresql://test:test@localhost:5434/closetx_test',
+      // TEST_PG_PORT lets two checkouts (worktrees) run their suites at the same time.
+      DATABASE_URL: `postgresql://test:test@localhost:${process.env.TEST_PG_PORT ?? '5434'}/closetx_test`,
       NODE_ENV: 'test',
       // A developer's .env may carry live Razorpay keys, and tests must never hit the
       // network; the injected stand-in gateway (test/setup.ts) takes over. env.ts treats '' as unset.

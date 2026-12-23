@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { applyMigrations } from '../src/db/run-migrations.js';
 import { diffCatalogs, readCatalog } from './helpers/schema-catalog.js';
 
-const BASE = 'postgresql://test:test@localhost:5434';
+const BASE = `postgresql://test:test@localhost:${process.env.TEST_PG_PORT ?? '5434'}`;
 const REFERENCE_DB = 'parity_reference';
 const BASELINE_GAP = resolve(process.cwd(), 'src/db/migrations/0090_baseline_gap_loyalty_community.sql');
 const WALLET_LEDGER = resolve(process.cwd(), 'src/db/migrations/0122_wallet_loyalty_ledger_integrity.sql');
