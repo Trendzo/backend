@@ -22,6 +22,7 @@ import {
   ScanBody,
   DayCloseBody,
   DayCurrentQuery,
+  DrawerMovementBody,
   DayOpenBody,
   DayReopenBody,
   SummaryQuery,
@@ -209,6 +210,15 @@ const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
     '/open-drawer',
     { preHandler: requirePermission('pos.sell') },
     async (req) => ctrl.openDrawer({ auth: getAuth(req) }),
+  );
+
+  app.get('/day/movements', { preHandler: requirePermission('pos.view'), schema: { querystring: DayCurrentQuery } }, async (req) =>
+    ctrl.listDrawerMovements({ auth: getAuth(req), query: req.query }),
+  );
+  app.post(
+    '/day/movements',
+    { preHandler: requirePermission('pos.manage'), schema: { body: DrawerMovementBody } },
+    async (req) => ctrl.addDrawerMovement({ auth: getAuth(req), body: req.body }),
   );
 };
 

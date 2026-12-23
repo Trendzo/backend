@@ -452,11 +452,11 @@ const commissionGstin = sqlCheck({
 const posDayCash = sqlCheck({
   key: 'pos_day_cash',
   title: 'Closed POS day does not equal its sales',
-  rule: 'A closed day\'s expected cash equals the opening float plus the cash collected less the cash refunded across its completed sales (the same sum the close used).',
+  rule: 'A closed day\'s expected cash equals the opening float plus the cash collected less the cash refunded across its completed sales, plus paid-in less paid-out (the same sum the close used).',
   query: (_p, t) => sql`
     SELECT s.id, jsonb_build_object('storeId', s.store_id, 'businessDate', s.business_date,
                                     'expectedCashPaise', s.expected_cash_paise,
-                                    'salesCashPaise', s.opening_float_paise + coalesce(c.cash, 0)) AS detail
+                                    'drawerPaise', s.opening_float_paise + coalesce(c.cash, 0) + coalesce(m.cash, 0)) AS detail
     FROM pos_day_sessions s
     LEFT JOIN (
       SELECT ps.day_session_id,
@@ -465,9 +465,13 @@ const posDayCash = sqlCheck({
       WHERE ps.status = 'completed' AND pp.method = 'cash' AND ps.day_session_id IS NOT NULL
       GROUP BY ps.day_session_id
     ) c ON c.day_session_id = s.id
+    LEFT JOIN (
+      SELECT day_session_id, sum(CASE WHEN direction = 'out' THEN -amount_paise ELSE amount_paise END)::bigint AS cash
+      FROM drawer_movements GROUP BY day_session_id
+    ) m ON m.day_session_id = s.id
     WHERE s.status = 'closed' AND s.expected_cash_paise IS NOT NULL
       AND s.closed_at > now() - ${days(t.invariant_pos_day_window_days)}
-      AND s.expected_cash_paise <> s.opening_float_paise + coalesce(c.cash, 0)`,
+      AND s.expected_cash_paise <> s.opening_float_paise + coalesce(c.cash, 0) + coalesce(m.cash, 0)`,
 });
 
 const posSaleTender = sqlCheck({

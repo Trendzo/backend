@@ -234,3 +234,16 @@ export const DayCloseBody = z.object({
   note: z.string().trim().max(240).optional(),
   date: DateOpt,
 });
+
+/** Cash put in or taken out by hand. Expenses and supplier payments record their own movement. */
+export const DrawerMovementBody = z
+  .object({
+    direction: z.enum(['in', 'out']),
+    amountPaise: z.number().int().min(1).max(100_000_000),
+    reason: z.enum(['float_top_up', 'safe_drop', 'other']),
+    note: z.string().trim().max(200).optional(),
+    clientKey: z.string().min(8).max(100),
+  })
+  .strict()
+  .refine((m) => m.reason === 'other' || (m.reason === 'float_top_up') === (m.direction === 'in'), 'A float top-up goes in; a safe drop goes out')
+  .refine((m) => m.reason !== 'other' || Boolean(m.note), 'Say what the cash was for');

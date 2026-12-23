@@ -27,6 +27,7 @@ export const IdPrefix = {
   PurchaseBillLine: 'pbli',
   PurchaseReturn: 'prt',
   PurchaseReturnLine: 'prtl',
+  DrawerMovement: 'drm',
   BankAccount: 'bnk',
   Listing: 'lst',
   Variant: 'var',

@@ -41,7 +41,8 @@ import {
 } from './pricing.js';
 import { insertPosInvoice } from './pos-invoice.js';
 import { resolveCustomer, type PosCustomerInput } from './customers.js';
-import { expectedCash, takeOpenDay, type DaySession } from './day-session.js';
+import { takeOpenDay, type DaySession } from './day-session.js';
+import { assertDrawerHas } from './drawer.js';
 import { assertSameRequest, claimKey, requestHash } from './idempotency.js';
 
 type Store = typeof retailerStores.$inferSelect;
@@ -719,16 +720,14 @@ async function assertRefundAllowed(
     }
   }
   const cash = asked.get('cash') ?? 0;
-  if (cash > 0 && cash > (await expectedCash(tx, input.session))) {
-    throw new AppError(409, ErrorCode.PosDrawerShort, 'There is not that much cash in the drawer: ask a manager');
-  }
+  if (cash > 0) await assertDrawerHas(tx, input.session, cash);
 }
 
 // ───────────────────────── void ─────────────────────────
 
 export async function voidPosSale(
   database: typeof Db,
-  input: { storeId: string; saleId: string; actorId: string; reason: string },
+  input: { storeId: string; saleId: string; actorId: string; reason: string; canOverride: boolean },
 ): Promise<{ saleId: string; creditNoteId: string | null }> {
   return await database.transaction(async (tx) => {
     await lockSale(tx, input.saleId);
@@ -744,7 +743,18 @@ export async function voidPosSale(
     }
     // A void undoes the sale inside the drawer it was rung in. Once that day is closed (or over) the cash has been
     // counted and handed on, so the sale is taken back by a return, which is dated and counted today.
-    const session = await takeOpenDay(tx, { storeId: input.storeId, accountId: input.actorId, now: new Date() });
+    // Voiding a cash sale takes its cash back out, which a paid-out since may have left the drawer without. As for a
+    // cash refund, only a manager may let the drawer go short.
+    const [{ cash }] = (await tx
+      .select({ cash: sql<number>`coalesce(sum(${posPayments.amountPaise}), 0)::bigint` })
+      .from(posPayments)
+      .where(and(eq(posPayments.saleId, sale.id), eq(posPayments.method, 'cash'), eq(posPayments.direction, 'collect')))) as [{ cash: number }];
+    const session = await takeOpenDay(tx, {
+      storeId: input.storeId,
+      accountId: input.actorId,
+      now: new Date(),
+      lock: Number(cash) > 0 ? 'update' : 'share',
+    });
     if (sale.daySessionId !== session.id) {
       throw new AppError(
         409,
@@ -767,6 +777,8 @@ export async function voidPosSale(
         'This sale already has returns or exchanges and can no longer be voided',
       );
     }
+
+    if (Number(cash) > 0 && !input.canOverride) await assertDrawerHas(tx, session, Number(cash));
 
     const { credit } = await reverseOriginal(tx, {
       original: sale,
