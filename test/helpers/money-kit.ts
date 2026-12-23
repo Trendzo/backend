@@ -13,7 +13,7 @@
  *   freezeClock / unfreezeClock   pin `new Date()` (DB `now()` is NOT affected)
  */
 import { createHmac } from 'node:crypto';
-import { eq, inArray } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { expect, vi } from 'vitest';
 import type { buildApp } from '@/app.js';
 import { db } from '@/db/client.js';
@@ -46,6 +46,14 @@ type App = ReturnType<typeof buildApp>;
 type InjectRes = { statusCode: number; body: string };
 
 export const auth = (token: string) => ({ authorization: `Bearer ${token}` });
+
+/** Move a store's sales and payouts `days` into the past, so a test can close a finished month. */
+export async function backdateStore(storeId: string, days: number): Promise<void> {
+  const by = sql`make_interval(days => ${days})`;
+  await db.execute(sql`UPDATE orders SET closed_at = closed_at - ${by}, delivered_at = delivered_at - ${by} WHERE store_id = ${storeId}`);
+  await db.execute(sql`UPDATE payouts SET cycle_start = cycle_start - ${by}, cycle_end = cycle_end - ${by},
+    created_at = created_at - ${by}, completed_at = completed_at - ${by} WHERE store_id = ${storeId}`);
+}
 export const body = (res: InjectRes) => JSON.parse(res.body) as { data?: any; error?: any };
 export const data = (res: InjectRes) => body(res).data;
 
@@ -94,7 +102,7 @@ export async function createMoneyWorld(
     legalName: 'Money Kit Store',
     gstin: '27AAFCK1234M1Z5',
     address: '1 Test Rd, Mumbai, MH',
-    stateCode: 'MH',
+    stateCode: '27',
     lat: 19.06,
     lng: 72.83,
     status: 'active',
@@ -139,7 +147,7 @@ export async function createMoneyWorld(
     line1: '2 Consumer Lane',
     city: 'Mumbai',
     pincode: '400001',
-    stateCode: 'MH',
+    stateCode: '27',
     lat: 19.06,
     lng: 72.83,
     isDefault: true,

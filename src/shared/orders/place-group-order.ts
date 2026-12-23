@@ -69,6 +69,8 @@ export type PlaceGroupOrderInput = {
   couponCode?: string | undefined;
   voucherCode?: string | undefined;
   pointsToRedeem?: number | undefined;
+  /** A business buyer: every child's invoice is B2B to it. */
+  buyerGstin?: string | undefined;
   idempotencyKey: string;
   placedByActorType: PlaceOrderInput['placedByActorType'];
   placedByActorId: string;
@@ -290,6 +292,7 @@ export async function placeGroupOrder(
         ...(preAllocByStore.has(storeId) && { preAllocated: preAllocByStore.get(storeId)! }),
         ...(input.addressId !== undefined && { addressId: input.addressId }),
         ...(input.applyWallet !== undefined && { applyWallet: input.applyWallet }),
+        ...(input.buyerGstin !== undefined && { buyerGstin: input.buyerGstin }),
         ...(input.pickupSlotId !== undefined && { pickupSlotId: input.pickupSlotId }),
         ...(input.pickupSlotStart !== undefined && { pickupSlotStart: input.pickupSlotStart }),
         ...(input.pickupSlotEnd !== undefined && { pickupSlotEnd: input.pickupSlotEnd }),

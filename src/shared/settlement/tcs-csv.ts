@@ -17,8 +17,18 @@ const COLUMNS = ['seller_gstin', 'tcs_rate_bp', 'gross_taxable_value', 'returns_
 const rupeesStr = (paise: number) => (paise / 100).toFixed(2);
 const tcsOf = (netPaise: number, rateBp: number) => (netPaise < 0 ? -computeTcs(-netPaise, rateBp) : computeTcs(netPaise, rateBp));
 
-export async function generateTcsReconciliationCsv(input: { period: string }): Promise<{ buffer: Buffer; rowCount: number }> {
-  const { start, end } = istMonthRange(input.period);
+export type TcsRow = {
+  gstin: string;
+  rateBp: number;
+  grossPaise: number;
+  returnsPaise: number;
+  netPaise: number;
+  tcsPaise: number;
+};
+
+/** The GSTR-8 table of a month. The admin CSV and each seller's TCS statement are both cut from it. */
+export async function tcsByGstin(period: string): Promise<TcsRow[]> {
+  const { start, end } = istMonthRange(period);
   const [facts, schedule] = await Promise.all([loadGstFacts({ scope: { kind: 'operator' }, start, end }), loadTcsSchedule(db)]);
 
   const rows = new Map<string, { gstin: string; rateBp: number; grossPaise: number; returnsPaise: number }>();
@@ -31,10 +41,19 @@ export async function generateTcsReconciliationCsv(input: { period: string }): P
     else row.returnsPaise += -f.taxablePaise; // a credit note's fact is negative; show the return as a positive amount
   }
 
+  return [...rows.values()]
+    .sort((a, b) => (a.gstin < b.gstin ? -1 : a.gstin > b.gstin ? 1 : a.rateBp - b.rateBp))
+    .map((r) => {
+      const netPaise = r.grossPaise - r.returnsPaise;
+      return { ...r, netPaise, tcsPaise: tcsOf(netPaise, r.rateBp) };
+    });
+}
+
+export async function generateTcsReconciliationCsv(input: { period: string }): Promise<{ buffer: Buffer; rowCount: number }> {
+  const rows = await tcsByGstin(input.period);
   const lines: string[] = [COLUMNS.join(',')];
-  for (const r of [...rows.values()].sort((a, b) => (a.gstin < b.gstin ? -1 : a.gstin > b.gstin ? 1 : a.rateBp - b.rateBp))) {
-    const net = r.grossPaise - r.returnsPaise;
-    lines.push([csvText(r.gstin), String(r.rateBp), rupeesStr(r.grossPaise), rupeesStr(r.returnsPaise), rupeesStr(net), rupeesStr(tcsOf(net, r.rateBp))].join(','));
+  for (const r of rows) {
+    lines.push([csvText(r.gstin), String(r.rateBp), rupeesStr(r.grossPaise), rupeesStr(r.returnsPaise), rupeesStr(r.netPaise), rupeesStr(r.tcsPaise)].join(','));
   }
-  return { buffer: Buffer.from(lines.join('\r\n') + '\r\n', 'utf8'), rowCount: rows.size };
+  return { buffer: Buffer.from(lines.join('\r\n') + '\r\n', 'utf8'), rowCount: rows.length };
 }

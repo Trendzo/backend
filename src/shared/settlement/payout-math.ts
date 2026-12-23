@@ -28,8 +28,9 @@ import {
   type OrderSettlement,
   type SettlementTotals,
 } from './order-settlement.js';
+import { loadTdsDecider } from './tds.js';
 
-export type CycleOrderLine = { orderId: string; settlement: OrderSettlement };
+export type CycleOrderLine = { orderId: string; settlement: OrderSettlement; tdsBase: 'taxable' | 'gross' | null };
 
 export type CycleAggregate = {
   grossPaise: bigint;
@@ -41,6 +42,7 @@ export type CycleAggregate = {
   commissionPaise: bigint;
   commissionTaxPaise: bigint;
   tcsPaise: bigint;
+  tdsPaise: bigint;
   /** Refunds that are not returns (goodwill / issue refunds) on the orders paid. */
   refundsHeldPaise: bigint;
   disputeHoldPaise: bigint;
@@ -63,17 +65,27 @@ export type CycleAggregate = {
   recoveryIds: string[];
 };
 
+/**
+ * Settle one store's orders as of `at`. Orders already claimed by a payout keep their TDS snapshot; the
+ * rest get the decision a payout made at `at` would make, taken oldest first so the order that crosses the
+ * exemption threshold is the one the rule starts with.
+ */
 export async function settleOrders(
   exec: Executor,
-  orderIds: readonly string[],
+  input: { storeId: string; orderIds: readonly string[]; at: Date },
 ): Promise<CycleOrderLine[]> {
   const rules = await readSettlementRules(exec);
-  const loaded = await loadSettlementOrders(exec, orderIds);
+  const loaded = await loadSettlementOrders(exec, input.orderIds);
+  const tds = await loadTdsDecider(exec, input);
   // Keep the given order (oldest first) so a statement reads chronologically.
   const byId = new Map(loaded.map((l) => [l.id, l]));
-  return orderIds.flatMap((id) => {
+  return input.orderIds.flatMap((id) => {
     const l = byId.get(id);
-    return l ? [{ orderId: id, settlement: computeOrderSettlement(l.order, rules) }] : [];
+    if (!l) return [];
+    const snapshot = l.order.tds ?? tds(computeOrderSettlement(l.order, rules).salesGrossPaise);
+    return [
+      { orderId: id, settlement: computeOrderSettlement({ ...l.order, tds: snapshot }, rules), tdsBase: snapshot?.base ?? null },
+    ];
   });
 }
 
@@ -83,7 +95,8 @@ export async function computeAwaitingClose(
   storeId: string,
 ): Promise<{ orders: CycleOrderLine[]; totals: SettlementTotals }> {
   const cutover = await readSettlementCutover(exec);
-  const cycleOrders = await settleOrders(exec, await findAwaitingCloseOrderIds(exec, { storeId, cutover }));
+  const orderIds = await findAwaitingCloseOrderIds(exec, { storeId, cutover });
+  const cycleOrders = await settleOrders(exec, { storeId, orderIds, at: new Date() });
   return { orders: cycleOrders, totals: sumSettlements(cycleOrders.map((o) => o.settlement)) };
 }
 
@@ -101,7 +114,7 @@ export async function computeCycleAggregate(
   const orderIds =
     input.orderIds ??
     (await findPayableOrderIds(exec, { storeId, cutoff, cutover: await readSettlementCutover(exec) }));
-  const cycleOrders = await settleOrders(exec, orderIds);
+  const cycleOrders = await settleOrders(exec, { storeId, orderIds, at: cutoff });
   const totals: SettlementTotals = sumSettlements(cycleOrders.map((o) => o.settlement));
 
   // Active holds not yet bound to a payout.
@@ -160,6 +173,7 @@ export async function computeCycleAggregate(
     totals.commissionPaise -
     totals.commissionTaxPaise -
     totals.tcsPaise -
+    totals.tdsPaise -
     totals.refundsPaise -
     disputeHoldPaise +
     adjustmentsPaise +
@@ -176,6 +190,7 @@ export async function computeCycleAggregate(
     commissionPaise: totals.commissionPaise,
     commissionTaxPaise: totals.commissionTaxPaise,
     tcsPaise: totals.tcsPaise,
+    tdsPaise: totals.tdsPaise,
     refundsHeldPaise: totals.refundsPaise,
     disputeHoldPaise,
     adjustmentsPaise,

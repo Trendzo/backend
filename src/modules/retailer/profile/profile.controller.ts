@@ -106,6 +106,7 @@ export async function getMe(input: { auth: Auth }) {
           registeredName: store.registeredName,
           gstin: store.gstin,
           gstScheme: store.gstScheme,
+          gstFilingFrequency: store.gstFilingFrequency,
           address: store.address,
           pincode: store.pincode,
           stateCode: store.stateCode,
@@ -164,6 +165,7 @@ export async function patchStoreProfile(input: {
   if (input.body.galleryImageUrls !== undefined) {
     patch.galleryImageUrls = input.body.galleryImageUrls ?? null;
   }
+  if (input.body.gstFilingFrequency !== undefined) patch.gstFilingFrequency = input.body.gstFilingFrequency;
   if (input.body.gstScheme !== undefined) {
     // Moving to composition would leave live online listings that can no longer be sold: refuse until
     // they are taken down, instead of letting the store keep taking orders it cannot invoice.

@@ -10,7 +10,7 @@
  */
 import { and, eq, lt, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
-import { posDaySessions, posPayments, posSales } from '@/db/schema/index.js';
+import { drawerMovements, posDaySessions, posPayments, posSales } from '@/db/schema/index.js';
 import { casStatus } from '@/shared/db/cas.js';
 import type { Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -58,12 +58,9 @@ export async function takeOpenDay(
   return session;
 }
 
-/** Cash that came into and went out of the drawer in this session (completed documents only). */
-export async function sessionCash(
-  exec: Pick<typeof Db, 'select'>,
-  sessionId: string,
-): Promise<{ collectedPaise: number; refundedPaise: number }> {
-  const rows = await exec
+/** What moved the drawer in this session: cash sales and refunds (completed documents), and paid-in / paid-out. */
+export async function sessionCash(exec: Pick<typeof Db, 'select'>, sessionId: string) {
+  const sales = await exec
     .select({
       direction: posPayments.direction,
       total: sql<number>`coalesce(sum(${posPayments.amountPaise}), 0)::bigint`,
@@ -78,19 +75,31 @@ export async function sessionCash(
       ),
     )
     .groupBy(posPayments.direction);
-  let collectedPaise = 0;
-  let refundedPaise = 0;
-  for (const r of rows) {
-    if (r.direction === 'refund') refundedPaise += Number(r.total);
-    else collectedPaise += Number(r.total);
-  }
-  return { collectedPaise, refundedPaise };
+  const movements = await exec
+    .select({
+      direction: drawerMovements.direction,
+      total: sql<number>`coalesce(sum(${drawerMovements.amountPaise}), 0)::bigint`,
+    })
+    .from(drawerMovements)
+    .where(eq(drawerMovements.daySessionId, sessionId))
+    .groupBy(drawerMovements.direction);
+  const of = (rows: Array<{ direction: string; total: number }>, direction: string) =>
+    Number(rows.find((r) => r.direction === direction)?.total ?? 0);
+  return {
+    collectedPaise: of(sales, 'collect'),
+    refundedPaise: of(sales, 'refund'),
+    paidInPaise: of(movements, 'in'),
+    paidOutPaise: of(movements, 'out'),
+  };
 }
 
-/** Cash that should be in the drawer: the float plus what came in, less what went back out. */
+/** The drawer formula: float, plus what came in, less what went out. */
+export const drawerBalance = (openingFloatPaise: number, c: Awaited<ReturnType<typeof sessionCash>>) =>
+  openingFloatPaise + c.collectedPaise - c.refundedPaise + c.paidInPaise - c.paidOutPaise;
+
+/** Cash that should be in the drawer. */
 export async function expectedCash(exec: Pick<typeof Db, 'select'>, session: DaySession): Promise<number> {
-  const { collectedPaise, refundedPaise } = await sessionCash(exec, session.id);
-  return session.openingFloatPaise + collectedPaise - refundedPaise;
+  return drawerBalance(session.openingFloatPaise, await sessionCash(exec, session.id));
 }
 
 /**

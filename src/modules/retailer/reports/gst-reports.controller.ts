@@ -11,6 +11,7 @@ import { db } from '@/db/client.js';
 import { retailerAccounts } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { createGstExport, listGstExports } from '@/shared/gst-portal/export-pack.js';
 import { buildGstr1ForPeriod, gstr1ToCsv, loadGstFacts, type GstFact } from '@/shared/invoicing/gstr1.js';
 import { wrapReport } from '@/shared/reports/meta.js';
 import { istMonthRange, istYearMonth } from '@/shared/time/ist.js';
@@ -153,7 +154,7 @@ export async function getGstHsnSummary(input: { auth: Auth; query: GstPeriodQuer
   return ok(wrapReport({ period: { since: start.toISOString(), until: end.toISOString() }, channel, rows: out }));
 }
 
-/** The full GSTR-1 for one month, as tables. */
+/** The full GSTR-1 for one month or quarter, as tables. */
 export async function getGstr1(input: { auth: Auth; period: string }) {
   const storeId = await getStoreId(input.auth.sub);
   const r = await buildGstr1ForPeriod({ scope: { kind: 'seller', storeId }, period: input.period });
@@ -165,4 +166,15 @@ export async function getGstr1Csv(input: { auth: Auth; period: string }) {
   const storeId = await getStoreId(input.auth.sub);
   const r = await buildGstr1ForPeriod({ scope: { kind: 'seller', storeId }, period: input.period });
   return gstr1ToCsv(input.period, r);
+}
+
+/** Builds the CA export pack for one period and keeps it in the history. */
+export async function createExport(input: { auth: Auth; period: string }) {
+  const storeId = await getStoreId(input.auth.sub);
+  return ok(await createGstExport({ scope: { kind: 'seller', storeId }, period: input.period, actor: input.auth }));
+}
+
+export async function listExports(input: { auth: Auth }) {
+  const storeId = await getStoreId(input.auth.sub);
+  return ok(await listGstExports({ kind: 'seller', storeId }));
 }

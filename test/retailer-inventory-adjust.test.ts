@@ -3,10 +3,11 @@
  * inventory.adjust (staff have it; they do NOT have listings.edit).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, and } from 'drizzle-orm';
 
 import { db, pool } from '@/db/client.js';
 import { inventoryAdjustments, variants } from '@/db/schema/index.js';
+import { visibleStockEntries } from '@/shared/inventory/stock-context.js';
 import { buildApp } from '@/app.js';
 import {
   bearer,
@@ -41,12 +42,12 @@ const row = async (variantId: string) => {
 
 const lastAdjustment = (variantId: string) =>
   db.query.inventoryAdjustments.findFirst({
-    where: eq(inventoryAdjustments.variantId, variantId),
+    where: and(eq(inventoryAdjustments.variantId, variantId), visibleStockEntries()),
     orderBy: desc(inventoryAdjustments.at),
   });
 
 const adjustmentCount = async (variantId: string) =>
-  (await db.query.inventoryAdjustments.findMany({ where: eq(inventoryAdjustments.variantId, variantId) }))
+  (await db.query.inventoryAdjustments.findMany({ where: and(eq(inventoryAdjustments.variantId, variantId), visibleStockEntries()) }))
     .length;
 
 beforeAll(async () => {

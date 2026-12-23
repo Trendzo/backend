@@ -7,12 +7,14 @@ import {
   retailerAccounts,
   retailerStores,
   tcsRates,
+  tdsRates,
 } from '@/db/schema/index.js';
 import { ok } from '@/shared/http/envelope.js';
 import { gateMoneyAction } from '@/shared/approvals/gate.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
 import { readTcsRateBp } from '@/shared/money/tcs.js';
+import { readTdsRule } from '@/shared/settlement/tds.js';
 import { notifyStoreAccounts } from '@/shared/notify-store.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
@@ -106,6 +108,17 @@ export async function getFees() {
     (r) => ({ rateBp: r.rateBp, effectiveFrom: r.effectiveFrom.toISOString() }),
   );
 
+  // TDS: the rule in force (null = switched off) and the ones still to start.
+  const tdsCurrent = await readTdsRule(db);
+  const tdsUpcoming = await db.select().from(tdsRates).where(gt(tdsRates.effectiveFrom, new Date())).orderBy(asc(tdsRates.effectiveFrom));
+  const shapeTds = (r: typeof tdsRates.$inferSelect) => ({
+    rateBp: r.rateBp,
+    noPanRateBp: r.noPanRateBp,
+    thresholdPaise: r.thresholdPaise,
+    base: r.base,
+    effectiveFrom: r.effectiveFrom.toISOString(),
+  });
+
   // Per-retailer overrides: stores with platformFeeBp different from default
   const overrideStores = await db.query.retailerStores.findMany({
     where: ne(retailerStores.platformFeeBp, defaultPlatformFeeBp),
@@ -137,6 +150,8 @@ export async function getFees() {
     platformFeeOverrides: overrides,
     lastChanged: { ...lastChanged, ...(tcsLatest ? { tcs_rate_bp: tcsLatest } : {}) },
     tcsUpcoming,
+    tds: tdsCurrent ? shapeTds(tdsCurrent) : null,
+    tdsUpcoming: tdsUpcoming.map(shapeTds),
   });
 }
 
@@ -157,6 +172,7 @@ export async function updateFees(input: {
     ...(body.surgeMultiplier !== undefined && { surgeMultiplier: body.surgeMultiplier }),
     ...(body.tcsRateBp !== undefined && { tcsRateBp: body.tcsRateBp, tcsEffectiveFrom: body.tcsEffectiveFrom }),
     ...(body.couponGstMode !== undefined && { couponGstMode: body.couponGstMode }),
+    ...(body.tds && { tds: body.tds }),
   };
 
   await db.transaction(async (tx) => {
@@ -222,6 +238,25 @@ export async function updateFees(input: {
         throw err;
       }
       updated.push('tcs_rate_bp');
+    }
+    if (body.tds) {
+      const { effectiveFrom, ...rule } = body.tds;
+      before.tds = (await readTdsRule(tx)) ?? null;
+      try {
+        await tx.insert(tdsRates).values({
+          id: newId('tdsr'),
+          ...rule,
+          effectiveFrom: new Date(effectiveFrom),
+          createdByAdminId: auth.sub,
+          reason: body.reason ?? null,
+        });
+      } catch (err) {
+        if ((err as { code?: string }).code === '23505') {
+          throw new AppError(409, ErrorCode.InvalidState, 'A TDS rule already starts at that moment');
+        }
+        throw err;
+      }
+      updated.push('tds');
     }
     if (body.couponGstMode !== undefined) {
       await updateKey('coupon_gst_mode', body.couponGstMode);

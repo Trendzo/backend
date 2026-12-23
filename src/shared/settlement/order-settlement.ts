@@ -59,12 +59,19 @@ export type SettlementOrder = {
   /** Admin per-order commission override (absolute paise). 0 = none. */
   platformFeeOverridePaise: number;
   tcsRateBpSnap: number;
+  /**
+   * The TDS rule this order settles under: the snapshot of the payout that claimed it, or the decision the
+   * current run made for it. Absent means no TDS. Never looked up here, so a recomputation cannot move.
+   */
+  tds?: TdsSnapshot | undefined;
   /** Cash collected at COD delivery/pickup that the STORE holds (not a driver). 0 otherwise. */
   storeCashHeldPaise: number;
   lines: SettlementLine[];
   /** Succeeded refunds on this order that are not tied to returned items. */
   nonReturnRefundsPaise: number;
 };
+
+export type TdsSnapshot = { rateBp: number; base: 'taxable' | 'gross' };
 
 export type SettlementRules = {
   /** GST on the platform's commission, basis points (config `gst_rate_bp`). */
@@ -82,6 +89,13 @@ export type OrderSettlement = {
   tcsPaise: number;
   /** The rate the TCS was taken at (the order's snapshot). */
   tcsRateBpSnap: number;
+  tdsPaise: number;
+  tdsRateBpSnap: number;
+  /** What the TDS was taken on; 0 when there is none. */
+  tdsBasePaise: number;
+  /** The kept sales, before and after GST: what TCS and TDS are measured on. */
+  salesTaxablePaise: number;
+  salesGrossPaise: number;
   refundsPaise: number;
   netPaise: number;
 };
@@ -154,6 +168,10 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
   const tcs = computeTcs(tcsBase, order.tcsRateBpSnap);
 
   const gross = order.grandTotalPaise;
+  const salesGross = Math.max(0, gross - feesWithheld - returnedItems + reimbursement);
+  const tdsRateBp = order.tds?.rateBp ?? 0;
+  const tdsBase = tdsRateBp === 0 ? 0 : order.tds?.base === 'gross' ? salesGross : tcsBase;
+  const tds = computeTcs(tdsBase, tdsRateBp);
   const net =
     gross -
     feesWithheld -
@@ -163,6 +181,7 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
     commission -
     commissionTax -
     tcs -
+    tds -
     order.nonReturnRefundsPaise;
 
   return {
@@ -175,6 +194,11 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
     commissionTaxPaise: commissionTax,
     tcsPaise: tcs,
     tcsRateBpSnap: order.tcsRateBpSnap,
+    tdsPaise: tds,
+    tdsRateBpSnap: tdsRateBp,
+    tdsBasePaise: tdsBase,
+    salesTaxablePaise: tcsBase,
+    salesGrossPaise: salesGross,
     refundsPaise: order.nonReturnRefundsPaise,
     netPaise: net,
   };
@@ -190,6 +214,11 @@ export const ZERO_SETTLEMENT: OrderSettlement = {
   commissionTaxPaise: 0,
   tcsPaise: 0,
   tcsRateBpSnap: 0,
+  tdsPaise: 0,
+  tdsRateBpSnap: 0,
+  tdsBasePaise: 0,
+  salesTaxablePaise: 0,
+  salesGrossPaise: 0,
   refundsPaise: 0,
   netPaise: 0,
 };

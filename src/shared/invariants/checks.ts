@@ -15,6 +15,8 @@ import { readConfigNumber } from '@/shared/config/read.js';
 import { DELIVERED_STUCK_AFTER_DAYS } from '@/shared/returns/returnable.js';
 import { PAYABLE_STORE_STATUSES } from '@/shared/settlement/run-cycle.js';
 import { payableOrdersWhere, readSettlementCutover } from '@/shared/settlement/load.js';
+import type { Executor } from '@/shared/db/executor.js';
+import { reconcileBalance } from '@/shared/settlement/retailer-statement.js';
 
 /** What a check may touch: reads only. A transaction handle satisfies it, so the runner can bound each check. */
 export type Reader = Pick<typeof db, 'select' | 'execute'>;
@@ -316,7 +318,7 @@ const deliveredNotClosing = sqlCheck({
 const payoutComponents = sqlCheck({
   key: 'payout_components',
   title: 'Payout does not equal its orders',
-  rule: 'A live payout\'s gross, fees, returns, reimbursement, store cash, commission, GST on commission, TCS and refunds each equal the sum over its payout_orders rows.',
+  rule: 'A live payout\'s gross, fees, returns, reimbursement, store cash, commission, GST on commission, TCS, TDS and refunds each equal the sum over its payout_orders rows.',
   scope: sql`p.calc_version >= 2`,
   query: (p) => sql`
     SELECT p.id, jsonb_build_object('storeId', p.store_id, 'orders', coalesce(s.n, 0),
@@ -327,13 +329,14 @@ const payoutComponents = sqlCheck({
     LEFT JOIN (SELECT payout_id, count(*) n, sum(gross_paise) gross, sum(fees_withheld_paise) fees,
                       sum(returned_items_paise) returned, sum(reimbursement_paise) reimb, sum(store_cash_held_paise) cash,
                       sum(commission_paise) commission, sum(commission_tax_paise) commission_tax,
-                      sum(tcs_paise) tcs, sum(refunds_paise) refunds
+                      sum(tcs_paise) tcs, sum(tds_paise) tds, sum(refunds_paise) refunds
                FROM payout_orders GROUP BY payout_id) s ON s.payout_id = p.id
     WHERE p.status IN ('pending', 'processing', 'completed') AND ${p}
       AND ( p.gross_paise <> coalesce(s.gross, 0) OR p.fees_withheld_paise <> coalesce(s.fees, 0)
          OR p.returned_items_paise <> coalesce(s.returned, 0) OR p.discount_reimbursement_paise <> coalesce(s.reimb, 0)
          OR p.store_cash_held_paise <> coalesce(s.cash, 0) OR p.commission_paise <> coalesce(s.commission, 0)
          OR p.commission_tax_paise <> coalesce(s.commission_tax, 0) OR p.tcs_paise <> coalesce(s.tcs, 0)
+         OR p.tds_paise <> coalesce(s.tds, 0)
          OR p.refunds_held_paise <> coalesce(s.refunds, 0) )`,
 });
 
@@ -362,6 +365,84 @@ const payoutTcsSnapshot = sqlCheck({
     JOIN orders o ON o.id = po.order_id
     WHERE po.tcs_rate_bp_snap <> o.tcs_rate_bp_snap AND ${p}`,
 });
+
+// ───────────────────────────── stock ─────────────────────────────
+
+const stockLedger = sqlCheck({
+  key: 'stock_ledger',
+  title: 'Stock does not equal its ledger',
+  rule: 'Every variant\'s stock equals the sum of the ledger rows the database wrote for it, from its opening balance on.',
+  query: () => sql`
+    SELECT v.id, jsonb_build_object('storeId', v.store_id, 'stock', v.stock, 'ledger', coalesce(t.s, 0)) AS detail
+    FROM variants v
+    LEFT JOIN (SELECT variant_id, sum(delta)::bigint AS s FROM inventory_adjustments WHERE by_db GROUP BY variant_id) t
+      ON t.variant_id = v.id
+    WHERE v.stock <> coalesce(t.s, 0)`,
+});
+
+// ───────────────────────────── buy side ─────────────────────────────
+
+const billOverpaid = sqlCheck({
+  key: 'bill_overpaid',
+  title: 'Purchase bill paid for more than it is owed',
+  rule: 'What is set against a supplier bill, plus what was returned on it, never exceeds what it asked for.',
+  query: () => sql`
+    SELECT b.id, jsonb_build_object('storeId', b.store_id, 'payablePaise', b.payable_paise, 'paidPaise', a.paid, 'returnedPaise', r.back) AS detail
+    FROM purchase_bills b
+    CROSS JOIN LATERAL (SELECT coalesce(sum(amount_paise), 0) AS paid FROM supplier_payment_allocations WHERE bill_id = b.id) a
+    CROSS JOIN LATERAL (SELECT coalesce(sum(payable_reduction_paise), 0) AS back FROM purchase_returns WHERE bill_id = b.id) r
+    WHERE a.paid + r.back > b.payable_paise`,
+});
+
+const paymentOverallocated = sqlCheck({
+  key: 'payment_overallocated',
+  title: 'Supplier payment set against more than it paid',
+  rule: 'A payment is never set against bills for more than its amount, and a voided one against none.',
+  query: () => sql`
+    SELECT p.id, jsonb_build_object('storeId', p.store_id, 'amountPaise', p.amount_paise, 'allocatedPaise', sum(a.amount_paise)) AS detail
+    FROM supplier_payments p JOIN supplier_payment_allocations a ON a.payment_id = p.id
+    GROUP BY p.id
+    HAVING sum(a.amount_paise) > p.amount_paise OR p.voided_at IS NOT NULL`,
+});
+
+const itcLinkDangling = sqlCheck({
+  key: 'itc_link_dangling',
+  title: 'GSTR-2B decision points at nothing',
+  rule: 'A purchase document a retailer linked to a GSTR-2B line exists and belongs to that store.',
+  query: () => sql`
+    SELECT d.store_id || ':' || d.line_key AS id, jsonb_build_object('linkKind', d.link_kind, 'linkId', d.link_id) AS detail
+    FROM itc_decisions d
+    WHERE d.link_id IS NOT NULL AND NOT CASE d.link_kind
+      WHEN 'purchase_bill' THEN EXISTS (SELECT 1 FROM purchase_bills x WHERE x.id = d.link_id AND x.store_id = d.store_id)
+      WHEN 'purchase_return' THEN EXISTS (SELECT 1 FROM purchase_returns x WHERE x.id = d.link_id AND x.store_id = d.store_id)
+      WHEN 'commission_invoice' THEN EXISTS (SELECT 1 FROM invoices x WHERE x.id = d.link_id AND x.store_id = d.store_id)
+      ELSE EXISTS (SELECT 1 FROM credit_notes x JOIN invoices i ON i.id = x.parent_invoice_id WHERE x.id = d.link_id AND i.store_id = d.store_id)
+    END`,
+});
+
+// ───────────────────────────── seller statement ─────────────────────────────
+
+/** Not SQL: the identity is between two computations, so it is evaluated with the functions that pay. */
+const statementBalance: InvariantCheck = {
+  key: 'statement_balance',
+  title: 'Seller account balance does not match what would be paid',
+  rule: 'Every store\'s statement balance equals what a payout run would pay now plus its payouts not yet received.',
+  async run({ database }) {
+    const stores = rowsOf(
+      await database.execute(sql`SELECT DISTINCT store_id AS id, '{}'::jsonb AS detail FROM payout_orders ORDER BY 1`),
+    );
+    const samples: Violation[] = [];
+    let total = 0;
+    for (const { id } of stores) {
+      // The settlement readers only select; `Executor` is the type they share with the writers.
+      const check = await reconcileBalance(database as unknown as Executor, id);
+      if (check.differencePaise === 0) continue;
+      total += 1;
+      if (samples.length < SAMPLE_LIMIT) samples.push({ id, detail: { ...check } });
+    }
+    return { gated: { total, samples }, legacyCount: null };
+  },
+};
 
 // ───────────────────────────── commission invoices ─────────────────────────────
 
@@ -411,11 +492,11 @@ const commissionGstin = sqlCheck({
 const posDayCash = sqlCheck({
   key: 'pos_day_cash',
   title: 'Closed POS day does not equal its sales',
-  rule: 'A closed day\'s expected cash equals the opening float plus the cash collected less the cash refunded across its completed sales (the same sum the close used).',
+  rule: 'A closed day\'s expected cash equals the opening float plus the cash collected less the cash refunded across its completed sales, plus paid-in less paid-out (the same sum the close used).',
   query: (_p, t) => sql`
     SELECT s.id, jsonb_build_object('storeId', s.store_id, 'businessDate', s.business_date,
                                     'expectedCashPaise', s.expected_cash_paise,
-                                    'salesCashPaise', s.opening_float_paise + coalesce(c.cash, 0)) AS detail
+                                    'drawerPaise', s.opening_float_paise + coalesce(c.cash, 0) + coalesce(m.cash, 0)) AS detail
     FROM pos_day_sessions s
     LEFT JOIN (
       SELECT ps.day_session_id,
@@ -424,9 +505,13 @@ const posDayCash = sqlCheck({
       WHERE ps.status = 'completed' AND pp.method = 'cash' AND ps.day_session_id IS NOT NULL
       GROUP BY ps.day_session_id
     ) c ON c.day_session_id = s.id
+    LEFT JOIN (
+      SELECT day_session_id, sum(CASE WHEN direction = 'out' THEN -amount_paise ELSE amount_paise END)::bigint AS cash
+      FROM drawer_movements GROUP BY day_session_id
+    ) m ON m.day_session_id = s.id
     WHERE s.status = 'closed' AND s.expected_cash_paise IS NOT NULL
       AND s.closed_at > now() - ${days(t.invariant_pos_day_window_days)}
-      AND s.expected_cash_paise <> s.opening_float_paise + coalesce(c.cash, 0)`,
+      AND s.expected_cash_paise <> s.opening_float_paise + coalesce(c.cash, 0) + coalesce(m.cash, 0)`,
 });
 
 const posSaleTender = sqlCheck({
@@ -495,6 +580,11 @@ export const INVARIANT_CHECKS: readonly InvariantCheck[] = [
   payoutComponents,
   payoutBankStatement,
   payoutTcsSnapshot,
+  statementBalance,
+  stockLedger,
+  billOverpaid,
+  paymentOverallocated,
+  itcLinkDangling,
   commissionInvoices,
   commissionGstin,
   posDayCash,

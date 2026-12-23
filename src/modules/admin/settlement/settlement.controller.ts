@@ -4,6 +4,9 @@ import { db } from '@/db/client.js';
 import { billingStatements, payouts, settlementExceptions } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { tdsCsv, tdsDeductions } from '@/shared/settlement/tds-report.js';
+import { parseReturnPeriod } from '@/shared/time/ist.js';
+import { payoutDeductions } from '@/shared/settlement/deductions.js';
 import { previewCycle, runCycle } from '@/shared/settlement/run-cycle.js';
 import { recordAudit } from '@/shared/audit.js';
 import { casStatus } from '@/shared/db/cas.js';
@@ -11,7 +14,7 @@ import { gateMoneyAction } from '@/shared/approvals/gate.js';
 import { computeCycleAggregate, type CycleAggregate } from '@/shared/settlement/payout-math.js';
 import { findOwedOrderIds, reconstructLegacyPayouts } from '@/shared/settlement/reconstruct.js';
 import { normalizeUtr, retryPayout, transitionPayout } from '@/shared/settlement/transition-payout.js';
-import { runMonthlyClose } from '@/shared/settlement/statement.js';
+import { runMonthlyClose, statementPdfUrl } from '@/shared/settlement/statement.js';
 import type { Executor } from '@/shared/db/executor.js';
 import { matchBankStatement, parseBankStatementCsv } from '@/shared/settlement/bank-statement.js';
 import type {
@@ -85,32 +88,6 @@ export async function getPayout(id: string) {
   });
   if (!p) throw new AppError(404, ErrorCode.NotFound, 'Payout not found');
 
-  const deductions: Array<{ kind: string; label: string; amountPaise: number }> = [];
-  if (Number(p.commissionPaise) > 0)
-    deductions.push({
-      kind: 'commission',
-      label: 'Platform commission',
-      amountPaise: Number(p.commissionPaise),
-    });
-  if (Number(p.commissionTaxPaise) > 0)
-    deductions.push({
-      kind: 'commission_tax',
-      label: 'GST on commission',
-      amountPaise: Number(p.commissionTaxPaise),
-    });
-  if (Number(p.refundsHeldPaise) > 0)
-    deductions.push({
-      kind: 'refunds',
-      label: 'Refunds held',
-      amountPaise: Number(p.refundsHeldPaise),
-    });
-  if (Number(p.adjustmentsPaise) !== 0)
-    deductions.push({
-      kind: 'adjustments',
-      label: 'Adjustments',
-      amountPaise: Math.abs(Number(p.adjustmentsPaise)),
-    });
-
   return ok({
     id: p.id,
     storeId: p.storeId,
@@ -121,6 +98,8 @@ export async function getPayout(id: string) {
     grossPaise: Number(p.grossPaise),
     commissionPaise: Number(p.commissionPaise),
     commissionTaxPaise: Number(p.commissionTaxPaise),
+    tcsPaise: Number(p.tcsPaise),
+    tdsPaise: Number(p.tdsPaise),
     refundsHeldPaise: Number(p.refundsHeldPaise),
     adjustmentsPaise: Number(p.adjustmentsPaise),
     netPaise: Number(p.netPaise),
@@ -133,7 +112,7 @@ export async function getPayout(id: string) {
     settledAt: p.completedAt ? p.completedAt.toISOString() : null,
     statementUrl: p.statementUrl,
     createdAt: p.createdAt.toISOString(),
-    deductions,
+    deductions: payoutDeductions(p),
   });
 }
 
@@ -378,10 +357,12 @@ export async function getBillingStatementPdf(input: { id: string }) {
     where: eq(billingStatements.id, input.id),
   });
   if (!row) throw new AppError(404, ErrorCode.NotFound, 'Statement not found');
-  if (!row.pdfUrl) {
-    throw new AppError(409, ErrorCode.InvalidState, 'Statement PDF not yet rendered');
-  }
-  return ok({ statementId: row.id, period: row.period, pdfUrl: row.pdfUrl });
+  return ok({ statementId: row.id, period: row.period, pdfUrl: await statementPdfUrl(row) });
+}
+
+/** ClosetX's 194-O working for a financial-year quarter, to file from. */
+export async function getTdsRegister(input: { period: string }) {
+  return tdsCsv(await tdsDeductions(parseReturnPeriod(input.period)));
 }
 
 function shapeStatement(row: typeof billingStatements.$inferSelect) {
@@ -397,7 +378,7 @@ function shapeStatement(row: typeof billingStatements.$inferSelect) {
     disputeLiabilitiesPaise: Number(row.disputeLiabilitiesPaise),
     adjustmentsPaise: Number(row.adjustmentsPaise),
     netPayoutPaise: Number(row.netPayoutPaise),
-    pdfUrl: row.pdfUrl,
+    closingPaise: row.closingPaise === null ? null : Number(row.closingPaise),
     status: row.status,
     closedAt: row.closedAt ? row.closedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
@@ -414,6 +395,7 @@ function serializeAggregate(a: CycleAggregate) {
     commissionPaise: Number(a.commissionPaise),
     commissionTaxPaise: Number(a.commissionTaxPaise),
     tcsPaise: Number(a.tcsPaise),
+    tdsPaise: Number(a.tdsPaise),
     refundsHeldPaise: Number(a.refundsHeldPaise),
     disputeHoldPaise: Number(a.disputeHoldPaise),
     adjustmentsPaise: Number(a.adjustmentsPaise),

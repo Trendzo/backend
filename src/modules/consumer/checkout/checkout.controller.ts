@@ -99,6 +99,7 @@ export async function placeConsumerGroupOrder(input: {
     ...(body.couponCode !== undefined && { couponCode: body.couponCode }),
     ...(body.voucherCode !== undefined && { voucherCode: body.voucherCode }),
     ...(body.pointsToRedeem !== undefined && { pointsToRedeem: body.pointsToRedeem }),
+    ...(body.buyerGstin !== undefined && { buyerGstin: body.buyerGstin }),
     ...(body.pickupSlotId !== undefined && { pickupSlotId: body.pickupSlotId }),
     ...(body.pickupSlotStart !== undefined && { pickupSlotStart: body.pickupSlotStart }),
     ...(body.pickupSlotEnd !== undefined && { pickupSlotEnd: body.pickupSlotEnd }),

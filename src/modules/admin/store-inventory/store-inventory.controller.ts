@@ -2,18 +2,17 @@
  * Admin store inventory CSV import + export.
  */
 import { eq } from 'drizzle-orm';
+import { setStockContext } from '@/shared/inventory/stock-context.js';
 import type { FastifyReply } from 'fastify';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
-  inventoryAdjustments,
   productListings,
   retailerStores,
   variants,
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
 import { recordAudit } from '@/shared/audit.js';
 import { notifySummaryToStoreOwners } from '@/shared/notify.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
@@ -76,17 +75,9 @@ export async function csvImport(input: {
     throw new AppError(422, ErrorCode.ValidationError, 'Validation failed — no rows applied', errors);
   }
   await db.transaction(async (tx) => {
+    await setStockContext(tx, { reason: 'csv_import', actorKind: 'admin', actorId: input.auth.sub });
     for (const u of toApply) {
       await tx.update(variants).set({ stock: u.stock }).where(eq(variants.id, u.id));
-      await tx.insert(inventoryAdjustments).values({
-        id: newId(IdPrefix.InventoryAdjustment),
-        variantId: u.id,
-        delta: u.stock - u.prev,
-        newStock: u.stock,
-        reason: 'csv_import',
-        actorKind: 'admin',
-        actorId: input.auth.sub,
-      });
     }
   });
   await recordAudit({

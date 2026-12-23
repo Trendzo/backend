@@ -19,6 +19,7 @@ import { db, pool } from '@/db/client.js';
 import {
   consumerLoyalty,
   financeInvariantRuns,
+  itcDecisions,
   invoices,
   notifications,
   orderItems,
@@ -37,6 +38,7 @@ import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
 import { runCycle } from '@/shared/settlement/run-cycle.js';
 import { transitionPayout } from '@/shared/settlement/transition-payout.js';
+import { istDate } from '@/shared/time/ist.js';
 import { auth, body, createMoneyWorld, drainJobs, driveToDelivered, makeClosedOrder, placeOrder, retireOutboxBacklog, type MoneyWorld } from './helpers/money-kit.js';
 import { dayClose, makePosWorld, sell } from './helpers/pos-kit.js';
 
@@ -85,6 +87,9 @@ type Ids = {
   posSaleId: string;
   walletId: string;
   loyaltyId: string;
+  billId: string;
+  supplierPaymentId: string;
+  lineKey: string;
 };
 let ids: Ids;
 let baseline: Counts;
@@ -127,6 +132,25 @@ beforeAll(async () => {
   expect((await dayClose(pos, sale.payablePaise)).statusCode).toBe(200);
   const [session] = await db.select().from(posDaySessions).where(eq(posDaySessions.storeId, pos.storeId));
 
+  // A supplier's bill, part paid, and a GSTR-2B decision linked to it.
+  const books = async (url: string, payload?: object) => {
+    const res = await app.inject({ method: 'POST', url: `/api/v1/retailer/finance${url}`, headers: auth(world.retailerToken), ...(payload && { payload }) });
+    expect(res.statusCode, res.body).toBe(200);
+    return body(res).data;
+  };
+  const today = istDate(new Date());
+  const supplier = await books('/suppliers', { name: 'Invariant Mill' });
+  const draft = await books('/purchase-bills', {
+    clientKey: newId('inv'), supplierId: supplier.id, supplierBillNo: 'INV-1', billDate: today,
+    lines: [{ expenseCategory: 'supplies', description: 'Hangers', qty: 1, unitCostPaise: 500_00 }],
+  });
+  await books(`/purchase-bills/${draft.id}/post`);
+  const paid = await books('/payments', { supplierId: supplier.id, amountPaise: 200_00, method: 'upi', paidDate: today, clientKey: newId('inv') });
+  const lineKey = 'invariant-line-key';
+  await db.insert(itcDecisions).values({
+    storeId: world.storeId, lineKey, linkKind: 'purchase_bill', linkId: draft.id, decidedBy: world.adminId,
+  });
+
   // A wallet and a loyalty balance, moved through the one ledger writer.
   const walletMove = await db.transaction((tx) =>
     applyWalletDelta(tx, { consumerId: world.consumerId, deltaPaise: 5_000, kind: 'top_up', actor: { kind: 'system' }, idempotencyKey: newId('inv') }),
@@ -141,6 +165,9 @@ beforeAll(async () => {
   }))!;
   const taxA = (await db.query.invoices.findFirst({ where: and(eq(invoices.orderId, a.id), eq(invoices.kind, 'tax_invoice')) }))!;
   ids = {
+    billId: draft.id,
+    supplierPaymentId: paid.id,
+    lineKey,
     world,
     paidA: a.id,
     paidB: b.id,
@@ -240,6 +267,18 @@ const cases = (): Case[] => [
     restore: () => [`UPDATE payout_orders SET tcs_rate_bp_snap = tcs_rate_bp_snap - 1 WHERE order_id = ${q(ids.paidA)}`],
   },
   {
+    key: 'stock_ledger',
+    // A ledger row altered after the fact: the stock it explains no longer adds up.
+    corrupt: () => [`UPDATE inventory_adjustments SET delta = delta + 1 WHERE id = (SELECT id FROM inventory_adjustments WHERE by_db ORDER BY id LIMIT 1)`],
+    restore: () => [`UPDATE inventory_adjustments SET delta = delta - 1 WHERE id = (SELECT id FROM inventory_adjustments WHERE by_db ORDER BY id LIMIT 1)`],
+  },
+  {
+    key: 'statement_balance',
+    // A payout wired for less than its orders explain: the balance no longer matches what would be paid.
+    corrupt: () => [`UPDATE payouts SET status = 'superseded' WHERE id = ${q(ids.payoutId)}`],
+    restore: () => [`UPDATE payouts SET status = 'completed' WHERE id = ${q(ids.payoutId)}`],
+  },
+  {
     key: 'commission_invoices',
     // The expected side moves: the payout line now says one paisa more commission than was invoiced.
     corrupt: () => [`UPDATE payout_orders SET commission_paise = commission_paise + 1, net_paise = net_paise - 1 WHERE order_id = ${q(ids.paidA)}`],
@@ -269,6 +308,21 @@ const cases = (): Case[] => [
     key: 'loyalty_ledger',
     corrupt: () => [`UPDATE consumer_loyalty SET balance_points = balance_points + 1 WHERE id = ${q(ids.loyaltyId)}`],
     restore: () => [`UPDATE consumer_loyalty SET balance_points = balance_points - 1 WHERE id = ${q(ids.loyaltyId)}`],
+  },
+  {
+    key: 'bill_overpaid',
+    corrupt: () => [`UPDATE supplier_payment_allocations SET amount_paise = amount_paise + 40000 WHERE payment_id = ${q(ids.supplierPaymentId)}`],
+    restore: () => [`UPDATE supplier_payment_allocations SET amount_paise = amount_paise - 40000 WHERE payment_id = ${q(ids.supplierPaymentId)}`],
+  },
+  {
+    key: 'payment_overallocated',
+    corrupt: () => [`UPDATE supplier_payments SET amount_paise = amount_paise - 1 WHERE id = ${q(ids.supplierPaymentId)}`],
+    restore: () => [`UPDATE supplier_payments SET amount_paise = amount_paise + 1 WHERE id = ${q(ids.supplierPaymentId)}`],
+  },
+  {
+    key: 'itc_link_dangling',
+    corrupt: () => [`UPDATE itc_decisions SET link_id = 'gone' WHERE line_key = ${q(ids.lineKey)}`],
+    restore: () => [`UPDATE itc_decisions SET link_id = ${q(ids.billId)} WHERE line_key = ${q(ids.lineKey)}`],
   },
   {
     key: 'composition_online',

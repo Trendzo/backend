@@ -3,10 +3,11 @@
  * voided sales are immutable here.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, and } from 'drizzle-orm';
 
 import { db, pool } from '@/db/client.js';
 import { inventoryAdjustments, posSaleItems, posSales, variants } from '@/db/schema/index.js';
+import { visibleStockEntries } from '@/shared/inventory/stock-context.js';
 import { buildApp } from '@/app.js';
 import { newId } from '@/shared/ids.js';
 import {
@@ -97,7 +98,7 @@ describe('DELETE /retailer/pos/sales/:id', () => {
       reserved: before!.reserved,
     });
     expect(
-      await db.query.inventoryAdjustments.findMany({ where: eq(inventoryAdjustments.variantId, variantId) }),
+      await db.query.inventoryAdjustments.findMany({ where: and(eq(inventoryAdjustments.variantId, variantId), visibleStockEntries()) }),
     ).toHaveLength(0);
 
     // the sale is gone: GET and a second DELETE are 404

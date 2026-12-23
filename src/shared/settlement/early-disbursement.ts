@@ -23,7 +23,7 @@ export async function selectOrdersWithinAmount(
     cutoff: input.cutoff,
     cutover: await readSettlementCutover(exec),
   });
-  const lines = await settleOrders(exec, ids);
+  const lines = await settleOrders(exec, { storeId: input.storeId, orderIds: ids, at: input.cutoff });
   const cap = BigInt(input.amountPaise);
   const orderIds: string[] = [];
   let total = 0n;

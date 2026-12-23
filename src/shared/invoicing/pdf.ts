@@ -1,6 +1,6 @@
 /**
  * PDF layout for every GST document (tax invoice, supplementary, counter bill, commission invoice,
- * credit note) and the billing statement. Pure: it draws what it is given and reads no database.
+ * credit note). Pure: it draws what it is given and reads no database.
  * Callers build the input from the STORED document rows (see render.ts), never from the order.
  *
  * Text is set in an embedded Noto Sans (SIL OFL, assets/fonts) because the built-in PDF fonts have no
@@ -51,8 +51,6 @@ export type InvoiceRenderInput = {
     cgstPaise: number;
     sgstPaise: number;
     igstPaise: number;
-    /** Shown only when given (a billing statement). GST documents leave it out: TCS is never charged to the buyer. */
-    tcsPaise?: number;
     roundOffPaise?: number;
     grandTotalPaise: number;
     /** Part of the total ClosetX pays the seller (a ClosetX-funded discount and the GST on it). */
@@ -169,7 +167,6 @@ export function renderInvoicePdf(input: InvoiceRenderInput): Promise<Buffer> {
       ['SGST', t.sgstPaise],
       ['IGST', t.igstPaise],
       ...(t.roundOffPaise ? ([['Round off', t.roundOffPaise]] as Array<[string, number]>) : []),
-      ...(t.tcsPaise ? ([['TCS', t.tcsPaise]] as Array<[string, number]>) : []),
       ['Total value of supply', t.grandTotalPaise],
       ...(t.paidByPlatformPaise
         ? ([

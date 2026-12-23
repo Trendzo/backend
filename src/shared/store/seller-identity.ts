@@ -21,6 +21,10 @@ export function invoiceParty(store: Parameters<typeof sellerIdentity>[0]) {
   return { name: s.registeredName, address: s.address, gstin: s.gstin, stateCode: s.stateCode };
 }
 
+/** A GSTIN begins with its state's code and is verified; the typed state is only the fallback. */
+const gstStateOf = (store: { gstin: string | null; stateCode: string | null }) =>
+  /^\d{2}/.exec(store.gstin ?? '')?.[0] ?? store.stateCode;
+
 export function sellerIdentity(store: {
   id: string;
   legalName: string;
@@ -30,7 +34,8 @@ export function sellerIdentity(store: {
   address: string | null;
   stateCode: string | null;
 }): SellerIdentity {
-  if (!store.gstin || !store.address || !store.stateCode) {
+  const stateCode = gstStateOf(store);
+  if (!store.gstin || !store.address || !stateCode) {
     throw new AppError(
       409,
       ErrorCode.VerificationRequired,
@@ -42,14 +47,15 @@ export function sellerIdentity(store: {
     gstin: store.gstin,
     pan: store.pan,
     address: store.address,
-    stateCode: store.stateCode,
+    stateCode,
   };
 }
 
 /** Just the state code (place-of-supply maths), for call sites that need nothing else of the identity. */
-export function sellerStateCode(store: { id: string; stateCode: string | null }): string {
-  if (!store.stateCode) {
+export function sellerStateCode(store: { id: string; gstin: string | null; stateCode: string | null }): string {
+  const stateCode = gstStateOf(store);
+  if (!stateCode) {
     throw new AppError(409, ErrorCode.VerificationRequired, `Store ${store.id} has no verified state (needed for GST)`);
   }
-  return store.stateCode;
+  return stateCode;
 }

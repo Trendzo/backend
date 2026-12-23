@@ -14,6 +14,7 @@ import {
   issueCreditNoteForRefund,
   issueInvoiceForOrder,
 } from '@/shared/invoicing/issuance.js';
+import { createGstExport, listGstExports } from '@/shared/gst-portal/export-pack.js';
 import { buildGstr1ForPeriod, gstr1ToCsv } from '@/shared/invoicing/gstr1.js';
 import { repairDocuments } from '@/shared/invoicing/repair-documents.js';
 import { generateTcsReconciliationCsv } from '@/shared/settlement/tcs-csv.js';
@@ -50,7 +51,8 @@ export async function listGstReturns() {
 async function buildReturn(kind: z.infer<typeof GenerateGstReturnBody>['kind'], period: string) {
   if (kind === 'gstr1') {
     const r = await buildGstr1ForPeriod({ scope: { kind: 'platform' }, period });
-    return { buffer: Buffer.from(gstr1ToCsv(period, r), 'utf8'), rowCount: r.b2b.length + r.b2cs.length + r.cdnr.length };
+    const rowCount = r.b2b.length + r.b2cl.length + r.b2cs.length + r.cdnr.length + r.cdnur.length;
+    return { buffer: Buffer.from(gstr1ToCsv(period, r), 'utf8'), rowCount };
   }
   return generateTcsReconciliationCsv({ period });
 }
@@ -87,6 +89,15 @@ export async function generateGstReturn(input: { body: z.infer<typeof GenerateGs
     if (err instanceof AppError) throw err;
     throw new AppError(500, ErrorCode.InternalError, `Failed to generate GST return: ${(err as Error).message}`);
   }
+}
+
+/** ClosetX's own export pack: the commission invoices it files, so they reach each seller's GSTR-2B. */
+export async function createPlatformExport(input: { auth: Auth; period: string }) {
+  return ok(await createGstExport({ scope: { kind: 'platform' }, period: input.period, actor: input.auth }));
+}
+
+export async function listPlatformExports() {
+  return ok(await listGstExports({ kind: 'platform' }));
 }
 
 /**

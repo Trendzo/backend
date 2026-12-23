@@ -8,6 +8,7 @@
  *               agent disposition and starts the verification window.
  */
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { setStockContext } from '@/shared/inventory/stock-context.js';
 import type { db as Db } from '@/db/client.js';
 import {
   orderItems,
@@ -352,6 +353,12 @@ export async function closeDoor(
       if (STAYS_WITH_CUSTOMER.has(d.decision)) {
         // Customer keeps the item (a normal keep, or a return the agent rejected at
         // the door). Finalise stock now (mirror standard delivery).
+        await setStockContext(tx, {
+          reason: 'order_confirmation',
+          actorKind: 'system',
+          refKind: 'order_item',
+          refId: d.orderItemId,
+        });
         await tx
           .update(variants)
           .set({

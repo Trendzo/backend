@@ -204,6 +204,7 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
       commissionPaise: aggregate.commissionPaise,
       commissionTaxPaise: aggregate.commissionTaxPaise,
       tcsPaise: aggregate.tcsPaise,
+      tdsPaise: aggregate.tdsPaise,
       refundsHeldPaise: aggregate.refundsHeldPaise,
       disputeHoldPaise: aggregate.disputeHoldPaise,
       adjustmentsPaise: aggregate.adjustmentsPaise,
@@ -222,7 +223,7 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
 
     if (aggregate.orders.length > 0) {
       await tx.insert(payoutOrders).values(
-        aggregate.orders.map(({ orderId, settlement: s }) => ({
+        aggregate.orders.map(({ orderId, settlement: s, tdsBase }) => ({
           orderId,
           payoutId,
           storeId: input.storeId,
@@ -236,6 +237,10 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
           commissionTaxPaise: BigInt(s.commissionTaxPaise),
           tcsPaise: BigInt(s.tcsPaise),
           tcsRateBpSnap: s.tcsRateBpSnap,
+          tdsPaise: BigInt(s.tdsPaise),
+          tdsRateBpSnap: s.tdsRateBpSnap,
+          tdsBaseSnap: tdsBase,
+          tdsBasePaise: BigInt(s.tdsBasePaise),
           refundsPaise: BigInt(s.refundsPaise),
           netPaise: BigInt(s.netPaise),
         })),

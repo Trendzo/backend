@@ -1,6 +1,6 @@
 /**
  * GSTR-1: built from the lines of the issued documents, one seller and one Indian month at a time. An invoice
- * adds, a credit note subtracts, online orders are one marketplace line, and a month that cannot be proven complete
+ * adds, a credit note subtracts, online orders are in the outward tables AND summarised for Table 14, and a month that cannot be proven complete
  * is refused rather than under-reported.
  */
 import { and, eq, sql } from 'drizzle-orm';
@@ -10,11 +10,12 @@ import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
 import { gstReturnFiles, invoiceLines, invoices, orderItems, refundDisbursements, refundLines, refunds } from '@/db/schema/index.js';
 import { newId } from '@/shared/ids.js';
-import { buildGstr1, csvText, gstr1ToCsv, type GstFact } from '@/shared/invoicing/gstr1.js';
+import { buildGstr1Json } from '@/shared/gst-portal/gstr1-json.js';
+import { b2clThresholdPaise, buildGstr1, csvText, gstr1ToCsv, type GstFact } from '@/shared/invoicing/gstr1.js';
 import { computeTcs, readTcsRateBp } from '@/shared/money/tcs.js';
 import { generateTcsReconciliationCsv } from '@/shared/settlement/tcs-csv.js';
 import { issueCreditNoteForRefund } from '@/shared/invoicing/issuance.js';
-import { istFiscalYear, istMonthRange } from '@/shared/time/ist.js';
+import { istFiscalYear, istMonthRange, parseReturnPeriod } from '@/shared/time/ist.js';
 import { memoryObjects } from '@/shared/storage/drivers/memory.driver.js';
 import { bearer, makeAccount, makeStore, makeVariant } from './helpers/retailer-fixtures.js';
 import { validGstin } from './helpers/pos-kit.js';
@@ -34,7 +35,8 @@ beforeEach(retireOutboxBacklog);
 const fact = (o: Partial<GstFact> = {}): GstFact => ({
   doc: 'invoice', channel: 'counter', series: 'POS', sequenceNo: 1, documentNumber: 'POS/2627/000001', parentNumber: null,
   documentDate: new Date('2026-12-05T06:00:00Z'), buyerGstin: null, placeOfSupply: '27', taxSplitKind: 'intra_state',
-  hsn: '6109', rateBp: 500, qty: 1, taxablePaise: 100_000, cgstPaise: 2_500, sgstPaise: 2_500, igstPaise: 0, ...o,
+  hsn: '6109', uqc: 'PCS', rateBp: 500, documentValuePaise: 105_000, invoiceValuePaise: 105_000, invoiceDate: new Date('2026-12-05T06:00:00Z'),
+  qty: 1, taxablePaise: 100_000, cgstPaise: 2_500, sgstPaise: 2_500, igstPaise: 0, ...o,
 });
 const credit = (o: Partial<GstFact> = {}) =>
   fact({ doc: 'credit_note', series: 'PCN', documentNumber: 'PCN/2627/000001', parentNumber: 'POS/2627/000001', qty: -1, taxablePaise: -100_000, cgstPaise: -2_500, sgstPaise: -2_500, ...o });
@@ -67,24 +69,98 @@ describe('the return, from lines', () => {
   it('reports a credit note to a registered buyer under its invoice', () => {
     const r = buildGstr1([fact({ buyerGstin: '29AAACC1206D1ZM' }), credit({ buyerGstin: '29AAACC1206D1ZM' })], { ecoGstin: null });
     expect(r.cdnr).toHaveLength(1);
-    expect(r.cdnr[0]).toMatchObject({ noteNumber: 'PCN/2627/000001', invoiceNumber: 'POS/2627/000001', taxablePaise: -100_000 });
+    expect(r.cdnr[0]).toMatchObject({ noteNumber: 'PCN/2627/000001', invoiceNumber: 'POS/2627/000001', taxablePaise: 100_000 });
   });
 
-  it('puts every online order in ONE marketplace line, net of returns, under ClosetX\'s GSTIN', () => {
+  it('lists online sales in the outward tables with ClosetX as operator, and summarises them for Table 14', () => {
     const online = (n: number, o: Partial<GstFact> = {}) => fact({ channel: 'online', series: 'INV', documentNumber: `INV/2627/00000${n}`, sequenceNo: n, ...o });
     const r = buildGstr1([online(1), online(2), credit({ channel: 'online', series: 'CRN', documentNumber: 'CRN/2627/000001', parentNumber: 'INV/2627/000001' })], { ecoGstin: '27AAACC1206D1ZM' });
     expect(r.marketplace).toMatchObject({ ecoGstin: '27AAACC1206D1ZM', taxablePaise: 100_000, cgstPaise: 2_500, sgstPaise: 2_500 });
     expect(r.b2b).toHaveLength(0);
-    expect(r.b2cs).toHaveLength(0);
+    expect(r.b2cs).toHaveLength(1);
+    expect(r.b2cs[0]).toMatchObject({ etin: '27AAACC1206D1ZM', taxablePaise: 100_000 });
     expect(buildGstr1([fact()], { ecoGstin: null }).marketplace).toBeNull();
   });
 
   it('summarises HSN net of returns and lists documents as first, last and count per series', () => {
-    const r = buildGstr1([fact(), fact({ documentNumber: 'POS/2627/000003', sequenceNo: 3, qty: 2 }), credit()], { ecoGstin: null });
-    expect(r.hsn).toHaveLength(1);
-    expect(r.hsn[0]).toMatchObject({ hsn: '6109', rateBp: 500, qty: 2, taxablePaise: 100_000 });
-    expect(r.docs.find((d) => d.series === 'POS')).toMatchObject({ from: 'POS/2627/000001', to: 'POS/2627/000003', count: 2 });
+    const r = buildGstr1([fact(), fact({ documentNumber: 'POS/2627/000003', sequenceNo: 3, qty: 2 }), credit()], {
+      ecoGstin: null,
+      cancelled: [{ doc: 'invoice', series: 'POS', sequenceNo: 4, documentNumber: 'POS/2627/000004' }],
+    });
+    expect(r.hsnB2b).toHaveLength(0);
+    expect(r.hsnB2c).toHaveLength(1);
+    expect(r.hsnB2c[0]).toMatchObject({ hsn: '6109', uqc: 'PCS', rateBp: 500, qty: 2, taxablePaise: 100_000 });
+    expect(r.docs.find((d) => d.series === 'POS')).toMatchObject({ from: 'POS/2627/000001', to: 'POS/2627/000004', count: 3, cancelled: 1 });
     expect(r.docs.find((d) => d.series === 'PCN')).toMatchObject({ count: 1 });
+  });
+});
+
+describe('B2C large', () => {
+  const inter = { taxSplitKind: 'inter_state' as const, placeOfSupply: '29', cgstPaise: 0, sgstPaise: 0, igstPaise: 5_000 };
+
+  it('lists an inter-state unregistered invoice above ₹1 lakh one by one, and sums one of exactly ₹1 lakh', () => {
+    const r = buildGstr1(
+      [
+        fact({ ...inter, invoiceValuePaise: 10_000_000 }),
+        fact({ ...inter, documentNumber: 'POS/2627/000002', sequenceNo: 2, invoiceValuePaise: 10_000_001 }),
+      ],
+      { ecoGstin: null },
+    );
+    expect(r.b2cl).toHaveLength(1);
+    expect(r.b2cl[0]).toMatchObject({ invoiceNumber: 'POS/2627/000002', placeOfSupply: '29' });
+    expect(r.b2cs).toHaveLength(1);
+  });
+
+  it('reports a credit note against a large invoice on its own, not netted into the small-sales line', () => {
+    const big = { ...inter, invoiceValuePaise: 20_000_000 };
+    const r = buildGstr1([fact(big), credit({ ...big, taxablePaise: -100_000, cgstPaise: 0, sgstPaise: 0, igstPaise: -5_000 })], { ecoGstin: null });
+    expect(r.cdnur).toHaveLength(1);
+    expect(r.cdnur[0]).toMatchObject({ noteNumber: 'PCN/2627/000001', taxablePaise: 100_000 });
+    expect(r.b2cs).toHaveLength(0);
+  });
+
+  it('used ₹2.5 lakh before August 2024', () => {
+    expect(b2clThresholdPaise(new Date('2024-07-31T18:29:59Z'))).toBe(25_000_000);
+    expect(b2clThresholdPaise(new Date('2024-07-31T18:30:00Z'))).toBe(10_000_000);
+  });
+});
+
+describe('return periods', () => {
+  it('reads a month or a financial-year quarter', () => {
+    expect(parseReturnPeriod('2026-12')).toMatchObject({ fp: '122026', filingType: 'M' });
+    const q4 = parseReturnPeriod('2026-Q4');
+    expect(q4).toMatchObject({ fp: '032027', filingType: 'Q' });
+    expect(q4.start.toISOString()).toBe('2026-12-31T18:30:00.000Z');
+    expect(q4.end.toISOString()).toBe('2027-03-31T18:30:00.000Z');
+    expect(parseReturnPeriod('2026-Q1').start.toISOString()).toBe('2026-03-31T18:30:00.000Z');
+    expect(() => parseReturnPeriod('2026-Q5')).toThrow();
+  });
+});
+
+describe('the portal JSON', () => {
+  const build = (facts: GstFact[]) =>
+    buildGstr1Json({ gstin: '27AAFCK1234M1Z5', period: parseReturnPeriod('2026-12'), gstr1: buildGstr1(facts, { ecoGstin: '27AAACC1206D1ZM' }) });
+
+  it('states amounts in rupees, groups B2B by buyer and invoice, and reports the operator for online sales', () => {
+    const gstin = '29AAACC1206D1ZM';
+    const json = build([
+      fact({ buyerGstin: gstin }),
+      fact({ buyerGstin: gstin, rateBp: 1200, taxablePaise: 50_000, cgstPaise: 3_000, sgstPaise: 3_000 }),
+      fact({ channel: 'online', series: 'INV', documentNumber: 'INV/2627/000001' }),
+    ]);
+    expect(json).toMatchObject({ gstin: '27AAFCK1234M1Z5', fp: '122026', filing_typ: 'M' });
+    expect(json.b2b).toHaveLength(1);
+    expect(json.b2b![0]!.inv).toHaveLength(1);
+    expect(json.b2b![0]!.inv[0]).toMatchObject({ inum: 'POS/2627/000001', idt: '05-12-2026', val: 1050, pos: '27' });
+    expect(json.b2b![0]!.inv[0]!.itms.map((i) => i.itm_det.rt)).toEqual([5, 12]);
+    expect(json.b2cs).toEqual([expect.objectContaining({ typ: 'E', etin: '27AAACC1206D1ZM', sply_ty: 'INTRA', txval: 1000 })]);
+    expect(json.supeco!.clttx[0]).toMatchObject({ etin: '27AAACC1206D1ZM', suppval: 1000 });
+    expect(json.doc_issue.doc_det[0]).toMatchObject({ doc_num: 1 });
+  });
+
+  it('keeps a nil return valid and refuses items without an HSN code', () => {
+    expect(build([]).doc_issue.doc_det).toEqual([]);
+    expect(() => build([fact({ hsn: '(unclassified)' })])).toThrow(/HSN/);
   });
 });
 
@@ -97,8 +173,8 @@ describe('the CSV', () => {
     expect(csvText('a,b')).toBe('"a,b"');
     expect(csvText(null)).toBe('');
     const gstin = '29AAACC1206D1ZM';
-    const csv = gstr1ToCsv('2026-12', buildGstr1([fact({ buyerGstin: gstin }), credit({ buyerGstin: gstin })], { ecoGstin: null }));
-    expect(csv).toContain(',-1000.00,'); // a credit note's amount stays a number: amounts never go through csvText
+    const csv = gstr1ToCsv('2026-12', buildGstr1([fact({ buyerGstin: gstin }), credit()], { ecoGstin: null }));
+    expect(csv).toContain(',-1000.00,'); // a net-negative line stays a number: amounts never go through csvText
     expect(csv).not.toContain("'-");
     expect(csv.startsWith('GSTR-1,2026-12')).toBe(true);
   });
@@ -133,6 +209,7 @@ describe('a seller\'s return from real orders', () => {
     expect(before.marketplace.taxablePaise).toBe(invoice.taxableValuePaise);
     expect(before.marketplace.cgstPaise + before.marketplace.sgstPaise + before.marketplace.igstPaise).toBe(invoice.cgstPaise + invoice.sgstPaise + invoice.igstPaise);
     expect(before.b2b).toHaveLength(0);
+    expect(before.b2cs.reduce((s: number, x: { taxablePaise: number }) => s + x.taxablePaise, 0)).toBe(invoice.taxableValuePaise);
     expect(before.docs.find((d: { series: string }) => d.series === 'INV').count).toBe(1);
 
     const summary = data(await getReturn(world.retailerToken, `summary?period=${period}`));
@@ -148,7 +225,7 @@ describe('a seller\'s return from real orders', () => {
 
     const after = data(await getReturn(world.retailerToken, `gstr1?period=${period}`));
     expect(after.marketplace.taxablePaise).toBe(0);
-    expect(after.hsn.reduce((s: number, h: { qty: number }) => s + h.qty, 0)).toBe(0);
+    expect([...after.hsnB2b, ...after.hsnB2c].reduce((s: number, h: { qty: number }) => s + h.qty, 0)).toBe(0);
     const hsn = data(await getReturn(world.retailerToken, `hsn-summary?period=${period}`));
     expect(hsn.rows.reduce((s: number, h: { taxableValuePaise: number }) => s + h.taxableValuePaise, 0)).toBe(0);
     expect(data(await getReturn(world.retailerToken, `summary?period=${period}`)).creditNotes.count).toBe(1);

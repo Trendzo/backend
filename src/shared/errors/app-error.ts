@@ -48,6 +48,9 @@ export const ErrorCode = {
 
   // Domain
   OutOfStock: 'out_of_stock',
+  VariantBilled: 'variant_billed',
+  DuplicateBill: 'duplicate_bill',
+  DuplicateSupplier: 'duplicate_supplier',
   StorePaused: 'store_paused',
   PaymentFailed: 'payment_failed',
 

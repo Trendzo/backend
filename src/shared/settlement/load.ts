@@ -173,6 +173,16 @@ export async function loadSettlementOrders(
     ).flatMap((r) => (r.orderId ? [r.orderId] : [])),
   );
 
+  // An order a payout already claimed keeps the TDS rule it was paid under.
+  const tdsSnapshots = new Map(
+    (
+      await exec
+        .select({ orderId: payoutOrders.orderId, rateBp: payoutOrders.tdsRateBpSnap, base: payoutOrders.tdsBaseSnap })
+        .from(payoutOrders)
+        .where(inArray(payoutOrders.orderId, ids))
+    ).flatMap((r) => (r.base ? [[r.orderId, { rateBp: r.rateBp, base: r.base }] as const] : [])),
+  );
+
   const linesByOrder = new Map<string, SettlementLine[]>();
   for (const it of itemRows) {
     const list = linesByOrder.get(it.orderId) ?? [];
@@ -207,6 +217,7 @@ export async function loadSettlementOrders(
       platformFeeBpSnap: o.platformFeeBpSnap,
       platformFeeOverridePaise: o.platformFeeOverridePaise,
       tcsRateBpSnap: o.tcsRateBpSnap,
+      tds: tdsSnapshots.get(o.id),
       storeCashHeldPaise:
         o.paymentMethod === 'cod' && !driverHeld.has(o.id) ? o.codCollectedPaise : 0,
       lines: linesByOrder.get(o.id) ?? [],
