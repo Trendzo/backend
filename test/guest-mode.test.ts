@@ -414,6 +414,7 @@ const GUEST_CANNOT_WRITE = [
   'customer_issues.store_id',
   'early_disbursement_requests.store_id',
   'export_runs.store_id',
+  'finance_attachments.store_id',
   'held_items.store_id',
   'impersonation_sessions.store_id',
   'invoices.store_id',

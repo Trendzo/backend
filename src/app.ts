@@ -52,6 +52,7 @@ import driverCashRoutes from '@/modules/driver/cash/cash.routes.js';
 import razorpayWebhookRoutes from '@/modules/webhooks/razorpay.routes.js';
 import retailerInventoryRoutes from '@/modules/retailer/inventory/inventory.routes.js';
 import retailerPosRoutes from '@/modules/retailer/pos/pos.routes.js';
+import retailerFinanceRoutes from '@/modules/retailer/finance/finance.routes.js';
 import retailerPosStreamRoutes from '@/modules/retailer/pos/pos-stream.routes.js';
 import adminReturnsRoutes from '@/modules/admin/returns/returns.routes.js';
 import retailerReturnsRoutes from '@/modules/retailer/returns/returns.routes.js';
@@ -301,6 +302,7 @@ export function buildApp() {
       await api.register(adminDisputeRoutes, { prefix: '/admin' });
       await api.register(retailerDisputeRoutes, { prefix: '/retailer' });
       await api.register(retailerOrderRoutes, { prefix: '/retailer/orders' });
+      await api.register(retailerFinanceRoutes, { prefix: '/retailer/finance' });
       await api.register(driverDeliveriesRoutes, { prefix: '/driver/deliveries' });
       await api.register(driverProfileRoutes, { prefix: '/driver/profile' });
       await api.register(driverLocationRoutes, { prefix: '/driver/location' });

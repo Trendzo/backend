@@ -21,6 +21,7 @@ export const IdPrefix = {
   ReversePickup: 'rpk',
   ReversePickupRejection: 'rpr',
   Store: 'str',
+  FinanceAttachment: 'fat',
   BankAccount: 'bnk',
   Listing: 'lst',
   Variant: 'var',

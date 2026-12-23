@@ -207,6 +207,10 @@ export const RETAILER_ACTIONS = [
   'reports.view',
   // Generate and download the CA export pack (GSTR-1 file and registers).
   'gst.export',
+  // The store's own books: what was bought, owed, paid and spent.
+  'finance.view',
+  'purchases.manage',
+  'expenses.record',
   'ai_catalog.generate',
   'notifications.read',
   'community.moderate',
@@ -291,6 +295,8 @@ const RETAILER_OWNER_RESERVED: RetailerAction[] = [
 // to denied. Owners override via the admin sub-role editor when they want
 // individual staff to see more.
 const RETAILER_STAFF_ALLOWED: RetailerAction[] = [
+  // Floor staff pay petty expenses out of the drawer and photograph the receipt; they do not see the books.
+  'expenses.record',
   'store.view_profile',
   'listings.view',
   'attribute_templates.view',
