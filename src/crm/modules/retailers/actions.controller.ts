@@ -14,6 +14,7 @@ import {
   CrmIdPrefix,
   crmId,
   ensureTodayVisit,
+  forkLead,
   getRetailerOr404,
   logActivity,
   nowIso,
@@ -22,6 +23,7 @@ import {
   visibleUserIds,
   type CrmActor,
 } from '../../store.js';
+import { mergePhones } from './phones.js';
 import type { ActionBody } from './retailers.validators.js';
 
 /**
@@ -52,9 +54,31 @@ export async function runAction(input: {
   id: string;
   body: z.infer<typeof ActionBody>;
 }) {
-  const { actor, id, body } = input;
-  const retailer = await getRetailerOr404(id);
+  const { actor, body } = input;
+  let id = input.id;
+  let retailer = await getRetailerOr404(id);
   await assertCanSeeRetailer(actor, retailer);
+
+  // Shared pool lead: nobody works the pool row itself. A rep's first action gives them a private
+  // copy and the action runs on that. An admin can hand the lead to a rep (which creates that
+  // rep's copy), but cannot log field work on a lead nobody owns.
+  if (retailer.pool) {
+    if (actor.kind === 'sales') {
+      retailer = await forkLead(retailer, actor.id, actor);
+      id = retailer._id;
+    } else if (body.type === 'assign') {
+      const target = await (await crm.users()).findOne({ _id: body.user_id, active: true });
+      if (!target) throw new AppError(404, ErrorCode.NotFound, 'Salesperson not found');
+      const copy = await forkLead(retailer, target._id, actor);
+      return ok({ ok: true, status: copy.status, id: copy._id });
+    } else {
+      throw new AppError(
+        400,
+        ErrorCode.ValidationError,
+        'This is a shared lead. Assign it to a salesperson, or open that person\'s copy, to record field activity',
+      );
+    }
+  }
 
   const retailers = await crm.retailers();
 
@@ -227,6 +251,137 @@ export async function runAction(input: {
       break;
     }
 
+    case 'add_phone': {
+      const at = nowIso();
+      const { phones, added } = mergePhones(
+        retailer.phones ?? [],
+        [{ number: body.number, label: body.label ?? null, source: body.source }],
+        at,
+      );
+      await retailers.updateOne({ _id: id }, { $set: { phones, updatedAt: at } });
+      await logActivity({
+        retailerId: id,
+        actor,
+        type: 'phone_added',
+        detail: added.length ? `Phone added: ${added[0]}` : 'Phone already on file',
+        at,
+      });
+      break;
+    }
+
+    case 'visit_result': {
+      const userId = actingUserId(actor, retailer.assignedTo);
+      if (body.result === 'deny' && !body.reason?.trim()) {
+        throw new AppError(400, ErrorCode.ValidationError, 'Select a reason for Not Interested');
+      }
+      if (body.result === 'revisit' && !body.followup) {
+        throw new AppError(400, ErrorCode.ValidationError, 'Pick a date for the next visit');
+      }
+      const at = nowIso();
+      const day = crmLocalDay();
+      const checklist = await crm.checklist();
+      const visits = await crm.visits();
+
+      // 1. The visit itself: reuse today's open one (check-in from the map) or open one now.
+      const visitId = await ensureTodayVisit(id, userId, { lat: body.lat ?? null, lng: body.lng ?? null });
+
+      // 2. Ticking steps. "Visited" always; "Interested" only on agree.
+      const steps: CrmStepKey[] = ['store_visited', ...(body.result === 'agree' ? (['interested'] as CrmStepKey[]) : [])];
+      for (const step of steps) {
+        await checklist.updateOne(
+          { retailerId: id, stepKey: step },
+          {
+            $set: { done: true, doneBy: userId, doneAt: at, doneDate: day },
+            $setOnInsert: { _id: crmId(CrmIdPrefix.Checklist), retailerId: id, stepKey: step },
+          },
+          { upsert: true },
+        );
+      }
+
+      // 3. Outcome + the sticky not-interested flag, mirroring the `outcome` action.
+      const outcome =
+        body.result === 'agree'
+          ? 'interested'
+          : body.result === 'deny'
+            ? 'not_interested'
+            : body.result === 'revisit'
+              ? 'followup_required'
+              : null;
+      const reason = body.result === 'deny' ? body.reason!.trim() : null;
+      await visits.updateOne(
+        { _id: visitId },
+        { $set: { outcome, outcomeReason: reason, checkOutAt: at } },
+      );
+      if (body.result === 'deny') {
+        await retailers.updateOne(
+          { _id: id },
+          { $set: { notInterested: true, notInterestedReason: reason } },
+        );
+      } else if (retailer.notInterested && (body.result === 'agree' || body.result === 'revisit')) {
+        // Only renewed interest re-opens a declined lead (same rule as the `outcome` action).
+        // A plain "visited" does not: they may well still be a no.
+        await retailers.updateOne(
+          { _id: id },
+          { $set: { notInterested: false, notInterestedReason: null } },
+        );
+      }
+
+      // 4. Numbers learned on site / on the call.
+      if (body.phones?.length) {
+        const merged = mergePhones(retailer.phones ?? [], body.phones, at);
+        await retailers.updateOne({ _id: id }, { $set: { phones: merged.phones } });
+        if (merged.added.length) {
+          await logActivity({
+            retailerId: id,
+            actor,
+            type: 'phone_added',
+            detail: `Phone added: ${merged.added.join(', ')}`,
+            at,
+          });
+        }
+      }
+
+      // 5. Note and next meeting.
+      if (body.note) {
+        const notes = await crm.notes();
+        await notes.insertOne({ _id: crmId(CrmIdPrefix.Note), retailerId: id, userId, text: body.note, at });
+        await logActivity({ retailerId: id, actor, type: 'note_added', detail: 'Note added', at });
+      }
+      if (body.followup) {
+        const followups = await crm.followups();
+        await followups.insertOne({
+          _id: crmId(CrmIdPrefix.Followup),
+          retailerId: id,
+          userId,
+          date: body.followup.date,
+          time: body.followup.time ?? null,
+          type: body.followup.ftype,
+          reason: body.followup.reason ?? null,
+          notes: null,
+          status: 'pending',
+          createdAt: at,
+          completedAt: null,
+        });
+        await logActivity({
+          retailerId: id,
+          actor,
+          type: 'followup_scheduled',
+          detail: `${body.followup.ftype} follow-up scheduled for ${body.followup.date}${body.followup.time ? ` ${body.followup.time}` : ''}`,
+          at,
+        });
+      }
+
+      const label = { visited: 'Visited', agree: 'Visited: agreed', deny: 'Visited: declined', revisit: 'Visited: revisit planned' }[body.result];
+      await logActivity({
+        retailerId: id,
+        actor,
+        type: 'visit_result',
+        detail: `${label}${reason ? ` (${reason})` : ''}`,
+        at,
+      });
+      break;
+    }
+
     case 'assign': {
       // Reassignment is a management action: reps work their own book, they don't hand it
       // around. Managers may move leads inside their team; admins anywhere.
@@ -270,5 +425,5 @@ export async function runAction(input: {
 
   await touchRetailer(id);
   const status = await recalcStatus(id, actor);
-  return ok({ ok: true, status });
+  return ok({ ok: true, status, id });
 }

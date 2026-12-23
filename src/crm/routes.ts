@@ -5,6 +5,7 @@ import crmAuthRoutes from './modules/auth/auth.routes.js';
 import * as retailersCtrl from './modules/retailers/retailers.controller.js';
 import * as actionsCtrl from './modules/retailers/actions.controller.js';
 import * as docsCtrl from './modules/retailers/documents.controller.js';
+import { instagramPreviewHandler } from './modules/preview/instagram.js';
 import * as workspaceCtrl from './modules/workspace/workspace.controller.js';
 import * as execStatsCtrl from './modules/stats/exec-stats.controller.js';
 import * as adminStatsCtrl from './modules/stats/admin-stats.controller.js';
@@ -94,6 +95,17 @@ const crmRoutes: FastifyPluginAsyncZod = async (app) => {
     { preHandler: requireAnyCrmAuth, schema: { params: RetailerIdParam, body: ActionBody } },
     async (req) =>
       actionsCtrl.runAction({ actor: await resolveActor(req), id: req.params.id, body: req.body }),
+  );
+
+  // ── Web research ───────────────────────────────────────────────────────────
+  // Public Instagram profile card (name, counts, avatar). Keyless; see the module for limits.
+  app.get(
+    '/preview/instagram',
+    {
+      preHandler: requireAnyCrmAuth,
+      schema: { querystring: z.object({ handle: z.string().trim().min(1).max(80) }) },
+    },
+    async (req) => instagramPreviewHandler(req.query.handle),
   );
 
   // ── Documents ──────────────────────────────────────────────────────────────

@@ -99,13 +99,97 @@ export function scopeFilter(
 /** Throw 403 unless the actor is allowed to touch this lead. */
 export async function assertCanSeeRetailer(
   actor: CrmActor,
-  retailer: Pick<CrmRetailer, 'assignedTo'>,
+  retailer: Pick<CrmRetailer, 'assignedTo'> & { pool?: boolean | undefined },
 ): Promise<void> {
+  // The shared pool is readable by every sales user and admin; writes fork a private copy first.
+  if (retailer.pool) return;
   const ids = await visibleUserIds(actor);
   if (ids === null) return;
   if (!retailer.assignedTo || !ids.includes(retailer.assignedTo)) {
     throw new AppError(403, ErrorCode.Forbidden, 'This retailer is not assigned to you');
   }
+}
+
+/**
+ * Mongo clause for "the leads this actor can see in a list".
+ *  - a rep: their own book, plus every pool lead they have not yet taken a copy of
+ *  - a manager: their team's books, plus pool leads nobody on the team has taken a copy of
+ *  - an admin: every private lead, plus pool leads nobody has taken a copy of yet
+ * Pool rows already copied within the viewer's scope are hidden so one store never appears twice.
+ */
+export async function leadVisibilityClause(actor: CrmActor): Promise<Record<string, unknown>> {
+  const retailers = await crm.retailers();
+  if (actor.kind === 'admin') {
+    const taken = await retailers.distinct('sharedFrom', { sharedFrom: { $type: 'string' } });
+    return { $or: [{ pool: { $ne: true } }, { pool: true, _id: { $nin: taken } }] };
+  }
+  const visible = (await visibleUserIds(actor)) ?? [actor.id];
+  const taken = await retailers.distinct('sharedFrom', {
+    assignedTo: { $in: visible },
+    sharedFrom: { $type: 'string' },
+  });
+  return { $or: [{ assignedTo: { $in: visible } }, { pool: true, _id: { $nin: taken } }] };
+}
+
+/**
+ * Give `userId` their private copy of a pool lead (idempotent: a second call returns the first
+ * copy). The copy starts fresh: status `new`, no visits, no follow-ups, no progress. It carries
+ * the shared research (location, links, Instagram, listing numbers) so the rep sees the same store.
+ */
+export async function forkLead(
+  template: CrmRetailer,
+  userId: string,
+  actor: CrmActor,
+): Promise<CrmRetailer> {
+  const retailers = await crm.retailers();
+  const existing = await retailers.findOne({ sharedFrom: template._id, assignedTo: userId });
+  if (existing) return existing;
+
+  const at = nowIso();
+  const { _id: _omit, pool: _pool, ...shared } = template;
+  void _omit;
+  void _pool;
+  const copy: CrmRetailer = {
+    ...shared,
+    _id: crmId(CrmIdPrefix.Retailer),
+    pool: false,
+    sharedFrom: template._id,
+    status: 'new',
+    notInterested: false,
+    notInterestedReason: null,
+    assignedTo: userId,
+    createdBy: userId,
+    createdAt: at,
+    updatedAt: at,
+    phones: (template.phones ?? []).map((p) => ({ ...p })),
+  };
+  try {
+    await retailers.insertOne(copy);
+  } catch (err) {
+    // Two taps raced: the unique (sharedFrom, assignedTo) index let one through. Use the winner.
+    if ((err as { code?: number }).code === 11000) {
+      const winner = await retailers.findOne({ sharedFrom: template._id, assignedTo: userId });
+      if (winner) return winner;
+    }
+    throw err;
+  }
+  const assignments = await crm.assignments();
+  await assignments.insertOne({
+    _id: crmId(CrmIdPrefix.Assignment),
+    retailerId: copy._id,
+    fromUser: null,
+    toUser: userId,
+    changedBy: actorUserId(actor),
+    at,
+  });
+  await logActivity({
+    retailerId: copy._id,
+    actor,
+    type: 'retailer_created',
+    detail: `Took a copy of shared lead: ${template.storeName}`,
+    at,
+  });
+  return copy;
 }
 
 /** Append to the audit trail. Never throws into the caller's happy path. */
