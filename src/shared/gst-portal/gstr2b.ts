@@ -216,9 +216,15 @@ function locate(sheet: ExcelJS.Worksheet, section: TwoBSection) {
   for (const r of [headerAt, headerAt + 1]) {
     sheet.getRow(r).eachCell((cell, col) => {
       const name = squash(cellText(cell.value));
+      // In an amendment sheet the plain headers are the revised figures. The original document is named either
+      // by its own header or by the group label above it (a merged cell reads as its label in every column).
+      const original = amend && [name, squash(cellText(sheet.getRow(headerAt).getCell(col).value))].some((n) => n.startsWith('original'));
       for (const [field, prefixes] of Object.entries(HEADERS) as Array<[Field, string[]]>) {
-        // In an amendment sheet the plain headers are the revised figures; the "original" ones are separate.
-        if (amend && field !== 'originalDocNo' && name.startsWith('original')) continue;
+        if (original && field === 'docNo' && prefixes.some((p) => name.startsWith(p))) {
+          found.set('originalDocNo', (found.get('originalDocNo') ?? new Set()).add(col));
+          dataFrom = Math.max(dataFrom, r + 1);
+        }
+        if (original && field !== 'originalDocNo') continue;
         if (prefixes.some((p) => name.startsWith(p))) {
           found.set(field, (found.get(field) ?? new Set()).add(col));
           if (r > headerAt) dataFrom = r + 1;
@@ -233,6 +239,14 @@ function locate(sheet: ExcelJS.Worksheet, section: TwoBSection) {
   const missing = [...REQUIRED, ...(amend ? (['originalDocNo'] as const) : [])].filter((f) => !columns.has(f));
   if (missing.length) throw bad(`sheet "${sheet.name}" lacks the columns for: ${missing.join(', ')}`);
   return { columns, dataFrom };
+}
+
+function namesASupplier(sheet: ExcelJS.Worksheet): boolean {
+  for (let r = 1; r <= sheet.rowCount; r++) {
+    const cells = sheet.getRow(r).values as ExcelJS.CellValue[];
+    if (cells.some((c) => /^\d{2}[A-Z]{5}\d{4}[A-Z]/.test(cellText(c ?? '').toUpperCase()))) return true;
+  }
+  return false;
 }
 
 export async function parseGstr2bXlsx(file: Buffer): Promise<TwoBFile> {
@@ -250,6 +264,8 @@ export async function parseGstr2bXlsx(file: Buffer): Promise<TwoBFile> {
     if (!sheet) continue;
     found++;
     if (sheet.rowCount > MAX_LINES) throw bad('it has too many rows');
+    // The portal ships every sheet, most of them with headers only: a sheet naming no supplier has nothing to read.
+    if (!namesASupplier(sheet)) continue;
     const { columns, dataFrom } = locate(sheet, section);
     const notes = section.startsWith('cdnr');
     // The portal writes a row per tax rate: rows of one document are added together.
