@@ -115,6 +115,29 @@ const assertWithin = (allocations: Allocation[], amountPaise: number) => {
   }
 };
 
+/**
+ * The supplier's unpaid bills, oldest due first, filled until the money runs out. Call under the supplier lock;
+ * the bills are locked in id order before their balances are read.
+ */
+async function oldestFirst(tx: Tx, storeId: string, supplierId: string, amountPaise: number): Promise<Allocation[]> {
+  const bills = await tx
+    .select({ id: purchaseBills.id, dueDate: purchaseBills.dueDate, billDate: purchaseBills.billDate })
+    .from(purchaseBills)
+    .where(and(eq(purchaseBills.storeId, storeId), eq(purchaseBills.supplierId, supplierId), eq(purchaseBills.status, 'posted')))
+    .orderBy(asc(purchaseBills.id))
+    .for('update');
+  const owed = await outstandingOf(tx, bills.map((b) => b.id));
+  const byAge = [...bills].sort((a, b) =>
+    `${a.dueDate ?? a.billDate}${a.billDate}`.localeCompare(`${b.dueDate ?? b.billDate}${b.billDate}`),
+  );
+  let left = amountPaise;
+  return byAge.flatMap((b) => {
+    const share = Math.min(left, owed.get(b.id)!);
+    left -= Math.max(share, 0);
+    return share > 0 ? [{ billId: b.id, amountPaise: share }] : [];
+  });
+}
+
 export async function recordPayment(tx: Tx, input: PaymentInput & { storeId: string; actorId: string }) {
   if (input.clientKey) {
     const [replay] = await tx
@@ -134,15 +157,20 @@ export async function recordPayment(tx: Tx, input: PaymentInput & { storeId: str
   if (input.fromDrawer && input.paidDate !== today) {
     throw AppError.validation("Cash from the drawer is dated today: it is counted in today's day close");
   }
-  const allocations = input.allocations ?? [];
-  if (input.direction === 'in' && allocations.length > 0) {
+  if (input.direction === 'in' && input.allocations?.length) {
     throw AppError.validation('A refund from a supplier is not allocated to bills');
   }
-  assertWithin(allocations, input.amountPaise);
+  assertWithin(input.allocations ?? [], input.amountPaise);
 
   const id = newId(IdPrefix.SupplierPayment);
   if (input.fromDrawer) await moveForPayment(tx, { ...input, paymentId: id });
   if (input.supplierId) await lockSupplier(tx, input.supplierId);
+  // No list means "pay what is due, oldest first"; an empty one means the whole amount is an advance.
+  const allocations =
+    input.allocations ??
+    (input.direction === 'out' && input.supplierId
+      ? await oldestFirst(tx, input.storeId, input.supplierId, input.amountPaise)
+      : []);
   await assertPayable(tx, input.storeId, input.supplierId ?? null, allocations);
 
   const [payment] = await tx

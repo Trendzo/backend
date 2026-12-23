@@ -76,6 +76,19 @@ describe('supplier payments', () => {
     expect(over.status, over.body).toBe(422);
   });
 
+  it('settles the oldest due bills first when no list is sent, and none when the list is empty', async () => {
+    const s = await supplier();
+    const first = await bill(s.id, 100_00);
+    const second = await bill(s.id, 100_00);
+    expect((await pay(s.id, 50_00, { allocations: [] })).status).toBe(200);
+    expect((await standing(s.id)).advancePaise).toBe(50_00);
+    expect((await pay(s.id, 130_00)).status).toBe(200);
+    const owed = async (id: string) => (await ok('GET', `/finance/purchase-bills/${id}`)).outstandingPaise;
+    expect((await owed(first.id)) + (await owed(second.id))).toBe(70_00);
+    expect([await owed(first.id), await owed(second.id)]).toContain(0);
+    await expectAgreement(s.id, 20_00);
+  });
+
   it('never pays a bill twice, however many ask at once', async () => {
     const s = await supplier();
     const a = await bill(s.id, 500_00);
