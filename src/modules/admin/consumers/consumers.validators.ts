@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ApprovalFields } from '@/shared/approvals/fields.js';
 
 export const IdParam = z.object({ id: z.string() });
 export const IdFlagParam = z.object({ id: z.string(), flagId: z.string() });
@@ -21,7 +22,10 @@ export const UnsuspendBody = z.preprocess(
 
 export const CloseBody = z.object({ reason: z.string().trim().min(1).max(500) });
 
-export const IssueGiftCardBody = z.object({
+export const IssueGiftCardBody = ApprovalFields.extend({
+  /** Names this one request: sending it again returns the card already issued instead of minting another. */
+  idempotencyKey: z.string().trim().min(8).max(80),
+  reason: z.string().trim().min(5).max(500),
   balancePaise: z.number().int().positive(),
   /** Calendar date 'YYYY-MM-DD'. */
   expiresOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expiresOn must be YYYY-MM-DD'),

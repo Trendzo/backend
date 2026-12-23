@@ -48,6 +48,12 @@ export const spinWheels = pgTable(
     guestSpinAllowed: boolean('guest_spin_allowed').notNull().default(true),
     /** How long a guest has to sign in and claim before the win lapses. */
     claimWindowHours: integer('claim_window_hours').notNull().default(168),
+    /**
+     * Ceiling, in points, on everything this wheel may pay out in points (won and still claimable, plus
+     * claimed). Once a points slice would push past it that slice is skipped by the draw, like an
+     * exhausted jackpot. Null = no ceiling.
+     */
+    pointsBudget: integer('points_budget'),
 
     validFrom: timestamp('valid_from', { withTimezone: true, mode: 'date' }).notNull(),
     validUntil: timestamp('valid_until', { withTimezone: true, mode: 'date' }).notNull(),

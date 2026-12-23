@@ -1,6 +1,7 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
+import { rateLimit } from '@/shared/http/rate-limit.js';
 import { requirePosBillingEnabled } from '@/shared/pos/require-pos-billing.js';
 import * as ctrl from './pos.controller.js';
 import {
@@ -16,20 +17,31 @@ import {
   ReceiptQuery,
   ResolveScanQuery,
   ExchangeSaleBody,
+  ReturnQuoteBody,
   ReturnSaleBody,
   ScanBody,
   DayCloseBody,
   DayCurrentQuery,
   DayOpenBody,
+  DayReopenBody,
   SummaryQuery,
   VoidSaleBody,
 } from './pos.validators.js';
+
+/** Routes that stay open when a store's POS is switched off: reading, taking a sale back, closing the day. */
+const windDown = { posWindDown: true };
+
+/** The counter writes money: a runaway loop (or a stuck retry) is stopped well before it matters. */
+const writeLimit = rateLimit({ name: 'pos.write', max: 120, windowMs: 60_000, by: 'user' });
 
 const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
   app.addHook('preHandler', requireAuth('retailer'));
   // Per-retailer POS opt-in — runs after auth (needs req.auth) and before every route's
   // permission gate. Blocks all POS endpoints with 403 when the store's POS is disabled.
   app.addHook('preHandler', requirePosBillingEnabled());
+  app.addHook('preHandler', async (req, reply) => {
+    if (req.method !== 'GET') await writeLimit(req, reply);
+  });
 
   app.get(
     '/lookup',
@@ -54,6 +66,12 @@ const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
     '/registers',
     { preHandler: requirePermission('pos.sell') },
     async (req) => ctrl.listRegisters({ auth: getAuth(req) }),
+  );
+
+  app.post(
+    '/scan/stream-ticket',
+    { preHandler: requirePermission('pos.sell') },
+    async (req) => ctrl.scanStreamTicket({ auth: getAuth(req) }),
   );
 
   app.post(
@@ -82,8 +100,14 @@ const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
 
   app.post(
     '/sales/:id/returns',
-    { preHandler: requirePermission('pos.refund'), schema: { params: IdParam, body: ReturnSaleBody } },
+    { config: windDown, preHandler: requirePermission('pos.refund'), schema: { params: IdParam, body: ReturnSaleBody } },
     async (req) => ctrl.returnSale({ auth: getAuth(req), id: req.params.id, body: req.body }),
+  );
+
+  app.post(
+    '/sales/:id/returns/quote',
+    { config: windDown, preHandler: requirePermission('pos.refund'), schema: { params: IdParam, body: ReturnQuoteBody } },
+    async (req) => ctrl.quoteReturn({ auth: getAuth(req), id: req.params.id, body: req.body }),
   );
 
   app.post(
@@ -94,7 +118,7 @@ const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
 
   app.get(
     '/sales',
-    { preHandler: requirePermission('pos.view'), schema: { querystring: ListSalesQuery } },
+    { config: windDown, preHandler: requirePermission('pos.view'), schema: { querystring: ListSalesQuery } },
     async (req) => ctrl.listSales({ auth: getAuth(req), query: req.query }),
   );
 
@@ -118,14 +142,14 @@ const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
 
   app.get(
     '/summary',
-    { preHandler: requirePermission('pos.view'), schema: { querystring: SummaryQuery } },
+    { config: windDown, preHandler: requirePermission('pos.view'), schema: { querystring: SummaryQuery } },
     async (req) => ctrl.daySummary({ auth: getAuth(req), query: req.query }),
   );
 
   // Day open/close + cash reconciliation.
   app.get(
     '/day/current',
-    { preHandler: requirePermission('pos.view'), schema: { querystring: DayCurrentQuery } },
+    { config: windDown, preHandler: requirePermission('pos.view'), schema: { querystring: DayCurrentQuery } },
     async (req) => ctrl.dayCurrent({ auth: getAuth(req), query: req.query }),
   );
   app.post(
@@ -135,19 +159,24 @@ const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
   );
   app.post(
     '/day/close',
-    { preHandler: requirePermission('pos.manage'), schema: { body: DayCloseBody } },
+    { config: windDown, preHandler: requirePermission('pos.manage'), schema: { body: DayCloseBody } },
     async (req) => ctrl.dayClose({ auth: getAuth(req), body: req.body }),
+  );
+  app.post(
+    '/day/reopen',
+    { preHandler: requirePermission('pos.manage'), schema: { body: DayReopenBody } },
+    async (req) => ctrl.dayReopen({ auth: getAuth(req), body: req.body }),
   );
 
   app.get(
     '/sales/:id',
-    { preHandler: requirePermission('pos.view'), schema: { params: IdParam } },
+    { config: windDown, preHandler: requirePermission('pos.view'), schema: { params: IdParam } },
     async (req) => ctrl.getSale({ auth: getAuth(req), id: req.params.id }),
   );
 
   app.get(
     '/sales/:id/invoice',
-    { preHandler: requirePermission('pos.view'), schema: { params: IdParam } },
+    { config: windDown, preHandler: requirePermission('pos.view'), schema: { params: IdParam } },
     async (req) => ctrl.getSaleInvoice({ auth: getAuth(req), id: req.params.id }),
   );
 
@@ -166,7 +195,7 @@ const retailerPosRoutes: FastifyPluginAsyncZod = async (app) => {
 
   app.get(
     '/sales/:id/receipt',
-    { preHandler: requirePermission('pos.view'), schema: { params: IdParam, querystring: ReceiptQuery } },
+    { config: windDown, preHandler: requirePermission('pos.view'), schema: { params: IdParam, querystring: ReceiptQuery } },
     async (req) => ctrl.getReceipt({ auth: getAuth(req), id: req.params.id, query: req.query }),
   );
 

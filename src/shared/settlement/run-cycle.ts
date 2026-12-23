@@ -7,6 +7,7 @@
  * all in one transaction under a per-store lock. Two runs can therefore never claim the same
  * order (and `payout_orders.order_id` PRIMARY KEY is the backstop if that ever failed).
  */
+import { enqueueCommissionInvoice } from './commission-invoice.js';
 import { and, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import {
@@ -54,7 +55,7 @@ export type RunCycleResult = {
 };
 
 /** A suspended store is not paid until the suspension is lifted; guest/onboarding stores have no real money. */
-const PAYABLE_STORE_STATUSES: readonly (typeof retailerStores.$inferSelect.status)[] = ['active', 'paused', 'terminated'];
+export const PAYABLE_STORE_STATUSES: readonly (typeof retailerStores.$inferSelect.status)[] = ['active', 'paused', 'terminated'];
 
 /** Payout statuses that no longer hold their cycle slot or their claimed orders hostage. */
 const SLOT_FREE_STATUSES = ['failed', 'superseded', 'cancelled'] as const;
@@ -216,6 +217,9 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
       completedAt: noTransferDue ? now : null,
     });
 
+    // Nothing to wire: the payout is complete as it is created, so it is invoiced now.
+    if (noTransferDue) await enqueueCommissionInvoice(tx, payoutId);
+
     if (aggregate.orders.length > 0) {
       await tx.insert(payoutOrders).values(
         aggregate.orders.map(({ orderId, settlement: s }) => ({
@@ -231,6 +235,7 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
           commissionPaise: BigInt(s.commissionPaise),
           commissionTaxPaise: BigInt(s.commissionTaxPaise),
           tcsPaise: BigInt(s.tcsPaise),
+          tcsRateBpSnap: s.tcsRateBpSnap,
           refundsPaise: BigInt(s.refundsPaise),
           netPaise: BigInt(s.netPaise),
         })),

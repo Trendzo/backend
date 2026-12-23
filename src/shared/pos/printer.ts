@@ -14,6 +14,7 @@
 import net from 'node:net';
 import type { db as Db } from '@/db/client.js';
 import { drawerKick, renderReceiptEscPos } from './escpos.js';
+import { isLanPrinterHost, isPrinterPort } from './printer-host.js';
 import { assembleReceipt, renderReceiptPayloads } from './receipt.js';
 import {
   shouldKickDrawerForSale,
@@ -30,6 +31,11 @@ export function printToNetwork(
   timeoutMs = NETWORK_TIMEOUT_MS,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
+    // A stored host that no longer passes (it predates the rule, or the row was edited directly) is never dialled.
+    if (!isLanPrinterHost(host) || !isPrinterPort(port)) {
+      reject(new Error('Printer address is not allowed'));
+      return;
+    }
     const socket = new net.Socket();
     let settled = false;
     const done = (err?: Error) => {
@@ -40,11 +46,12 @@ export function printToNetwork(
       else resolve();
     };
     socket.setTimeout(timeoutMs);
-    socket.once('error', done);
-    socket.once('timeout', () => done(new Error(`Printer ${host}:${port} timed out`)));
+    // Only a generic message leaves here: the socket error names addresses and ports of whatever answered.
+    socket.once('error', () => done(new Error('Printer unreachable')));
+    socket.once('timeout', () => done(new Error('Printer timed out')));
     socket.connect(port, host, () => {
       socket.write(payload, (err) => {
-        if (err) return done(err);
+        if (err) return done(new Error('Printer unreachable'));
         // Give the printer a moment to drain, then close cleanly.
         socket.end(() => done());
       });

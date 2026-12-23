@@ -6,16 +6,15 @@
  * Only auto-applied 'offer' promotions are considered — coupons and vouchers require
  * explicit consumer input and have no fixed value to a retailer.
  */
-import { and, eq, gte, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, eq, gte, isNull, lte, or } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
-  clubbingMatrixEntries,
-  platformConfig,
   productListings,
   promotions,
   retailerStores,
   variants,
 } from '@/db/schema/index.js';
+import { loadEngineConfig } from '@/shared/orders/compute-quote.js';
 import { compute } from './compute.js';
 import { toEnginePromotion } from './engine-promotion.js';
 import type {
@@ -27,7 +26,6 @@ import type {
   Cart,
   CartLine,
   ClubbingRule,
-  EngineConfig,
   EnginePromotion,
   PricingBreakdown,
 } from './types.js';
@@ -92,7 +90,7 @@ export async function previewListingEffectivePricing(
     defaultValue: r.defaultValue as ClubbingDefaultValue,
   }));
 
-  const engineConfig = await loadPreviewEngineConfig(database, store);
+  const engineConfig = await loadEngineConfig(database, store);
 
   return variantRows.map((v) => {
     const line: CartLine = {
@@ -145,50 +143,3 @@ export async function previewListingEffectivePricing(
   });
 }
 
-async function loadPreviewEngineConfig(
-  database: typeof Db,
-  store: typeof retailerStores.$inferSelect,
-): Promise<EngineConfig> {
-  const keys = [
-    'loyalty_point_value_paise',
-    'loyalty_earn_rate_bp',
-    'min_redeemable_points',
-    'max_redeem_fraction_bp',
-    'base_delivery_fee_table',
-    'surge_multiplier',
-    'tcs_rate_bp',
-  ];
-  const rows = await database.query.platformConfig.findMany({
-    where: inArray(platformConfig.key, keys),
-  });
-  const map = new Map(rows.map((r) => [r.key, r.value]));
-  const cfg: EngineConfig = {
-    loyalty: {
-      pointValuePaise: (map.get('loyalty_point_value_paise') as number) ?? 100,
-      earnRateBp: (map.get('loyalty_earn_rate_bp') as number) ?? 10000,
-      minRedeemablePoints: (map.get('min_redeemable_points') as number) ?? 100,
-      maxRedeemFractionBp: (map.get('max_redeem_fraction_bp') as number) ?? 10000,
-    },
-    baseDeliveryFee:
-      (map.get('base_delivery_fee_table') as EngineConfig['baseDeliveryFee']) ?? {
-        express: 9900,
-        standard: 4900,
-        pickup: 0,
-        try_and_buy: 9900,
-      },
-    surgeMultiplier: (map.get('surge_multiplier') as number) ?? 1.0,
-    tcsRateBp: (map.get('tcs_rate_bp') as number) ?? 100,
-  };
-  if (store.deliveryOverridePaise !== null) {
-    cfg.deliveryOverridePaise = store.deliveryOverridePaise;
-  }
-  if (store.handlingFeePaise !== null) {
-    cfg.handlingFeePaise = store.handlingFeePaise;
-  }
-  if (store.convenienceFeePaise !== null) {
-    cfg.convenienceFeePaise = store.convenienceFeePaise;
-  }
-  void clubbingMatrixEntries;
-  void sql;
-  return cfg;
-}

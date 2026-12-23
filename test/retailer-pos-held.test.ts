@@ -14,7 +14,6 @@ import {
   makeAccount,
   makeStore,
   makeVariant,
-  tokenWithoutSubRole,
 } from './helpers/retailer-fixtures.js';
 
 type App = ReturnType<typeof buildApp>;
@@ -23,7 +22,6 @@ const err = (res: { body: string }) => JSON.parse(res.body).error;
 
 let app: App;
 let storeId: string;
-let ownerId: string;
 let ownerToken: string;
 let staffToken: string;
 let variantId: string;
@@ -53,7 +51,6 @@ beforeAll(async () => {
   await app.ready();
   storeId = await makeStore({ posBillingEnabled: true });
   const owner = await makeAccount(storeId, 'owner');
-  ownerId = owner.id;
   ownerToken = owner.token;
   staffToken = (await makeAccount(storeId, 'staff')).token;
   ({ variantId } = await makeVariant(storeId, { stock: 50 }));
@@ -68,7 +65,10 @@ describe('DELETE /retailer/pos/sales/:id', () => {
   it('401 anonymous; 403 without pos.sell; 403 when POS billing is off for the store', async () => {
     const id = await hold();
     expect((await app.inject({ method: 'DELETE', url: `/api/v1/retailer/pos/sales/${id}` })).statusCode).toBe(401);
-    expect((await discard(id, tokenWithoutSubRole(ownerId))).statusCode).toBe(403);
+    // The role is read from the account, not the token: a delivery agent has no counter permissions, whatever the
+    // token it holds says.
+    const courier = await makeAccount(storeId, 'delivery_agent');
+    expect((await discard(id, courier.token)).statusCode).toBe(403);
 
     const offStore = await makeStore({ posBillingEnabled: false });
     const off = await makeAccount(offStore, 'owner');
@@ -79,7 +79,8 @@ describe('DELETE /retailer/pos/sales/:id', () => {
   });
 
   it('discards a held bill (floor staff included) and moves nothing else', async () => {
-    const id = await hold();
+    // Floor staff discard the bills they parked themselves; another hand's bill is the manager's to discard.
+    const id = await hold(staffToken);
     const before = await db.query.variants.findFirst({ where: eq(variants.id, variantId) });
     expect(await heldIds()).toContain(id);
 

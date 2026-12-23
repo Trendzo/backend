@@ -10,7 +10,8 @@
  * invoice (the invoice check requires grandTotal = taxable + cgst + sgst + tcs exactly).
  */
 
-import { resolveGstRateBp } from './gst-rates.js';
+import { allocateProportional } from '@/shared/money/allocate.js';
+import { resolveGstRateBp, slabTestUnitPaise } from './gst-rates.js';
 
 export type PosPricingMode = 'tax_inclusive' | 'tax_exclusive';
 
@@ -19,7 +20,8 @@ export type PricingVariant = {
   variantId: string;
   listingId: string;
   unitMrpPaise: number; // variant.pricePaise
-  gstRateBp: number;
+  /** Category slug: with the HSN it decides the GST rate, which depends on the price charged (see pricePosSale). */
+  categorySlug: string | null;
   listingNameSnap: string;
   brandSnap: string | null;
   categorySnap: string | null;
@@ -36,6 +38,8 @@ export type PosLineRequest = {
 };
 
 export type PosPricedLine = PricingVariant & {
+  /** The rate that applies to this line, decided on the price charged after every discount. */
+  gstRateBp: number;
   qty: number;
   lineGrossPaise: number;
   lineDiscountPaise: number;
@@ -61,20 +65,6 @@ export type PosPricing = {
   roundOffPaise: number; // signed; payable - preRound
   payablePaise: number;
 };
-
-/**
- * Resolve the GST rate (basis points) for a line. Delegates to the authoritative GST table
- * (gst-rates.ts): an explicit HSN wins; otherwise the category slug drives it. Apparel & footwear
- * are price-slab on MRP (5% ≤ ₹2,500/piece, 18% above — GST 2.0, eff 22-Sep-2025); accessories are
- * flat by type.
- */
-export function gstRateBpForLine(
-  hsn: string | null,
-  unitMrpPaise: number,
-  categorySlug: string | null = null,
-): number {
-  return resolveGstRateBp({ hsn, categorySlug, unitMrpPaise });
-}
 
 /**
  * Place-of-supply rule for a counter sale: inter-state when the buyer's GSTIN state code (first
@@ -117,20 +107,27 @@ export function pricePosSale(input: {
   const netSubtotal = base.reduce((s, b) => s + b.netAfterLine, 0);
   const billDiscount = Math.min(Math.max(input.billDiscountPaise ?? 0, 0), netSubtotal);
 
-  // Allocate the bill-level discount proportionally to each line's net; last line takes the
-  // rounding remainder so allocations always sum to billDiscount exactly.
-  let billUsed = 0;
+  // The bill-level discount is shared across the lines by what each one costs (largest remainder: the shares add up
+  // to the discount exactly and no line is ever pushed below zero).
+  const billShares = allocateProportional(
+    billDiscount,
+    base.map((b) => b.netAfterLine),
+  );
   const lines: PosPricedLine[] = base.map((b, idx) => {
-    const isLast = idx === base.length - 1;
-    const share = netSubtotal === 0 ? 0 : b.netAfterLine / netSubtotal;
-    const billAlloc = isLast
-      ? billDiscount - billUsed
-      : Math.floor(billDiscount * share);
-    billUsed += billAlloc;
-
+    const billAlloc = billShares[idx]!;
     const lineNet = b.netAfterLine - billAlloc; // what this line actually contributes
-    // Composition dealers charge no GST → effective rate 0, the whole line is taxable value.
-    const rateBp = isComposition ? 0 : b.v.gstRateBp;
+    // The rate follows the price actually charged per piece. Composition dealers charge no GST (rate 0).
+    const rateBp = isComposition
+      ? 0
+      : resolveGstRateBp({
+          hsn: b.v.hsnSnap,
+          categorySlug: b.v.categorySlug,
+          unitMrpPaise: slabTestUnitPaise({
+            chargedPaise: lineNet,
+            qty: b.qty,
+            taxInclusive: mode === 'tax_inclusive',
+          }),
+        });
     let taxable: number;
     let gst: number;
     if (mode === 'tax_inclusive') {

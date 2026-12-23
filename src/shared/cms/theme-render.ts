@@ -13,7 +13,7 @@
  */
 
 import type { InferSelectModel } from 'drizzle-orm';
-import { cmsThemes } from '@/db/schema/index.js';
+import type { cmsThemes } from '@/db/schema/index.js';
 import { meetsMinVersion } from '@/shared/semver.js';
 import {
   THEME_REFRESH_AFTER_SECONDS,

@@ -8,7 +8,7 @@
  *
  *   - a money controller that is not compliant and not listed in KNOWN_GAPS fails this test;
  *   - a listed controller that becomes compliant MUST be removed from KNOWN_GAPS (the test
- *     fails until it is), so the list can only shrink. Its end state is empty (Phase 7).
+ *     fails until it is), so the list can only shrink. Its end state is empty (Phase 8).
  *
  * Static check, by design: it is cheap and runs with the unit suite. A controller is
  * compliant when it audits at least once and every audit is inside a transaction: either
@@ -38,18 +38,17 @@ const MONEY_CONTROLLERS = [
   'issues/issues',
   'money-approvals/money-approvals',
   'order-money-repair/order-money-repair',
+  // Phase 7: the cash desk (reimbursement, deposits, suspension) and gift-card issue.
+  'drivers/drivers',
+  'consumers/consumers',
 ];
 
-/** Not yet on `recordAudit(..., { tx })`. Value = the plan phase that rewrites it. */
-const KNOWN_GAPS: Record<string, string> = {
-  'wallet/wallet': 'Phase 7',
-  'loyalty/loyalty': 'Phase 7',
-  'payments/payments': 'Phase 4',
-  'invoicing/invoicing': 'Phase 5',
-  // The return / refund / held-item desks: their audit moves with the refund machinery (Phase 4).
-  'store-returns/store-returns': 'Phase 4',
-  'returns/returns': 'Phase 4',
-};
+/**
+ * Not yet on `recordAudit(..., { tx })`. Empty since Phase 8: the last entry (the impersonated-store return desk)
+ * moved onto the `inTx` join point of the shared return and held-item actions. A new money controller that skips
+ * the transactional audit fails this test instead of being added here.
+ */
+const KNOWN_GAPS: Record<string, string> = {};
 
 function compliant(name: string): boolean {
   const file = resolve(process.cwd(), 'src/modules/admin', `${name}.controller.ts`);

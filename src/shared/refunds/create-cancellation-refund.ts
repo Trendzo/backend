@@ -20,8 +20,9 @@
  *                                    tender leg — pure DB work that runs INSIDE the cancel
  *                                    transaction, so an order is never cancelled without the
  *                                    refund it owes, and a refund failure rolls the cancel back.
- *   `finishCancellationRefund`       after commit: settle the tender leg, claw back earned
- *                                    points, issue the credit note, tell the customer.
+ * Everything that follows — the tender leg's gateway call, the earned-points claw-back, the
+ * credit note, the customer notification — is queued as outbox jobs in that same transaction
+ * (refund-effects.ts), so it is neither lost nor run twice.
  */
 import { eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
@@ -30,7 +31,7 @@ import type { Tx } from '@/shared/db/executor.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { resolveTenderDestination } from '@/shared/refunds/resolve-destination.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
-import { settleRefundPostCommit, type RefundPostCommit } from '@/shared/refunds/create-refund.js';
+import { queueRefundEffects } from '@/shared/refunds/refund-effects.js';
 import {
   loadRefundBasis,
   requireSourcePayment,
@@ -38,16 +39,13 @@ import {
 } from '@/shared/refunds/refund-basis.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
-import { notifyConsumer } from '@/shared/notify-consumer.js';
+import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
 
 export type CancellationRefund = {
   refundId: string;
   totalRefundPaise: number;
   disbursementIds: string[];
-  /** What the post-commit stage needs, so it never re-reads a half-written tree. */
-  post: RefundPostCommit;
-  consumerId: string;
-  walletPortionPaise: number;
+  orderId: string;
 };
 
 export async function createRefundForCancellationTx(
@@ -82,7 +80,6 @@ export async function createRefundForCancellationTx(
   const refundId = newId(IdPrefix.Refund);
   const disbursementIds: string[] = [];
   let tenderDisbursementId: string | null = null;
-  let tenderDestination: 'original_tender' | 'manual_payout' | null = null;
 
   await tx.insert(refunds).values({
     id: refundId,
@@ -109,6 +106,8 @@ export async function createRefundForCancellationTx(
       consumerId: basis.consumerId,
       deltaPaise: walletPortion,
       kind: 'refund_credit',
+      actor: SYSTEM_ACTOR,
+      idempotencyKey: `refund:${refundId}:wallet`,
       refOrderId: basis.orderId,
       refRefundId: refundId,
       note: `Cancellation refund ${refundId}`,
@@ -141,7 +140,6 @@ export async function createRefundForCancellationTx(
     const did = newId(IdPrefix.RefundDisbursement);
     disbursementIds.push(did);
     tenderDisbursementId = did;
-    tenderDestination = destination;
     await tx.insert(refundDisbursements).values({
       id: did,
       refundId,
@@ -155,67 +153,31 @@ export async function createRefundForCancellationTx(
 
   await rollUpRefundStatus(tx, refundId);
 
-  return {
+  await queueRefundEffects(tx, {
     refundId,
-    totalRefundPaise: refundable,
-    disbursementIds,
-    consumerId: basis.consumerId,
-    walletPortionPaise: walletPortion,
-    post: {
-      refundId,
-      orderId: basis.orderId,
+    orderId: basis.orderId,
+    reason: input.reason,
+    tenderDisbursementId,
+    // Redeemed points are restored once per CANCELLED ORDER by the cancel transaction itself
+    // (`restoreRedeemedPointsOnCancel`), whether or not a refund exists — a COD order refunds
+    // nothing but still spent points. Counting them here too would credit them twice.
+    pointsRedeemedClawbackPaise: 0,
+    // Sizes the earned-points claw-back for an order that had already been delivered.
+    refundedLinesTotalPaise: lineRows.reduce((acc, ln) => acc + ln.refundedAmountPaise, 0),
+    notify: {
+      consumerId: basis.consumerId,
       totalRefundPaise: refundable,
-      disbursementIds,
-      tenderDisbursementId,
-      tenderPortionPaise: originalTenderPortion,
-      tenderDestination,
-      sourceGatewayRef: sourcePayment?.gatewayRef ?? null,
-      // Redeemed points are restored once per CANCELLED ORDER by the cancel transaction itself
-      // (`restoreRedeemedPointsOnCancel`), whether or not a refund exists — a COD order refunds
-      // nothing but still spent points. Counting them here too would credit them twice.
-      pointsRedeemedClawbackPaise: 0,
-      // Sizes the earned-points claw-back for an order that had already been delivered.
-      refundedLinesTotalPaise: lineRows.reduce((acc, ln) => acc + ln.refundedAmountPaise, 0),
-      reason: input.reason,
+      toWalletOnly: walletPortion === refundable,
     },
-  };
+  });
+
+  return { refundId, totalRefundPaise: refundable, disbursementIds, orderId: basis.orderId };
 }
 
-/** After the cancel transaction commits: settle the tender leg, loyalty claw-back, credit note, notify. */
-export async function finishCancellationRefund(
-  database: typeof Db,
-  refund: CancellationRefund,
-): Promise<void> {
-  await settleRefundPostCommit(database, refund.post);
-
-  await notifyConsumer({
-    consumerId: refund.consumerId,
-    kind: 'refund',
-    title: 'Refund initiated',
-    body: `₹${(refund.totalRefundPaise / 100).toFixed(2)} is on its way back to your ${refund.walletPortionPaise === refund.totalRefundPaise ? 'wallet' : 'original payment method'}.`,
-    deepLink: `/orders/${refund.post.orderId}`,
-    payload: {
-      orderId: refund.post.orderId,
-      refundId: refund.refundId,
-      totalRefundPaise: refund.totalRefundPaise,
-    },
-  }).catch(() => undefined);
-}
-
-/**
- * Standalone entry (admin repair, tests): create the refund in its own transaction, then finish it.
- * The cancel flow does NOT use this — it calls the two halves around its own transaction.
- */
+/** Standalone entry (admin repair, tests): create the refund in its own transaction. */
 export async function createRefundForCancellation(
   database: typeof Db,
   input: { orderId: string; reason: string; actor: { type: ActorType; id: string } },
 ): Promise<{ refundId: string; totalRefundPaise: number; disbursementIds: string[] } | null> {
-  const refund = await database.transaction((tx) => createRefundForCancellationTx(tx, input));
-  if (!refund) return null;
-  await finishCancellationRefund(database, refund);
-  return {
-    refundId: refund.refundId,
-    totalRefundPaise: refund.totalRefundPaise,
-    disbursementIds: refund.disbursementIds,
-  };
+  return database.transaction((tx) => createRefundForCancellationTx(tx, input));
 }

@@ -14,8 +14,19 @@ import type { Env } from './env.js';
 
 type Checked = Partial<Pick<
   Env,
-  'NODE_ENV' | 'RAZORPAY_KEY_ID' | 'RAZORPAY_KEY_SECRET' | 'RAZORPAY_WEBHOOK_SECRET' | 'OTP_PROVIDER'
+  | 'NODE_ENV'
+  | 'RAZORPAY_KEY_ID'
+  | 'RAZORPAY_KEY_SECRET'
+  | 'RAZORPAY_WEBHOOK_SECRET'
+  | 'OTP_PROVIDER'
+  | 'PLATFORM_LEGAL_NAME'
+  | 'PLATFORM_GSTIN'
+  | 'PLATFORM_ADDRESS'
+  | 'PLATFORM_STATE_CODE'
 >>;
+
+/** 2-digit state, 10-character PAN, entity number, 'Z', check character. */
+export const GSTIN_PATTERN = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 
 export function productionBootProblems(e: Checked): string[] {
   if (e.NODE_ENV !== 'production') return [];
@@ -26,6 +37,18 @@ export function productionBootProblems(e: Checked): string[] {
   need('RAZORPAY_KEY_ID', 'without it checkout cannot take card/UPI payments');
   need('RAZORPAY_KEY_SECRET', 'without it payments cannot be verified or refunded');
   need('RAZORPAY_WEBHOOK_SECRET', 'without it capture webhooks are rejected and paid orders never confirm');
+  for (const key of ['PLATFORM_LEGAL_NAME', 'PLATFORM_GSTIN', 'PLATFORM_ADDRESS', 'PLATFORM_STATE_CODE'] as const) {
+    if (!e[key]) problems.push(`${key} is required in production: ClosetX is the seller on its commission invoices`);
+  }
+  if (e.PLATFORM_GSTIN && !GSTIN_PATTERN.test(e.PLATFORM_GSTIN)) {
+    problems.push('PLATFORM_GSTIN is not a valid GSTIN (15 characters)');
+  }
+  if (e.PLATFORM_GSTIN && e.PLATFORM_STATE_CODE && GSTIN_PATTERN.test(e.PLATFORM_GSTIN)) {
+    // Stores carry the two-digit GST state code; the first two characters of a GSTIN are the same code.
+    if (e.PLATFORM_STATE_CODE !== e.PLATFORM_GSTIN.slice(0, 2)) {
+      problems.push('PLATFORM_STATE_CODE must be the two-digit state code at the start of PLATFORM_GSTIN');
+    }
+  }
   if (e.OTP_PROVIDER === 'fake') problems.push("OTP_PROVIDER='fake' is for tests and cannot run in production");
   return problems;
 }

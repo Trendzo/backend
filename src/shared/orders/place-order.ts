@@ -20,23 +20,22 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
-  consumerWallets,
   orderGroups,
   orderItems,
   orders,
   payments,
-  promotionConsumerUsage,
   promotionRedemptions,
   promotions,
   variants,
-  walletTransactions,
 } from '@/db/schema/index.js';
+import type { DbOrTx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { resolveGstRateBp } from '@/shared/pos/gst-rates.js';
 import type { PricingBreakdown } from '@/shared/discounts/types.js';
 import {
   bumpPromotionCounter,
   bumpVoucherCodeCounter,
+  claimConsumerUse,
 } from '@/modules/admin/promotions/redemption-counter.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import type { PreAllocatedShare } from '@/shared/orders/compute-quote.js';
@@ -45,7 +44,8 @@ import {
   buildOrderSnapshot,
 } from '@/shared/snapshots/order-snapshot.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
-import { ensureWallet } from '@/shared/wallet/ensure-wallet.js';
+import { consumerActor } from '@/shared/ledger/actor.js';
+import { applyWalletDelta, flushWalletLedger, type WalletMovement } from '@/shared/wallet/apply-delta.js';
 import { getGateway } from '@/shared/payments/gateway.js';
 import { mintGatewayCheckout, type GatewayCheckoutBlock } from '@/shared/payments/checkout-order.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
@@ -72,6 +72,8 @@ export type PlaceOrderInput = {
   /** Apply wallet balance as a partial tender alongside `paymentMethod`. Wallet-only
    *  (`paymentMethod === 'wallet'`) always applies and must fully cover the total. */
   applyWallet?: boolean | undefined;
+  /** The buyer's GSTIN for a business invoice. */
+  buyerGstin?: string | undefined;
   /** Idempotency key — duplicate requests return the existing order. */
   idempotencyKey: string;
   /** Who initiated this placement (admin user id for the test surface). */
@@ -121,14 +123,30 @@ export type PlaceOrderResult = {
   payment?: GatewayCheckoutBlock;
 };
 
+/**
+ * The order already placed under `key` — but only ever the CALLER's. The key is globally unique, so
+ * a key that belongs to someone else must not replay THEIR order (their totals, their address) back
+ * to a different customer; it is a conflict the client resolves by choosing a new key.
+ */
+export async function findOrderByIdempotencyKey(
+  database: DbOrTx,
+  key: string,
+  consumerId: string,
+): Promise<typeof orders.$inferSelect | null> {
+  const row = await database.query.orders.findFirst({ where: eq(orders.idempotencyKey, key) });
+  if (!row) return null;
+  if (row.consumerId !== consumerId) {
+    throw new AppError(409, ErrorCode.IdempotencyConflict, 'This idempotency key is already in use');
+  }
+  return row;
+}
+
 export async function placeOrder(
   database: typeof Db,
   input: PlaceOrderInput,
 ): Promise<PlaceOrderResult> {
   // ── Idempotency check (outside the transaction; only short-circuit on success) ──
-  const existing = await database.query.orders.findFirst({
-    where: eq(orders.idempotencyKey, input.idempotencyKey),
-  });
+  const existing = await findOrderByIdempotencyKey(database, input.idempotencyKey, input.consumerId);
   if (existing) {
     // Re-load the breakdown from the snapshot columns so callers always see a consistent shape.
     return {
@@ -240,9 +258,7 @@ export async function placeOrder(
     const code = (err as { code?: string; cause?: { code?: string } })?.code
       ?? (err as { cause?: { code?: string } })?.cause?.code;
     if (code === '23505') {
-      const winner = await database.query.orders.findFirst({
-        where: eq(orders.idempotencyKey, input.idempotencyKey),
-      });
+      const winner = await findOrderByIdempotencyKey(database, input.idempotencyKey, input.consumerId);
       // A row under this exact (unique) key means a concurrent placement won — replay it.
       if (winner) {
         return {
@@ -325,58 +341,41 @@ export async function placeOrder(
     }
 
     // ── Wallet tender debit (partial or full) ──
-    // Balance update only here; the ledger row is written after the order row
-    // exists (walletTransactions.refOrderId FKs orders.id). The version CAS +
-    // the unique (walletId, walletVersionAfter) index serialize concurrent debits.
+    // One choke-point moves the balance under the wallet row lock (so two checkouts cannot both spend
+    // the same money). The ledger row is written once the order row exists (`refOrderId` FKs orders.id).
+    const orderId = newId(IdPrefix.Order);
     let walletAppliedPaise = 0;
-    let walletLedger:
-      | { walletId: string; balanceAfterPaise: number; versionAfter: number }
-      | null = null;
+    let walletMovement: WalletMovement | null = null;
     const wantsWallet = input.applyWallet === true || input.paymentMethod === 'wallet';
     if (wantsWallet) {
-      const walletId = await ensureWallet(tx, consumer.id);
-      let settled = false;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const wallet = await tx.query.consumerWallets.findFirst({
-          where: eq(consumerWallets.id, walletId),
-        });
-        if (!wallet) throw new AppError(500, ErrorCode.InternalError, 'Wallet vanished');
-        const applied = resolveWalletApplyPaise({
-          paymentMethod: input.paymentMethod,
-          applyWallet: input.applyWallet,
-          balancePaise: wallet.balancePaise,
-          totalPaise: breakdown.totalPaise,
-        });
-        // Wallet-only must fully cover the order; partial-apply tolerates a shortfall
-        // (the remainder is charged to the gateway tender).
-        if (input.paymentMethod === 'wallet' && applied < breakdown.totalPaise) {
-          throw new AppError(
-            409,
-            ErrorCode.InsufficientWalletBalance,
-            'Insufficient wallet balance to cover the order',
-          );
-        }
-        if (applied === 0) {
-          settled = true;
-          break;
-        }
-        const newBalance = wallet.balancePaise - applied;
-        const newVersion = wallet.version + 1;
-        const [updated] = await tx
-          .update(consumerWallets)
-          .set({ balancePaise: newBalance, version: newVersion, updatedAt: new Date() })
-          .where(and(eq(consumerWallets.id, walletId), eq(consumerWallets.version, wallet.version)))
-          .returning();
-        if (updated) {
-          walletAppliedPaise = applied;
-          walletLedger = { walletId, balanceAfterPaise: newBalance, versionAfter: newVersion };
-          settled = true;
-          break;
-        }
-      }
-      if (!settled) {
-        throw new AppError(503, ErrorCode.InternalError, 'Wallet CAS retries exhausted');
-      }
+      walletMovement = await applyWalletDelta(tx, {
+        consumerId: consumer.id,
+        kind: 'debit',
+        actor: consumerActor(consumer.id),
+        idempotencyKey: `order:${orderId}:debit`,
+        refOrderId: orderId,
+        note: 'Debit at order placement',
+        deferLedger: true,
+        deltaPaise: (balancePaise) => {
+          const applied = resolveWalletApplyPaise({
+            paymentMethod: input.paymentMethod,
+            applyWallet: input.applyWallet,
+            balancePaise,
+            totalPaise: breakdown.totalPaise,
+          });
+          // Wallet-only must fully cover the order; partial-apply tolerates a shortfall
+          // (the remainder is charged to the gateway tender).
+          if (input.paymentMethod === 'wallet' && applied < breakdown.totalPaise) {
+            throw new AppError(
+              409,
+              ErrorCode.InsufficientWalletBalance,
+              'Insufficient wallet balance to cover the order',
+            );
+          }
+          return -applied;
+        },
+      });
+      walletAppliedPaise = walletMovement ? -walletMovement.appliedPaise : 0;
     }
 
     // Order group + order. A multi-store cart split passes existingGroupId (the
@@ -399,7 +398,6 @@ export async function placeOrder(
       });
     }
 
-    const orderId = newId(IdPrefix.Order);
     const snap = buildOrderSnapshot({
       consumer: snapshotConsumer,
       address: address ?? null,
@@ -450,6 +448,8 @@ export async function placeOrder(
       itemsSubtotalPaise: breakdown.lineSubtotalPaise,
       retailerPromoPaise: breakdown.retailerPromoDiscountPaise,
       retailerFundedDiscountPaise: breakdown.retailerFundedDiscountPaise,
+      couponGstMode: breakdown.couponGstMode,
+      gstTopUpPaise: breakdown.gstTopUpPaise,
       platformPromoPaise: breakdown.platformPromoDiscountPaise,
       couponPaise: breakdown.couponDiscountPaise,
       pointsRedeemedPaise: breakdown.loyaltyDiscountPaise,
@@ -464,22 +464,12 @@ export async function placeOrder(
       handlingFeePaise: breakdown.handlingFeePaise,
       convenienceFeePaise: breakdown.convenienceFeePaise,
       grandTotalPaise: breakdown.totalPaise,
+      buyerGstin: input.buyerGstin ?? null,
       idempotencyKey: input.idempotencyKey,
     });
 
     // Wallet ledger row — written now that the order row exists (refOrderId FK).
-    if (walletLedger) {
-      await tx.insert(walletTransactions).values({
-        id: newId(IdPrefix.WalletTx),
-        walletId: walletLedger.walletId,
-        kind: 'debit',
-        amountPaise: -walletAppliedPaise,
-        balanceAfterPaise: walletLedger.balanceAfterPaise,
-        walletVersionAfter: walletLedger.versionAfter,
-        refOrderId: orderId,
-        note: 'Debit at order placement',
-      });
-    }
+    if (walletMovement) await flushWalletLedger(tx, walletMovement);
 
     // Order items.
     for (const it of input.items) {
@@ -522,6 +512,8 @@ export async function placeOrder(
           unitMrpPaise: v.pricePaise,
         }),
         gstAllocPaise: allocs.gst,
+        retailerFundedAllocPaise: allocs.retailerFunded,
+        gstTopUpAllocPaise: allocs.gstTopUp,
         netLinePaise: netLine,
       });
     }
@@ -600,22 +592,11 @@ export async function placeOrder(
         voucherCodeId: applied.voucherCodeId ?? null,
         amountAppliedPaise: applied.amountPaise,
       });
-      // Per-consumer usage upsert.
-      await tx
-        .insert(promotionConsumerUsage)
-        .values({
-          promotionId: applied.promotionId,
-          consumerId: consumer.id,
-          useCount: 1,
-          lastUsedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: [promotionConsumerUsage.promotionId, promotionConsumerUsage.consumerId],
-          set: {
-            useCount: sql`${promotionConsumerUsage.useCount} + 1`,
-            lastUsedAt: new Date(),
-          },
-        });
+      // Per-consumer usage: counted under the limit in one statement, so a once-per-customer coupon
+      // cannot be used twice by two orders placed at the same moment.
+      if (!(await claimConsumerUse(tx as unknown as typeof Db, applied.promotionId, consumer.id))) {
+        throw new AppError(409, ErrorCode.CouponExhausted, 'You have already used this coupon the most times it allows');
+      }
     }
 
     // Loyalty redemption (if any) — debit points via the CAS-guarded balance row.
@@ -629,6 +610,8 @@ export async function placeOrder(
         consumerId: consumer.id,
         points: -breakdown.loyaltyRedeemedPoints,
         kind: 'redeem',
+        actor: consumerActor(consumer.id),
+        idempotencyKey: `order:${orderId}:redeem`,
         refOrderId: orderId,
         note: 'Redeemed at order placement',
       });
@@ -735,6 +718,10 @@ function pricingFromOrderRow(o: typeof orders.$inferSelect): PricingBreakdown {
     shippingSubsidyPaise: 0,
     postPromoSubtotalPaise:
       o.itemsSubtotalPaise - o.retailerPromoPaise - o.platformPromoPaise,
+    supplyValuePaise: Math.max(0, o.itemsSubtotalPaise - o.retailerFundedDiscountPaise),
+    gstTopUpPaise: o.gstTopUpPaise,
+    couponGstMode: o.couponGstMode,
+    lines: new Map(),
     taxBasePaise:
       o.itemsSubtotalPaise -
       o.retailerPromoPaise -

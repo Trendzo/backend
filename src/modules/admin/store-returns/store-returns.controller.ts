@@ -103,14 +103,18 @@ export async function openCounter(input: {
     items: input.body.items,
     counterReturn: true,
     actor: { type: 'admin', id: input.auth.sub },
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: 'return.open_counter',
-    resourceKind: 'order',
-    resourceId: input.orderId,
-    impersonatedStoreId: input.storeId,
-    requestId: input.requestId,
+    inTx: (tx) =>
+      recordAudit(
+        {
+          actor: input.auth,
+          action: 'return.open_counter',
+          resourceKind: 'order',
+          resourceId: input.orderId,
+          impersonatedStoreId: input.storeId,
+          requestId: input.requestId,
+        },
+        { tx },
+      ),
   });
   await notifyOwners(input.storeId, {
     title: 'Admin opened a counter return',
@@ -133,15 +137,19 @@ export async function verifyReturnHandler(input: {
     rejectPhotos: input.body.rejectPhotos,
     actor: { type: 'admin', id: input.auth.sub },
     expectedStoreId: input.storeId,
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: `return.${input.body.decision}`,
-    resourceKind: 'return',
-    resourceId: input.returnId,
-    impersonatedStoreId: input.storeId,
-    note: input.body.reasonNote ?? null,
-    requestId: input.requestId,
+    inTx: (tx) =>
+      recordAudit(
+        {
+          actor: input.auth,
+          action: `return.${input.body.decision}`,
+          resourceKind: 'return',
+          resourceId: input.returnId,
+          impersonatedStoreId: input.storeId,
+          note: input.body.reasonNote ?? null,
+          requestId: input.requestId,
+        },
+        { tx },
+      ),
   });
   await notifyOwners(input.storeId, {
     title: `Admin ${input.body.decision} a return`,
@@ -177,15 +185,21 @@ export async function collectAtCounter(input: {
     input.id,
     { type: 'admin', id: input.auth.sub },
     input.storeId,
+    {
+      inTx: (tx) =>
+        recordAudit(
+          {
+            actor: input.auth,
+            action: 'held_item.collect',
+            resourceKind: 'held_item',
+            resourceId: input.id,
+            impersonatedStoreId: input.storeId,
+            requestId: input.requestId,
+          },
+          { tx },
+        ),
+    },
   );
-  await recordAudit({
-    actor: input.auth,
-    action: 'held_item.collect',
-    resourceKind: 'held_item',
-    resourceId: input.id,
-    impersonatedStoreId: input.storeId,
-    requestId: input.requestId,
-  });
   return ok(r);
 }
 
@@ -200,15 +214,21 @@ export async function redeliver(input: {
     input.id,
     { type: 'admin', id: input.auth.sub },
     input.storeId,
+    {
+      inTx: (tx) =>
+        recordAudit(
+          {
+            actor: input.auth,
+            action: 'held_item.redeliver',
+            resourceKind: 'held_item',
+            resourceId: input.id,
+            impersonatedStoreId: input.storeId,
+            requestId: input.requestId,
+          },
+          { tx },
+        ),
+    },
   );
-  await recordAudit({
-    actor: input.auth,
-    action: 'held_item.redeliver',
-    resourceKind: 'held_item',
-    resourceId: input.id,
-    impersonatedStoreId: input.storeId,
-    requestId: input.requestId,
-  });
   return ok(r);
 }
 
@@ -224,16 +244,20 @@ export async function recordDisposition(input: {
     disposition: input.body.disposition,
     reason: input.body.note ?? '',
     actor: { type: 'admin', id: input.auth.sub },
-  });
-  await recordAudit({
-    actor: input.auth,
-    action: 'held_item.dispose',
-    resourceKind: 'held_item',
-    resourceId: input.id,
-    after: { disposition: input.body.disposition },
-    impersonatedStoreId: input.storeId,
-    note: input.body.note ?? null,
-    requestId: input.requestId,
+    inTx: (tx) =>
+      recordAudit(
+        {
+          actor: input.auth,
+          action: 'held_item.dispose',
+          resourceKind: 'held_item',
+          resourceId: input.id,
+          after: { disposition: input.body.disposition },
+          impersonatedStoreId: input.storeId,
+          note: input.body.note ?? null,
+          requestId: input.requestId,
+        },
+        { tx },
+      ),
   });
   return ok(r);
 }

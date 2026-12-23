@@ -2,6 +2,8 @@ import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
 import * as ctrl from './payments.controller.js';
+import * as orphans from './orphans.controller.js';
+import { ListOrphansQuery, ResolveOrphanBody } from './orphans.validators.js';
 import {
   ContactConsumerBody,
   DiscrepancyParams,
@@ -107,6 +109,26 @@ const adminPaymentsRoutes: FastifyPluginAsyncZod = async (app) => {
         body: req.body,
         requestId: req.id,
       }),
+  );
+
+  // Captured payments no order could accept — see orphans.controller.ts.
+  app.get(
+    '/payment-orphans',
+    { preHandler: requirePermission('refunds.view'), schema: { querystring: ListOrphansQuery } },
+    async (req) => orphans.listOrphans(req.query),
+  );
+
+  app.post(
+    '/payment-orphans/:id/retry-refund',
+    { preHandler: requirePermission('refunds.force'), schema: { params: IdParam } },
+    async (req) => orphans.retryOrphanRefund({ id: req.params.id, auth: getAuth(req), requestId: req.id }),
+  );
+
+  app.post(
+    '/payment-orphans/:id/resolve',
+    { preHandler: requirePermission('refunds.force'), schema: { params: IdParam, body: ResolveOrphanBody } },
+    async (req) =>
+      orphans.resolveOrphan({ id: req.params.id, auth: getAuth(req), body: req.body, requestId: req.id }),
   );
 };
 

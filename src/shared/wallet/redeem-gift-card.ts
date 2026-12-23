@@ -5,14 +5,15 @@
  * spent like any wallet balance at checkout — gift cards are never a direct tender.
  *
  * Single transaction: claim the card (CAS on balance, so a double-redeem can't
- * double-credit) then credit the wallet (CAS on version, mirroring refund credit).
+ * double-credit) then credit the wallet through the one wallet choke-point.
  */
 import { and, eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
-import { consumerWallets, giftCards, walletTransactions } from '@/db/schema/index.js';
+import { giftCards } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
-import { ensureWallet } from './ensure-wallet.js';
+import { consumerActor } from '@/shared/ledger/actor.js';
+import { istDate } from '@/shared/time/ist.js';
+import { applyWalletDelta } from './apply-delta.js';
 
 export type RedeemGiftCardResult = {
   giftCardId: string;
@@ -37,8 +38,9 @@ export async function redeemGiftCard(
       throw new AppError(404, ErrorCode.GiftCardInvalid, 'Gift card not found');
     }
 
-    // expiresOn is a DATE ('YYYY-MM-DD'); ISO date strings compare lexicographically.
-    const today = new Date().toISOString().slice(0, 10);
+    // expiresOn is a calendar DATE ('YYYY-MM-DD'), so "today" is the shop's calendar day (IST), not UTC's:
+    // between 00:00 and 05:30 IST the UTC date is still yesterday and a card valid today would look expired.
+    const today = istDate(new Date());
     if (card.expiresOn < today) {
       throw new AppError(409, ErrorCode.GiftCardExpired, 'Gift card has expired');
     }
@@ -60,35 +62,16 @@ export async function redeemGiftCard(
       throw new AppError(409, ErrorCode.GiftCardAlreadyRedeemed, 'Gift card already redeemed');
     }
 
-    // Credit the wallet (CAS on version; unique (walletId, walletVersionAfter) index
-    // serializes concurrent writes). Mirrors the refund-credit pattern.
-    const walletId = await ensureWallet(tx, input.consumerId);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const wallet = await tx.query.consumerWallets.findFirst({
-        where: eq(consumerWallets.id, walletId),
-      });
-      if (!wallet) throw new AppError(500, ErrorCode.InternalError, 'Wallet vanished');
-      const newBalance = wallet.balancePaise + creditedPaise;
-      const newVersion = wallet.version + 1;
-      const [updated] = await tx
-        .update(consumerWallets)
-        .set({ balancePaise: newBalance, version: newVersion, updatedAt: new Date() })
-        .where(and(eq(consumerWallets.id, walletId), eq(consumerWallets.version, wallet.version)))
-        .returning();
-      if (updated) {
-        await tx.insert(walletTransactions).values({
-          id: newId(IdPrefix.WalletTx),
-          walletId,
-          kind: 'gift_card_credit',
-          amountPaise: creditedPaise,
-          balanceAfterPaise: newBalance,
-          walletVersionAfter: newVersion,
-          refGiftCardId: card.id,
-          note: `Gift card ${card.code} redeemed`,
-        });
-        return { giftCardId: card.id, creditedPaise, walletBalancePaise: newBalance };
-      }
-    }
-    throw new AppError(503, ErrorCode.InternalError, 'Wallet CAS retries exhausted');
+    // The key is the card's, so a replay can never credit a second time even past the claim above.
+    const movement = await applyWalletDelta(tx, {
+      consumerId: input.consumerId,
+      deltaPaise: creditedPaise,
+      kind: 'gift_card_credit',
+      actor: consumerActor(input.consumerId),
+      idempotencyKey: `giftcard:${card.id}:redeem`,
+      refGiftCardId: card.id,
+      note: `Gift card ${card.code} redeemed`,
+    });
+    return { giftCardId: card.id, creditedPaise, walletBalancePaise: movement!.balanceAfterPaise };
   });
 }

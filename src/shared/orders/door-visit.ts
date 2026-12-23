@@ -640,8 +640,10 @@ export async function processDoorWindowSweep(database: typeof Db): Promise<numbe
       // which records the assigned driver's earnings — the sweep previously paid nothing.
       await closeDoor(database, o.id, { type: 'system', id: 'system' }, { trigger: 'system_sweep' });
       closed++;
-    } catch {
-      // best-effort; leave for the next sweep / manual handling
+    } catch (err) {
+      // One order that will not close must not stop the others; it is retried on the next sweep, and the
+      // failure is on record in the logs rather than dropped.
+      console.error(`[door-sweep] could not close order ${o.id}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   return closed;

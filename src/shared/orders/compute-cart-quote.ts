@@ -21,6 +21,7 @@ import { compute } from '@/shared/discounts/compute.js';
 import { eligibleLines } from '@/shared/discounts/eligibility.js';
 import type { AppliedTo, ClubbingDefaultValue } from '@/shared/promotions/schemas.js';
 import type { Cart, CartLine, ClubbingRule } from '@/shared/discounts/types.js';
+import { allocateProportional } from '@/shared/money/allocate.js';
 import {
   computeQuote,
   resolveExplicitPromotions,
@@ -129,7 +130,6 @@ export async function computeCartQuote(
     ...(input.couponCode !== undefined && { couponCode: input.couponCode }),
     ...(input.voucherCode !== undefined && { voucherCode: input.voucherCode }),
     storeIdsInCart: storeIds,
-    consumerLoyaltyBalance,
   });
 
   const clubbingRows = await database.query.clubbingMatrixEntries.findMany();
@@ -184,15 +184,11 @@ export async function computeCartQuote(
   const eligStores = storeIds.filter((s) => (eligSubtotalByStore.get(s) ?? 0) > 0);
   const totalEligW = eligStores.reduce((sum, s) => sum + eligSubtotalByStore.get(s)!, 0);
   if (cartCouponPaise > 0 && totalEligW > 0) {
-    let used = 0;
-    eligStores.forEach((s, j) => {
-      const share =
-        j === eligStores.length - 1
-          ? cartCouponPaise - used
-          : Math.floor((cartCouponPaise * eligSubtotalByStore.get(s)!) / totalEligW);
-      couponByStore.set(s, share);
-      used += share;
-    });
+    const shares = allocateProportional(
+      cartCouponPaise,
+      eligStores.map((s) => eligSubtotalByStore.get(s)!),
+    );
+    eligStores.forEach((s, j) => couponByStore.set(s, shares[j]!));
   }
 
   // ── Points split — proportional to postPromo, whole points, headroom waterfall ──

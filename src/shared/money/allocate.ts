@@ -65,6 +65,16 @@ export function allocateProportional(total: number, weights: readonly number[]):
 }
 
 /**
+ * The part of a line's `total` that `qty` of its `lineQty` units account for, given the units and the amount already
+ * taken back by earlier returns. Each unit is worth its pro rata share, rounded; the unit that completes the line takes
+ * whatever is left, so any number of partial returns add up to the line exactly (3 x 66.67 on 200.00 is 67+67+66, not 201).
+ */
+export function proRataShare(total: number, lineQty: number, qty: number, doneQty: number, doneAmount: number): number {
+  if (doneQty + qty >= lineQty) return total - doneAmount;
+  return Math.min(total - doneAmount, Math.round((total * qty) / lineQty));
+}
+
+/**
  * Round paise to the nearest whole rupee (100 paise); halves round away from zero, so a
  * credit note rounds by the same rule as the invoice it reverses. The caller derives the
  * round-off line as `rounded - original`.

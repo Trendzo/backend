@@ -1,6 +1,7 @@
 /**
  * Consumer referrals. `GET /me` returns the consumer's own code + share link + stats;
- * `POST /redeem` redeems a friend's code (instant loyalty-point bonus for both sides).
+
+ * `POST /redeem` links a friend's code; both sides get their loyalty points when the new customer's first order closes.
  */
 import { eq } from 'drizzle-orm';
 import type { z } from 'zod';
@@ -9,6 +10,7 @@ import { consumers, referrals } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
+import { ensureReferralCode } from '@/shared/referrals/code.js';
 import { redeemReferral } from '@/shared/referrals/redeem-referral.js';
 import type { RedeemBody } from './referrals.validators.js';
 
@@ -24,24 +26,28 @@ export async function getMine(input: { auth: Auth }) {
   // People I referred.
   const referredRows = await db.query.referrals.findMany({
     where: eq(referrals.referrerConsumerId, input.auth.sub),
-    columns: { referrerPoints: true },
+    columns: { referrerPoints: true, status: true },
   });
   const referredCount = referredRows.length;
+  const pendingCount = referredRows.filter((r) => r.status === 'pending').length;
   const pointsEarned = referredRows.reduce((s, r) => s + r.referrerPoints, 0);
 
   // Whether I've redeemed someone's code.
   const myRedemption = await db.query.referrals.findFirst({
     where: eq(referrals.refereeConsumerId, input.auth.sub),
-    columns: { refereePoints: true },
+    columns: { refereePoints: true, status: true },
   });
 
-  const code = me.referralCode;
+  // Accounts made before codes were random, or by a seed, have none yet.
+  const code = me.referralCode ?? (await ensureReferralCode(db, input.auth.sub));
   return ok({
     code,
     shareLink: code ? `https://closetx.app/invite/${code}` : null,
     referredCount,
+    pendingCount,
     pointsEarned,
     redeemed: Boolean(myRedemption),
+    redemptionStatus: myRedemption?.status ?? null,
     refereePointsEarned: myRedemption?.refereePoints ?? 0,
   });
 }

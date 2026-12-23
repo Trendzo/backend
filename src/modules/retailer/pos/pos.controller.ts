@@ -1,4 +1,11 @@
 import { documentPdfUrl } from '@/shared/invoicing/document-url.js';
+import { recordAudit } from '@/shared/audit.js';
+import { escapeLike } from '@/shared/db/like.js';
+import { sum } from '@/shared/db/sum.js';
+import { SCAN_TICKET_TTL_SECONDS, signScanTicket } from '@/shared/pos/scan-ticket.js';
+import { isAllowed } from '@/shared/permissions.js';
+import { closeDay, reopenDay, sessionCash } from '@/shared/pos/day-session.js';
+import { istDate, istDayRange } from '@/shared/time/ist.js';
 import { and, desc, eq, gte, ilike, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -6,6 +13,7 @@ import {
   invoices,
   posDaySessions,
   posPayments,
+  posReturnLines,
   posSaleItems,
   posSales,
   productListings,
@@ -21,7 +29,8 @@ import {
   createPosExchange,
   createPosReturn,
   holdPosSale,
-  loadReturnedQtyByItem,
+  loadReturnedByItem,
+  quotePosReturn,
   quotePosSale,
   voidPosSale,
 } from '@/shared/pos/create-pos-sale.js';
@@ -42,6 +51,7 @@ import type {
   DayCloseBody,
   DayCurrentQuery,
   DayOpenBody,
+  DayReopenBody,
   ExchangeSaleBody,
   HoldSaleBody,
   ListSalesQuery,
@@ -51,6 +61,7 @@ import type {
   QuoteBody,
   ReceiptQuery,
   ResolveScanQuery,
+  ReturnQuoteBody,
   ReturnSaleBody,
   ScanBody,
   SummaryQuery,
@@ -65,6 +76,15 @@ async function getStoreId(retailerId: string): Promise<string> {
   });
   if (!retailer?.storeId) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
   return retailer.storeId;
+}
+
+/** Whether the caller is a manager at the till (may refund by another method and out of an empty drawer). Read from the DB, not the token. */
+async function isManager(retailerId: string): Promise<boolean> {
+  const account = await db.query.retailerAccounts.findFirst({
+    where: eq(retailerAccounts.id, retailerId),
+    columns: { subRole: true },
+  });
+  return account?.subRole ? isAllowed('retailer', account.subRole, 'pos.manage') : false;
 }
 
 // ───────────────────────── lookup (scan/search) ─────────────────────────
@@ -91,7 +111,7 @@ export async function lookup(input: { auth: Auth; query: z.infer<typeof LookupQu
     where: and(
       eq(productListings.storeId, storeId),
       eq(productListings.status, 'active'),
-      ilike(productListings.name, `%${q}%`),
+      ilike(productListings.name, `%${escapeLike(q)}%`),
     ),
     with: { variants: true, brand: true },
     limit: 20,
@@ -175,6 +195,11 @@ export async function resolveScan(input: { auth: Auth; query: z.infer<typeof Res
   const row = await resolveVariantRow(storeId, input.query.code);
   if (!row) throw new AppError(404, ErrorCode.NotFound, 'No product for that code');
   return ok({ row });
+}
+
+/** A 60-second ticket that opens the register's scan stream (see shared/pos/scan-ticket.ts). */
+export async function scanStreamTicket(input: { auth: Auth }) {
+  return ok({ ticket: signScanTicket(input.auth.sub), expiresInSeconds: SCAN_TICKET_TTL_SECONDS });
 }
 
 export async function listRegisters(input: { auth: Auth }) {
@@ -277,8 +302,14 @@ export async function returnSale(input: { auth: Auth; id: string; body: z.infer<
     reason: input.body.reason,
     lines: input.body.lines,
     refundTenders: input.body.refundTenders,
+    canOverride: await isManager(input.auth.sub),
   });
   return ok(result);
+}
+
+export async function quoteReturn(input: { auth: Auth; id: string; body: z.infer<typeof ReturnQuoteBody> }) {
+  const storeId = await getStoreId(input.auth.sub);
+  return ok(await quotePosReturn(db, { storeId, originalSaleId: input.id, lines: input.body.lines }));
 }
 
 export async function exchangeSale(input: { auth: Auth; id: string; body: z.infer<typeof ExchangeSaleBody> }) {
@@ -294,6 +325,7 @@ export async function exchangeSale(input: { auth: Auth; id: string; body: z.infe
     collectTenders: input.body.collectTenders,
     refundTenders: input.body.refundTenders,
     pricingMode: input.body.pricingMode,
+    canOverride: await isManager(input.auth.sub),
   });
   return ok(result);
 }
@@ -315,7 +347,7 @@ export async function listSales(input: { auth: Auth; query: z.infer<typeof ListS
     const inv = await db
       .select({ posSaleId: invoices.posSaleId })
       .from(invoices)
-      .where(and(eq(invoices.storeId, storeId), ilike(invoices.invoiceNumber, `%${query.q}%`)));
+      .where(and(eq(invoices.storeId, storeId), ilike(invoices.invoiceNumber, `%${escapeLike(query.q)}%`)));
     saleIdsFromInvoice = inv.map((r) => r.posSaleId).filter((x): x is string => Boolean(x));
     if (saleIdsFromInvoice.length === 0) return ok({ rows: [], total: 0 });
     filters.push(inArray(posSales.id, saleIdsFromInvoice));
@@ -353,7 +385,7 @@ export async function getSale(input: { auth: Auth; id: string }) {
   if (!sale) throw new AppError(404, ErrorCode.NotFound, 'Sale not found');
   // Per original line: how much has already come back through completed returns / exchanges, so
   // the app can cap the return qty picker (the server enforces it regardless, 409).
-  const returned = await loadReturnedQtyByItem(
+  const returned = await loadReturnedByItem(
     db,
     sale.items.map((i) => i.id),
   );
@@ -364,7 +396,7 @@ export async function getSale(input: { auth: Auth; id: string }) {
       ? { id: invoice.id, invoiceNumber: invoice.invoiceNumber, pdfUrl: await documentPdfUrl(invoice) }
       : null,
     items: sale.items.map((i) => {
-      const returnedQty = returned.get(i.id) ?? 0;
+      const returnedQty = returned.get(i.id)?.qty ?? 0;
       return { ...i, returnedQty, returnableQty: Math.max(0, i.qty - returnedQty) };
     }),
   });
@@ -397,9 +429,10 @@ export async function listHeld(input: { auth: Auth }) {
  */
 export async function discardHeld(input: { auth: Auth; id: string }) {
   const storeId = await getStoreId(input.auth.sub);
+  const manager = await isManager(input.auth.sub);
   return await db.transaction(async (tx) => {
     const [sale] = await tx
-      .select({ id: posSales.id, status: posSales.status })
+      .select({ id: posSales.id, status: posSales.status, cashierAccountId: posSales.cashierAccountId })
       .from(posSales)
       .where(and(eq(posSales.id, input.id), eq(posSales.storeId, storeId)))
       .for('update');
@@ -411,8 +444,22 @@ export async function discardHeld(input: { auth: Auth; id: string }) {
         `Only a held bill can be discarded (this sale is ${sale.status})`,
       );
     }
+    // A parked bill is its cashier's: another till hand may not bin it, a manager may.
+    if (sale.cashierAccountId !== input.auth.sub && !manager) {
+      throw AppError.forbidden('Only the cashier who parked this bill, or a manager, can discard it');
+    }
     await tx.delete(posSaleItems).where(eq(posSaleItems.saleId, sale.id));
     await tx.delete(posSales).where(eq(posSales.id, sale.id));
+    await recordAudit(
+      {
+        actor: { kind: 'retailer', sub: input.auth.sub },
+        action: 'pos.held.discard',
+        resourceKind: 'pos_sale',
+        resourceId: sale.id,
+        after: { parkedBy: sale.cashierAccountId },
+      },
+      { tx },
+    );
     return ok({ id: sale.id, discarded: true });
   });
 }
@@ -421,7 +468,7 @@ export async function listCustomers(input: { auth: Auth; query: z.infer<typeof C
   const storeId = await getStoreId(input.auth.sub);
   const rows = await db.query.posCustomers.findMany({
     where: (c, { and: a, eq: e, ilike: il }) =>
-      a(e(c.storeId, storeId), il(c.phone, `%${input.query.phone}%`)),
+      a(e(c.storeId, storeId), il(c.phone, `%${escapeLike(input.query.phone)}%`)),
     limit: 10,
   });
   return ok(rows);
@@ -441,47 +488,6 @@ export async function getSaleInvoice(input: { auth: Auth; id: string }) {
   });
 }
 
-/** UTC-day window from a `YYYY-MM-DD` string (matches the rest of the POS reporting). */
-function dayWindow(dateStr: string): { start: Date; end: Date } {
-  const start = new Date(`${dateStr}T00:00:00.000Z`);
-  return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000) };
-}
-
-/** Cash collected vs refunded for a store's completed sales on a business date. */
-async function cashLegsForDate(
-  storeId: string,
-  start: Date,
-  end: Date,
-): Promise<{ collected: number; refunded: number }> {
-  const ids = (
-    await db.query.posSales.findMany({
-      where: and(
-        eq(posSales.storeId, storeId),
-        eq(posSales.status, 'completed'),
-        gte(posSales.completedAt, start),
-        lt(posSales.completedAt, end),
-      ),
-      columns: { id: true },
-    })
-  ).map((r) => r.id);
-  if (ids.length === 0) return { collected: 0, refunded: 0 };
-  const legs = await db
-    .select({
-      direction: posPayments.direction,
-      total: sql<number>`coalesce(sum(${posPayments.amountPaise}),0)::int`,
-    })
-    .from(posPayments)
-    .where(and(inArray(posPayments.saleId, ids), eq(posPayments.method, 'cash')))
-    .groupBy(posPayments.direction);
-  let collected = 0;
-  let refunded = 0;
-  for (const l of legs) {
-    if (l.direction === 'refund') refunded += l.total;
-    else collected += l.total;
-  }
-  return { collected, refunded };
-}
-
 type DaySessionRow = typeof posDaySessions.$inferSelect;
 function shapeSession(s: DaySessionRow) {
   return {
@@ -494,85 +500,146 @@ function shapeSession(s: DaySessionRow) {
     countedCashPaise: s.countedCashPaise,
     expectedCashPaise: s.expectedCashPaise,
     cashVariancePaise: s.cashVariancePaise,
+    unreconciled: s.unreconciled,
     note: s.note,
   };
 }
 
+const findSession = (storeId: string, businessDate: string) =>
+  db.query.posDaySessions.findFirst({
+    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, businessDate)),
+  });
+
+/**
+ * The drawer figures of a business date. The count is blind: while the day is open the expected cash is withheld
+ * (null), so whoever counts the drawer cannot be steered by it. A date nothing happened on reports zeros.
+ */
+async function drawerFigures(session: DaySessionRow | undefined) {
+  if (!session) return { cashCollectedPaise: 0, cashRefundedPaise: 0, expectedCashPaise: 0 };
+  if (session.status === 'open') {
+    return { cashCollectedPaise: null, cashRefundedPaise: null, expectedCashPaise: null };
+  }
+  const { collectedPaise, refundedPaise } = await sessionCash(db, session.id);
+  return {
+    cashCollectedPaise: collectedPaise,
+    cashRefundedPaise: refundedPaise,
+    expectedCashPaise: session.openingFloatPaise + collectedPaise - refundedPaise,
+  };
+}
+
+const retailerActor = (auth: Auth) => ({ kind: 'retailer' as const, sub: auth.sub });
+
 export async function dayCurrent(input: { auth: Auth; query: z.infer<typeof DayCurrentQuery> }) {
   const storeId = await getStoreId(input.auth.sub);
-  const dayStr = input.query.date ?? new Date().toISOString().slice(0, 10);
-  const session = await db.query.posDaySessions.findFirst({
-    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, dayStr)),
-  });
-  const { start, end } = dayWindow(dayStr);
-  const { collected, refunded } = await cashLegsForDate(storeId, start, end);
-  const openingFloatPaise = session?.openingFloatPaise ?? 0;
-  return ok({
-    date: dayStr,
-    session: session ? shapeSession(session) : null,
-    cashCollectedPaise: collected,
-    cashRefundedPaise: refunded,
-    expectedCashPaise: openingFloatPaise + collected - refunded,
-  });
+  const dayStr = input.query.date ?? istDate(new Date());
+  const session = await findSession(storeId, dayStr);
+  return ok({ date: dayStr, session: session ? shapeSession(session) : null, ...(await drawerFigures(session)) });
 }
 
 export async function dayOpen(input: { auth: Auth; body: z.infer<typeof DayOpenBody> }) {
   const storeId = await getStoreId(input.auth.sub);
-  const dayStr = input.body.date ?? new Date().toISOString().slice(0, 10);
-  const existing = await db.query.posDaySessions.findFirst({
-    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, dayStr)),
-  });
-  if (existing) {
-    throw new AppError(409, ErrorCode.InvalidState, `The day ${dayStr} is already opened.`);
+  const today = istDate(new Date());
+  if (input.body.date !== undefined && input.body.date !== today) {
+    throw new AppError(409, ErrorCode.InvalidState, `Only today (${today}) can be opened.`);
   }
-  const [row] = await db
-    .insert(posDaySessions)
-    .values({
-      id: newId(IdPrefix.PosDaySession),
-      storeId,
-      businessDate: dayStr,
-      status: 'open',
-      openedByAccountId: input.auth.sub,
-      openingFloatPaise: input.body.openingFloatPaise,
-    })
-    .returning();
-  return ok(shapeSession(row!));
+  const row = await db.transaction(async (tx) => {
+    const [inserted] = await tx
+      .insert(posDaySessions)
+      .values({
+        id: newId(IdPrefix.PosDaySession),
+        storeId,
+        businessDate: today,
+        status: 'open',
+        openedByAccountId: input.auth.sub,
+        openingFloatPaise: input.body.openingFloatPaise,
+      })
+      .onConflictDoNothing({ target: [posDaySessions.storeId, posDaySessions.businessDate] })
+      .returning();
+    if (!inserted) {
+      throw new AppError(
+        409,
+        ErrorCode.InvalidState,
+        `The day ${today} is already open (the first sale opens it with no float).`,
+      );
+    }
+    await recordAudit(
+      {
+        actor: retailerActor(input.auth),
+        action: 'pos.day.open',
+        resourceKind: 'pos_day_session',
+        resourceId: inserted.id,
+        after: { businessDate: today, openingFloatPaise: input.body.openingFloatPaise },
+      },
+      { tx },
+    );
+    return inserted;
+  });
+  return ok(shapeSession(row));
 }
 
 export async function dayClose(input: { auth: Auth; body: z.infer<typeof DayCloseBody> }) {
   const storeId = await getStoreId(input.auth.sub);
-  const dayStr = input.body.date ?? new Date().toISOString().slice(0, 10);
-  const session = await db.query.posDaySessions.findFirst({
-    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, dayStr)),
-  });
-  if (!session) throw new AppError(404, ErrorCode.NotFound, `No open day for ${dayStr}.`);
-  if (session.status === 'closed') {
-    throw new AppError(409, ErrorCode.InvalidState, `The day ${dayStr} is already closed.`);
-  }
-  const { start, end } = dayWindow(dayStr);
-  const { collected, refunded } = await cashLegsForDate(storeId, start, end);
-  const expected = session.openingFloatPaise + collected - refunded;
-  const variance = input.body.countedCashPaise - expected;
-  const [row] = await db
-    .update(posDaySessions)
-    .set({
-      status: 'closed',
+  const dayStr = input.body.date ?? istDate(new Date());
+  const session = await findSession(storeId, dayStr);
+  if (!session) throw new AppError(404, ErrorCode.NotFound, `No day to close for ${dayStr}.`);
+  const row = await db.transaction(async (tx) => {
+    const closed = await closeDay(tx, session.id, {
       closedByAccountId: input.auth.sub,
-      closedAt: new Date(),
       countedCashPaise: input.body.countedCashPaise,
-      expectedCashPaise: expected,
-      cashVariancePaise: variance,
       note: input.body.note ?? null,
-    })
-    .where(eq(posDaySessions.id, session.id))
-    .returning();
-  return ok(shapeSession(row!));
+    });
+    await recordAudit(
+      {
+        actor: retailerActor(input.auth),
+        action: 'pos.day.close',
+        resourceKind: 'pos_day_session',
+        resourceId: closed.id,
+        after: {
+          businessDate: dayStr,
+          countedCashPaise: closed.countedCashPaise,
+          expectedCashPaise: closed.expectedCashPaise,
+          cashVariancePaise: closed.cashVariancePaise,
+        },
+      },
+      { tx },
+    );
+    return closed;
+  });
+  return ok(shapeSession(row));
+}
+
+/** A manager takes today back out of "closed" for a late sale or a correction; the reason is audited. */
+export async function dayReopen(input: { auth: Auth; body: z.infer<typeof DayReopenBody> }) {
+  const storeId = await getStoreId(input.auth.sub);
+  const today = istDate(new Date());
+  const session = await findSession(storeId, today);
+  if (!session) throw new AppError(404, ErrorCode.NotFound, `There is no closed day for ${today}.`);
+  const row = await db.transaction(async (tx) => {
+    const reopened = await reopenDay(tx, session.id);
+    await recordAudit(
+      {
+        actor: retailerActor(input.auth),
+        action: 'pos.day.reopen',
+        resourceKind: 'pos_day_session',
+        resourceId: reopened.id,
+        before: {
+          countedCashPaise: session.countedCashPaise,
+          expectedCashPaise: session.expectedCashPaise,
+          cashVariancePaise: session.cashVariancePaise,
+        },
+        note: input.body.reason,
+      },
+      { tx },
+    );
+    return reopened;
+  });
+  return ok(shapeSession(row));
 }
 
 export async function daySummary(input: { auth: Auth; query: z.infer<typeof SummaryQuery> }) {
   const storeId = await getStoreId(input.auth.sub);
-  const dayStr = input.query.date ?? new Date().toISOString().slice(0, 10);
-  const { start, end } = dayWindow(dayStr);
+  const dayStr = input.query.date ?? istDate(new Date());
+  const { start, end } = istDayRange(dayStr);
   const completedWindow = and(
     eq(posSales.storeId, storeId),
     eq(posSales.status, 'completed'),
@@ -607,7 +674,7 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
           .select({
             method: posPayments.method,
             direction: posPayments.direction,
-            total: sql<number>`coalesce(sum(${posPayments.amountPaise}),0)::int`,
+            total: sum(posPayments.amountPaise),
           })
           .from(posPayments)
           .where(inArray(posPayments.saleId, saleIds))
@@ -640,8 +707,10 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     (s, r) => s + r.items.reduce((a, i) => a + i.qty, 0),
     0,
   );
+  // Returns and exchanges are stored signed (a return is negative, an exchange its net), so what the day took is the
+  // plain sum of what every completed row says it was worth: refunds are already in it, not to be taken off again.
   const positiveGross = saleRows.reduce((s, r) => s + r.payablePaise, 0);
-  const grossPayablePaise = sales.reduce((s, r) => s + r.payablePaise, 0);
+  const netSalesPaise = sales.reduce((s, r) => s + r.payablePaise, 0);
 
   const voided = await db.query.posSales.findMany({
     where: and(
@@ -658,7 +727,7 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     .select({
       hour: sql<number>`extract(hour from ${posSales.completedAt} at time zone 'Asia/Kolkata')::int`,
       salesCount: sql<number>`count(*)::int`,
-      revenuePaise: sql<number>`coalesce(sum(${posSales.payablePaise}),0)::int`,
+      revenuePaise: sum(posSales.payablePaise),
     })
     .from(posSales)
     .where(and(completedWindow, isNull(posSales.originalSaleId)))
@@ -668,27 +737,50 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     return { hour: h, salesCount: r?.salesCount ?? 0, revenuePaise: r?.revenuePaise ?? 0 };
   });
 
-  const topProducts =
-    saleIds.length === 0
-      ? []
-      : await db
-          .select({
-            name: sql<string>`max(${posSaleItems.listingNameSnap})`,
-            qty: sql<number>`coalesce(sum(${posSaleItems.qty}),0)::int`,
-            revenuePaise: sql<number>`coalesce(sum(${posSaleItems.netLinePaise}),0)::int`,
-          })
-          .from(posSaleItems)
-          .where(inArray(posSaleItems.saleId, saleIds))
-          .groupBy(posSaleItems.listingId)
-          .orderBy(sql`sum(${posSaleItems.qty}) desc`)
-          .limit(8);
+  // Units sold less units taken back, and what was paid for them less what was refunded: a product returned in full
+  // does not rank as a best seller.
+  const soldByListing = saleIds.length === 0
+    ? []
+    : await db
+        .select({
+          listingId: posSaleItems.listingId,
+          name: sql<string>`max(${posSaleItems.listingNameSnap})`,
+          qty: sum(posSaleItems.qty),
+          revenuePaise: sum(posSaleItems.linePayablePaise),
+        })
+        .from(posSaleItems)
+        .where(inArray(posSaleItems.saleId, saleIds))
+        .groupBy(posSaleItems.listingId);
+  const reversalIds = sales.filter((s) => s.originalSaleId).map((s) => s.id);
+  const takenBack = reversalIds.length === 0
+    ? []
+    : await db
+        .select({
+          listingId: posSaleItems.listingId,
+          qty: sum(posReturnLines.qty),
+          refundPaise: sum(posReturnLines.refundPaise),
+        })
+        .from(posReturnLines)
+        .innerJoin(posSaleItems, eq(posSaleItems.id, posReturnLines.originalSaleItemId))
+        .where(inArray(posReturnLines.returnSaleId, reversalIds))
+        .groupBy(posSaleItems.listingId);
+  const backBy = new Map(takenBack.map((r) => [r.listingId, r]));
+  const topProducts = soldByListing
+    .map((r) => ({
+      name: r.name,
+      qty: r.qty - (backBy.get(r.listingId)?.qty ?? 0),
+      revenuePaise: r.revenuePaise - (backBy.get(r.listingId)?.refundPaise ?? 0),
+    }))
+    .filter((p) => p.qty > 0)
+    .sort((x, y) => y.qty - x.qty)
+    .slice(0, 8);
 
   const byCashier = await db
     .select({
       cashierId: posSales.cashierAccountId,
       name: sql<string>`max(${retailerAccounts.legalName})`,
       saleCount: sql<number>`count(*)::int`,
-      revenuePaise: sql<number>`coalesce(sum(${posSales.payablePaise}),0)::int`,
+      revenuePaise: sum(posSales.payablePaise),
     })
     .from(posSales)
     .leftJoin(retailerAccounts, eq(retailerAccounts.id, posSales.cashierAccountId))
@@ -696,11 +788,8 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     .groupBy(posSales.cashierAccountId)
     .orderBy(sql`sum(${posSales.payablePaise}) desc`);
 
-  const session = await db.query.posDaySessions.findFirst({
-    where: and(eq(posDaySessions.storeId, storeId), eq(posDaySessions.businessDate, dayStr)),
-  });
-  const cashCollected = byTenderNet.cash?.collected ?? 0;
-  const cashRefunded = byTenderNet.cash?.refunded ?? 0;
+  const session = await findSession(storeId, dayStr);
+  const drawer = await drawerFigures(session);
 
   return ok({
     date: dayStr,
@@ -711,8 +800,8 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     voidedPaise: voided.reduce((s, r) => s + r.payablePaise, 0),
     itemCount: itemsSold,
     // Finance
-    grossPayablePaise,
-    netSalesPaise: grossPayablePaise - refundTotal,
+    grossPayablePaise: positiveGross,
+    netSalesPaise,
     taxableValuePaise: sales.reduce((s, r) => s + r.taxableValuePaise, 0),
     taxPaise: sales.reduce((s, r) => s + r.taxPaise, 0),
     cgstPaise: sales.reduce((s, r) => s + r.cgstPaise, 0),
@@ -735,9 +824,7 @@ export async function daySummary(input: { auth: Auth; query: z.infer<typeof Summ
     byCashier,
     // Cash session
     session: session ? shapeSession(session) : null,
-    cashCollectedPaise: cashCollected,
-    cashRefundedPaise: cashRefunded,
-    expectedCashPaise: (session?.openingFloatPaise ?? 0) + cashCollected - cashRefunded,
+    ...drawer,
   });
 }
 
@@ -780,6 +867,13 @@ export async function putPrinter(input: { auth: Auth; body: z.infer<typeof Print
     .insert(posPrinterConfigs)
     .values({ storeId, ...patch })
     .onConflictDoUpdate({ target: posPrinterConfigs.storeId, set: patch });
+  await recordAudit({
+    actor: { kind: 'retailer', sub: input.auth.sub },
+    action: 'pos.printer.config',
+    resourceKind: 'store',
+    resourceId: storeId,
+    after: { connection: b.connection, host: b.host, port: b.port, enabled: b.enabled },
+  });
 
   return ok(await getPrinterConfig(db, storeId));
 }
@@ -843,6 +937,13 @@ export async function openDrawer(input: { auth: Auth }) {
   if (!config.enabled || !config.cashDrawerEnabled) {
     throw new AppError(409, ErrorCode.InvalidState, 'Cash drawer is not enabled for this store');
   }
+  // A drawer opened with no sale is how cash leaves unseen, so every no-sale open leaves a trail.
+  await recordAudit({
+    actor: { kind: 'retailer', sub: input.auth.sub },
+    action: 'pos.drawer.open',
+    resourceKind: 'store',
+    resourceId: storeId,
+  });
   if (config.connection === 'network') {
     return ok(await openDrawerOnNetwork(config));
   }

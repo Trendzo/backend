@@ -8,7 +8,7 @@ import { previewCycle, runCycle } from '@/shared/settlement/run-cycle.js';
 import { recordAudit } from '@/shared/audit.js';
 import { casStatus } from '@/shared/db/cas.js';
 import { gateMoneyAction } from '@/shared/approvals/gate.js';
-import { computeCycleAggregate } from '@/shared/settlement/payout-math.js';
+import { computeCycleAggregate, type CycleAggregate } from '@/shared/settlement/payout-math.js';
 import { findOwedOrderIds, reconstructLegacyPayouts } from '@/shared/settlement/reconstruct.js';
 import { normalizeUtr, retryPayout, transitionPayout } from '@/shared/settlement/transition-payout.js';
 import { runMonthlyClose } from '@/shared/settlement/statement.js';
@@ -404,7 +404,7 @@ function shapeStatement(row: typeof billingStatements.$inferSelect) {
   };
 }
 
-function serializeAggregate(a: import('@/shared/settlement/payout-math.js').CycleAggregate) {
+function serializeAggregate(a: CycleAggregate) {
   return {
     grossPaise: Number(a.grossPaise),
     feesWithheldPaise: Number(a.feesWithheldPaise),

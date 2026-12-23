@@ -33,6 +33,9 @@ export const driverCashEntryKind = pgEnum('driver_cash_entry_kind', [
   // Informational, never counted in what the driver owes: a COD delivery collected less than was
   // due. The gap is flagged for ops to chase; the 'collected' row carries the cash actually taken.
   'shortfall',
+  // The platform repaid the driver cash he paid out of pocket (his balance was negative). It
+  // brings a negative balance back toward zero; it can never take it above zero.
+  'reimbursement',
 ]);
 export const driverCashDepositStatus = pgEnum('driver_cash_deposit_status', [
   'pending',
@@ -71,11 +74,6 @@ export const staffInviteStatus = pgEnum('staff_invite_status', [
   'accepted',
   'expired',
   'revoked',
-]);
-export const passwordResetTokenKind = pgEnum('password_reset_token_kind', [
-  'consumer',
-  'retailer',
-  'admin',
 ]);
 export const subRoleScope = pgEnum('sub_role_scope', ['admin', 'retailer']);
 
@@ -337,6 +335,8 @@ export const orderItemOutcome = pgEnum('order_item_outcome', [
 export const doorCustomerChoice = pgEnum('door_customer_choice', ['keep', 'return']);
 export const doorAgentDecision = pgEnum('door_agent_decision', ['accept_return', 'reject_return']);
 export const taxSplitKind = pgEnum('tax_split_kind', ['intra_state', 'inter_state']);
+// Who bears the GST on a platform-funded discount (one global switch, snapshotted per order).
+export const couponGstMode = pgEnum('coupon_gst_mode', ['customer', 'platform']);
 export const paymentStatus = pgEnum('payment_status', [
   'pending',
   'succeeded',
@@ -590,13 +590,6 @@ export const gstReturnStatus = pgEnum('gst_return_status', [
   'failed',
 ]);
 
-// ===== §17 Invoice Numbering =====
-export const invoiceResetCycle = pgEnum('invoice_reset_cycle', [
-  'never',
-  'fiscal_year',
-  'monthly',
-]);
-
 // ===== §16/§18 Post-Payout Recovery =====
 export const postPayoutRecoveryStatus = pgEnum('post_payout_recovery_status', [
   'planned',
@@ -749,8 +742,24 @@ export const paymentSettlementStatus = pgEnum('payment_settlement_status', [
 
 export const paymentSettlementEntryMatchStatus = pgEnum(
   'payment_settlement_entry_match_status',
-  ['pending', 'matched', 'amount_mismatch', 'missing_in_capture', 'status_mismatch', 'duplicate'],
+  [
+    'pending',
+    'matched',
+    'amount_mismatch',
+    'missing_in_capture',
+    'status_mismatch',
+    'duplicate',
+    'currency_mismatch',
+    'chargeback',
+  ],
 );
+
+/** What a settlement line is: money in (payment), money back (refund) or money taken (chargeback). */
+export const paymentSettlementEntryKind = pgEnum('payment_settlement_entry_kind', [
+  'payment',
+  'refund',
+  'chargeback',
+]);
 
 export const paymentReconDiscrepancyKind = pgEnum('payment_recon_discrepancy_kind', [
   'amount_mismatch',

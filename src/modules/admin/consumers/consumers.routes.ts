@@ -106,11 +106,11 @@ const adminConsumersRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/:id/gift-cards',
     {
-      preHandler: requirePermission('consumers.create'),
+      preHandler: requirePermission('gift_cards.issue'),
       schema: { params: IdParam, body: IssueGiftCardBody },
     },
     async (req) =>
-      ctrl.issueGiftCard({ id: req.params.id, adminId: getAuth(req).sub, body: req.body }),
+      ctrl.issueGiftCard({ id: req.params.id, auth: getAuth(req), body: req.body, requestId: req.id }),
   );
 
   app.get(

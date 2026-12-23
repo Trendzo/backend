@@ -1,0 +1,35 @@
+name: CI
+# The money suites are the safety net for every finance change: nothing merges, and nothing deploys, unless
+# the type-check, the lint (which bans swallowed errors in money code) and the whole test suite pass.
+# `deploy-aws.yml` calls this workflow, so a deploy cannot start from a commit that fails it.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Tests boot their own throwaway Postgres (test/global-setup.ts); these two only have to exist.
+      JWT_ACCESS_SECRET: ci-only-access-secret-not-used-anywhere-else-0000
+      JWT_REFRESH_SECRET: ci-only-refresh-secret-not-used-anywhere-else-000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Type-check
+        run: npm run typecheck
+      - name: Lint (includes the money-path error-handling rules)
+        run: npm run lint
+      - name: Tests (migrate-from-empty equals the schema; money suites; invariants)
+        run: npm test

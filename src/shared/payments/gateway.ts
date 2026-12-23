@@ -65,9 +65,14 @@ export type RefundResult =
  * the reconciler is unaware of CSV / JSON / XML / Excel.
  */
 export type SettlementEntry = {
+  /** The gateway's id for the line: a payment (`pay_…`), a refund (`rfnd_…`) or a dispute. */
   gatewayRef: string;
+  /** Defaults to a payment. */
+  kind?: 'payment' | 'refund' | 'chargeback';
   amountPaise: number;
   currency: string;
+  feePaise?: number;
+  taxPaise?: number;
   txAt: Date;
   /** Raw extra fields (for forensic display); never relied upon for matching. */
   raw?: Record<string, unknown>;
@@ -93,6 +98,12 @@ export interface PaymentGateway {
    * Throws on unparseable input — the admin upload route catches and returns 400.
    */
   parseSettlement(payload: string): SettlementEntry[];
+  /**
+   * Everything the gateway itself reports for a window — captured payments, processed refunds and
+   * disputes — as the same entries a file would carry. This is what the scheduled reconciliation
+   * feeds to the reconciler, so an upload and the API are the same code path.
+   */
+  fetchSettlementEntries(window: { from: Date; to: Date }): Promise<SettlementEntry[]>;
 }
 
 // razorpay.ts only type-imports from this file, so the value import below is

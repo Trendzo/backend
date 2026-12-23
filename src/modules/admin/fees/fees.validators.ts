@@ -14,6 +14,10 @@ export const FeesUpdateBody = ApprovalFields.extend({
     .optional(),
   surgeMultiplier: z.number().positive().max(10).optional(),
   tcsRateBp: z.number().int().nonnegative().max(10000).optional(),
+  // When the new rate starts. Part of the approved payload, so it is explicit rather than "now".
+  tcsEffectiveFrom: z.string().datetime().optional(),
+  // Who bears the GST on a platform-funded discount. Applies to orders placed after the change.
+  couponGstMode: z.enum(['customer', 'platform']).optional(),
 });
 
 export const FeeOverrideBody = ApprovalFields.extend({

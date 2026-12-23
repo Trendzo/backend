@@ -282,7 +282,7 @@ describe('delivery replay and concurrency (PAY-F6 / LED-F6)', () => {
     expect(after!.stock).toBe(before!.stock - 1);
     expect(await ledgerOf(o.orderId)).toHaveLength(1);
     expect(await db.select().from(deliveryAttempts).where(eq(deliveryAttempts.orderId, o.orderId))).toHaveLength(1);
-    expect(await db.select().from(moneyJobs).where(eq(moneyJobs.subjectId, o.orderId))).toHaveLength(3);
+    expect(await db.select().from(moneyJobs).where(eq(moneyJobs.subjectId, o.orderId))).toHaveLength(2);
   });
 
   it('a sequential replay is refused and changes nothing', async () => {

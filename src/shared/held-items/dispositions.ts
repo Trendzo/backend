@@ -8,8 +8,12 @@
  *                                       refuses if extendedByAdminId already set
  *   mark_expired (admin)           → status='expired' (no disposition required)
  */
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
+import type { Tx } from '@/shared/db/executor.js';
+import type { InTx } from '@/shared/db/in-tx.js';
+import { MoneyJobKind } from '@/shared/jobs/kinds.js';
+import { enqueueJob } from '@/shared/jobs/outbox.js';
 import {
   deliveryAttempts,
   heldItems,
@@ -42,24 +46,27 @@ export async function markCollectedAtCounter(
   heldId: string,
   actor: { type: ActorType; id: string },
   expectedStoreId?: string,
+  opts: { inTx?: InTx | undefined } = {},
 ): Promise<{ heldId: string }> {
   const h = await loadHolding(database, heldId);
   if (expectedStoreId && h.storeId !== expectedStoreId) {
     throw new AppError(403, ErrorCode.Forbidden, 'Held item belongs to a different store');
   }
-  await database
-    .update(heldItems)
-    .set({
-      status: 'resolved',
-      disposition: 'returned_to_consumer',
-      resolvedAt: new Date(),
-    })
-    .where(eq(heldItems.id, heldId));
-  await database
-    .update(orderItems)
-    .set({ outcome: 'held_collected_at_counter' })
-    .where(eq(orderItems.id, h.return.orderItemId));
-  await issueSupplementaryForHeld(h.return.orderItem.orderId, heldId);
+  // The resolution, the item's outcome and the invoice for what the customer keeps commit together.
+  await database.transaction(async (tx) => {
+    const [flipped] = await tx
+      .update(heldItems)
+      .set({ status: 'resolved', disposition: 'returned_to_consumer', resolvedAt: new Date() })
+      .where(and(eq(heldItems.id, heldId), eq(heldItems.status, 'holding')))
+      .returning({ id: heldItems.id });
+    if (!flipped) throw new AppError(409, ErrorCode.HeldItemNotHolding, 'Held item is no longer holding');
+    await tx
+      .update(orderItems)
+      .set({ outcome: 'held_collected_at_counter' })
+      .where(eq(orderItems.id, h.return.orderItemId));
+    await enqueueSupplementaryInvoice(tx, h.return.orderItem.orderId, heldId);
+    await opts.inTx?.(tx);
+  });
   void actor;
   return { heldId };
 }
@@ -69,6 +76,7 @@ export async function markRedelivered(
   heldId: string,
   actor: { type: ActorType; id: string },
   expectedStoreId?: string,
+  opts: { inTx?: InTx | undefined } = {},
 ): Promise<{ heldId: string; deliveryAttemptId: string }> {
   const h = await loadHolding(database, heldId);
   if (expectedStoreId && h.storeId !== expectedStoreId) {
@@ -95,38 +103,34 @@ export async function markRedelivered(
       notes: `Redelivered held item ${heldId}`,
       proofPhotos: [],
     });
-    await tx
+    const [flipped] = await tx
       .update(heldItems)
       .set({ status: 'resolved', disposition: 'redelivered', resolvedAt: new Date() })
-      .where(eq(heldItems.id, heldId));
+      .where(and(eq(heldItems.id, heldId), eq(heldItems.status, 'holding')))
+      .returning({ id: heldItems.id });
+    if (!flipped) throw new AppError(409, ErrorCode.HeldItemNotHolding, 'Held item is no longer holding');
     await tx
       .update(orderItems)
       .set({ outcome: 'held_redelivered' })
       .where(eq(orderItems.id, h.return.orderItemId));
+    await enqueueSupplementaryInvoice(tx, orderId, heldId);
+    await opts.inTx?.(tx);
   });
-  await issueSupplementaryForHeld(orderId, heldId);
   void actor;
   return { heldId, deliveryAttemptId: daId };
 }
 
 /**
- * §17 — supplementary tax invoice for the held item the consumer ultimately keeps.
- * Best-effort: if the parent order isn't yet delivered (no tax invoice) or render fails,
- * we log but don't block the disposition.
+ * §17 — supplementary tax invoice for the held item the consumer ultimately keeps. Queued in the SAME transaction
+ * as the disposition (outbox), so "kept but never invoiced" cannot happen: the job retries with backoff and, if it
+ * dies, alerts the admins. It used to be a try/catch that logged and carried on.
  */
-async function issueSupplementaryForHeld(orderId: string, heldItemId: string): Promise<void> {
-  try {
-    const { issueInvoiceForOrder } = await import('@/shared/invoicing/issuance.js');
-    await issueInvoiceForOrder({
-      orderId,
-      kind: 'supplementary_invoice',
-      heldItemId,
-    });
-  } catch (err) {
-    console.error(
-      `[invoicing] supplementary invoice failed for held ${heldItemId}: ${(err as Error).message}`,
-    );
-  }
+async function enqueueSupplementaryInvoice(tx: Tx, orderId: string, heldItemId: string): Promise<void> {
+  await enqueueJob(tx, {
+    kind: MoneyJobKind.HeldItemSupplementaryInvoice,
+    subjectId: heldItemId,
+    payload: { orderId },
+  });
 }
 
 export async function forceDispose(
@@ -136,6 +140,8 @@ export async function forceDispose(
     disposition: 'restocked' | 'forfeited_to_store' | 'written_off';
     reason: string;
     actor: { type: ActorType; id: string };
+    /** Runs inside the disposition's transaction (see `InTx`). */
+    inTx?: InTx | undefined;
   },
 ): Promise<{ heldId: string }> {
   const h = await loadHolding(database, input.heldId);
@@ -170,6 +176,7 @@ export async function forceDispose(
       .update(orderItems)
       .set({ outcome: outcomeMap[input.disposition] })
       .where(eq(orderItems.id, orderItem.id));
+    await input.inTx?.(tx);
   });
   void input.actor;
   void input.reason;

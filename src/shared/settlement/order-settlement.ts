@@ -19,18 +19,25 @@
  * Commission base = kept item subtotal − retailer-funded discounts (a platform-funded discount
  * does not reduce it). TCS base = taxable value of the kept items, i.e. net of returns.
  * Orders placed under money rules 1 (before promotion funding existed) treat every discount as
- * platform-funded, so one formula serves both eras and only the funding split differs.
+ * platform-funded, so one formula serves every era and only the funding split differs. Rules 3 add
+ * the GST top-up (ClosetX pays the GST on its own discounts) to the reimbursement and take the TCS
+ * base on the value of supply, because the invoice is written on that.
  *
  * Everything here is integer paise. Nothing is read from the clock or the database: the
  * caller supplies a fully loaded `SettlementOrder`.
  */
 import { allocateProportional } from '@/shared/money/allocate.js';
+import { computeTcs } from '@/shared/money/tcs.js';
 
 export type SettlementLine = {
   lineSubtotalPaise: number;
   /** Sum of the four per-line discount allocations (retailer promo, platform promo, coupon, points). */
   discountAllocPaise: number;
   gstAllocPaise: number;
+  /** Rules 3: the part of this line's discount the retailer funds (exact, stored at placement). */
+  retailerFundedAllocPaise?: number;
+  /** Rules 3 ('platform' mode): GST ClosetX pays on this line so the invoice carries tax on the full value. */
+  gstTopUpAllocPaise?: number;
   /** False when the customer did not keep the item (returned, refused, cancelled, refunded). */
   sold: boolean;
 };
@@ -73,6 +80,8 @@ export type OrderSettlement = {
   commissionPaise: number;
   commissionTaxPaise: number;
   tcsPaise: number;
+  /** The rate the TCS was taken at (the order's snapshot). */
+  tcsRateBpSnap: number;
   refundsPaise: number;
   netPaise: number;
 };
@@ -95,16 +104,22 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
   // fair share of it back (largest remainder: the shares add up exactly).
   const lineValues = order.lines.map((l) => l.lineSubtotalPaise);
   const fundedByLine =
-    retailerFunded > 0 && sum(lineValues) > 0
-      ? allocateProportional(retailerFunded, lineValues)
-      : lineValues.map(() => 0);
+    order.moneyRulesVersion >= 3
+      ? order.lines.map((l) => l.retailerFundedAllocPaise ?? 0)
+      : retailerFunded > 0 && sum(lineValues) > 0
+        ? allocateProportional(retailerFunded, lineValues)
+        : lineValues.map(() => 0);
 
   let itemsReturned = 0;
   let discountReturned = 0;
   let gstReturned = 0;
   let retailerFundedReturned = 0;
+  let gstTopUpKept = 0;
   order.lines.forEach((line, i) => {
-    if (line.sold) return;
+    if (line.sold) {
+      gstTopUpKept += line.gstTopUpAllocPaise ?? 0;
+      return;
+    }
     itemsReturned += line.lineSubtotalPaise;
     discountReturned += line.discountAllocPaise;
     gstReturned += line.gstAllocPaise;
@@ -132,15 +147,18 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
   const commissionTax = Number(
     (BigInt(commission) * BigInt(rules.commissionGstRateBp) + 5_000n) / 10_000n,
   );
-  const tcsBase = Math.max(0, itemsKept - discountKept);
-  const tcs = bpOf(tcsBase, order.tcsRateBpSnap);
+  // Rules 3 write the invoice on the value of supply, so TCS is taken on that; earlier orders on the
+  // price after every discount.
+  const tcsBase = Math.max(0, itemsKept - (order.moneyRulesVersion >= 3 ? retailerFundedKept : discountKept));
+  const reimbursement = platformFundedKept + gstTopUpKept;
+  const tcs = computeTcs(tcsBase, order.tcsRateBpSnap);
 
   const gross = order.grandTotalPaise;
   const net =
     gross -
     feesWithheld -
     returnedItems +
-    platformFundedKept -
+    reimbursement -
     order.storeCashHeldPaise -
     commission -
     commissionTax -
@@ -151,11 +169,12 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
     grossPaise: gross,
     feesWithheldPaise: feesWithheld,
     returnedItemsPaise: returnedItems,
-    reimbursementPaise: platformFundedKept,
+    reimbursementPaise: reimbursement,
     storeCashHeldPaise: order.storeCashHeldPaise,
     commissionPaise: commission,
     commissionTaxPaise: commissionTax,
     tcsPaise: tcs,
+    tcsRateBpSnap: order.tcsRateBpSnap,
     refundsPaise: order.nonReturnRefundsPaise,
     netPaise: net,
   };
@@ -170,6 +189,7 @@ export const ZERO_SETTLEMENT: OrderSettlement = {
   commissionPaise: 0,
   commissionTaxPaise: 0,
   tcsPaise: 0,
+  tcsRateBpSnap: 0,
   refundsPaise: 0,
   netPaise: 0,
 };

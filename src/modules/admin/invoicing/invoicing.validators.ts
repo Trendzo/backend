@@ -1,16 +1,8 @@
 import { z } from 'zod';
 
-export const LegalEntityParam = z.object({ legalEntityId: z.string() });
-
-export const UpdateNumberingBody = z.object({
-  prefix: z.string().trim().min(1).max(20).optional(),
-  pattern: z.string().trim().min(1).max(100).optional(),
-  resetCycle: z.enum(['never', 'fiscal_year', 'monthly']).optional(),
-});
-
 export const GenerateGstReturnBody = z.object({
   period: z.string().regex(/^\d{4}-\d{2}$/, 'Period must be YYYY-MM'),
-  kind: z.enum(['gstr1', 'gstr3b', 'tcs_reconciliation']),
+  kind: z.enum(['gstr1', 'tcs_reconciliation']),
 });
 
 export const IssueInvoiceBody = z.object({
@@ -24,6 +16,11 @@ export const IssueCreditNoteBody = z.object({
   reason: z.string().trim().min(1).max(500),
 });
 
+/** A repair previews by default: nothing is written unless the caller says so. */
+export const RepairDocumentsBody = z.object({
+  dryRun: z.boolean().default(true),
+});
+
 export const IssueCommissionInvoiceBody = z.object({
-  orderId: z.string().trim().min(1),
+  payoutId: z.string().trim().min(1),
 });

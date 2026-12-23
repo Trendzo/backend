@@ -22,6 +22,7 @@ import { IdPrefix, newId } from '@/shared/ids.js';
 import { notifyConsumer } from '@/shared/notify-consumer.js';
 import { rollUpRefundStatus } from '@/shared/refunds/rollup.js';
 import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
+import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
 
 /** Legs waiting on a human: manual payouts, and cash nobody has handed over yet. */
 export async function listPayoutDesk(
@@ -182,6 +183,8 @@ export async function redirectPayoutToWallet(
       consumerId: d.refund.order.consumerId,
       deltaPaise: d.amountPaise,
       kind: 'refund_credit',
+      actor: SYSTEM_ACTOR,
+      idempotencyKey: `disbursement:${d.id}:redirect`,
       refOrderId: d.refund.orderId,
       refRefundId: d.refundId,
       note: `Refund redirected to wallet (disbursement ${d.id})`,

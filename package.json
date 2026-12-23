@@ -19,6 +19,7 @@
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
+    "finance:gate": "tsx src/db/finance-gate.ts",
     "db:push": "drizzle-kit push",
     "db:baseline": "tsx src/db/baseline-migrations.ts",
     "db:studio": "drizzle-kit studio",

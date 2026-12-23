@@ -18,7 +18,12 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
-import { paymentReconDiscrepancyKind, paymentSettlementEntryMatchStatus, paymentSettlementStatus } from './enums.js';
+import {
+  paymentReconDiscrepancyKind,
+  paymentSettlementEntryKind,
+  paymentSettlementEntryMatchStatus,
+  paymentSettlementStatus,
+} from './enums.js';
 import { payments } from './orders.js';
 
 /**
@@ -45,8 +50,15 @@ export const paymentSettlements = pgTable(
      */
     summary: jsonb('summary').$type<Record<string, number>>().notNull().default({}),
     reconciledAt: timestamp('reconciled_at', { withTimezone: true, mode: 'date' }),
+    /** 'upload' = an admin's file; 'api' = fetched from the gateway by the scheduled job. */
+    source: text('source').notNull().default('upload'),
   },
   (t) => ({
+    // The scheduled job is idempotent per (gateway, window): the database refuses a second one.
+    apiWindowUniq: uniqueIndex('payment_settlements_api_window_uniq')
+      .on(t.gatewayName, t.cycleStart, t.cycleEnd)
+      .where(sql`${t.source} = 'api'`),
+    sourceCheck: check('payment_settlements_source_check', sql`${t.source} IN ('upload', 'api')`),
     cycleIdx: index('payment_settlements_cycle_idx').on(t.cycleStart, t.cycleEnd),
     statusIdx: index('payment_settlements_status_idx').on(t.status),
     cycleWindowGuard: check(
@@ -68,8 +80,12 @@ export const paymentSettlementEntries = pgTable(
       .notNull()
       .references(() => paymentSettlements.id, { onDelete: 'cascade' }),
     gatewayRef: text('gateway_ref').notNull(),
+    kind: paymentSettlementEntryKind('kind').notNull().default('payment'),
     amountPaise: integer('amount_paise').notNull(),
     currency: text('currency').notNull().default('INR'),
+    /** The gateway's fee and the tax on it, when the source reports them. */
+    feePaise: integer('fee_paise').notNull().default(0),
+    taxPaise: integer('tax_paise').notNull().default(0),
     txAt: timestamp('tx_at', { withTimezone: true, mode: 'date' }).notNull(),
     matchedPaymentId: text('matched_payment_id').references(() => payments.id),
     matchStatus: paymentSettlementEntryMatchStatus('match_status').notNull().default('pending'),

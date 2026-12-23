@@ -29,14 +29,11 @@
  *
  * Pickup carts must be single-store (a pickup slot belongs to one store).
  */
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import {
-  loyaltyTransactions,
   orderGroups,
-  orders,
   payments,
-  promotionConsumerUsage,
   promotionRedemptions,
   variants,
 } from '@/db/schema/index.js';
@@ -45,13 +42,16 @@ import { IdPrefix, newId } from '@/shared/ids.js';
 import {
   bumpPromotionCounter,
   bumpVoucherCodeCounter,
+  claimConsumerUse,
 } from '@/modules/admin/promotions/redemption-counter.js';
+import { consumerActor } from '@/shared/ledger/actor.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
 import { gatewayCheckoutBlock, mintGatewayCheckout, type GatewayCheckoutBlock } from '@/shared/payments/checkout-order.js';
 import { cancelOrder } from './cancel.js';
 import { computeCartQuote } from './compute-cart-quote.js';
 import type { RejectedCode } from './compute-quote.js';
 import {
+  findOrderByIdempotencyKey,
   placeOrder,
   type PlaceOrderInput,
   type PlaceOrderResult,
@@ -142,41 +142,23 @@ async function finalizeGroupCouponAndPoints(
             throw new AppError(409, ErrorCode.VoucherAlreadyRedeemed, 'Voucher already redeemed');
           }
         }
-        await tx
-          .insert(promotionConsumerUsage)
-          .values({
-            promotionId: input.couponPromotionId,
-            consumerId: input.consumerId,
-            useCount: 1,
-            lastUsedAt: new Date(),
-          })
-          .onConflictDoUpdate({
-            target: [promotionConsumerUsage.promotionId, promotionConsumerUsage.consumerId],
-            set: {
-              useCount: sql`${promotionConsumerUsage.useCount} + 1`,
-              lastUsedAt: new Date(),
-            },
-          });
+        if (!(await claimConsumerUse(tx as unknown as typeof Db, input.couponPromotionId, input.consumerId))) {
+          throw new AppError(409, ErrorCode.CouponExhausted, 'You have already used this coupon the most times it allows');
+        }
       }
     }
 
     if (input.cartPointsRedeemed > 0) {
-      const priorRedeem = await tx.query.loyaltyTransactions.findFirst({
-        where: and(
-          eq(loyaltyTransactions.refOrderId, input.firstChildOrderId),
-          eq(loyaltyTransactions.kind, 'redeem'),
-        ),
-        columns: { id: true },
+      // The key is the order's, so a replayed placement finds this redeem instead of debiting twice.
+      await applyLoyaltyDelta(tx, {
+        consumerId: input.consumerId,
+        points: -input.cartPointsRedeemed,
+        kind: 'redeem',
+        actor: consumerActor(input.consumerId),
+        idempotencyKey: `order:${input.firstChildOrderId}:redeem`,
+        refOrderId: input.firstChildOrderId,
+        note: 'Redeemed at group placement',
       });
-      if (!priorRedeem) {
-        await applyLoyaltyDelta(tx, {
-          consumerId: input.consumerId,
-          points: -input.cartPointsRedeemed,
-          kind: 'redeem',
-          refOrderId: input.firstChildOrderId,
-          note: 'Redeemed at group placement',
-        });
-      }
     }
   });
 }
@@ -269,10 +251,11 @@ export async function placeGroupOrder(
 
   // ── Replay detection: the first bucket's child key marks a prior attempt.
   //    Reuse ITS group so a crash-resume fills the missing siblings in place. ──
-  const firstChild = await database.query.orders.findFirst({
-    where: eq(orders.idempotencyKey, childKey(input.idempotencyKey, storeIds[0]!)),
-    columns: { groupId: true },
-  });
+  const firstChild = await findOrderByIdempotencyKey(
+    database,
+    childKey(input.idempotencyKey, storeIds[0]!),
+    input.consumerId,
+  );
   let groupId: string;
   let freshGroup = false;
   if (firstChild) {
@@ -356,7 +339,11 @@ export async function placeGroupOrder(
     }
     // A fresh group that never got a child would be an orphan row — remove it.
     if (freshGroup && placed.length === 0) {
-      await database.delete(orderGroups).where(eq(orderGroups.id, groupId)).catch(() => {});
+      // A failed cleanup must not mask the placement error rethrown below; the empty group row is harmless.
+      await database
+        .delete(orderGroups)
+        .where(eq(orderGroups.id, groupId))
+        .catch((e: unknown) => console.error(`[group-order] could not remove empty group ${groupId}: ${e instanceof Error ? e.message : String(e)}`));
     }
     throw err;
   }

@@ -9,6 +9,8 @@ import {
   IdParam,
   ListDepositsQuery,
   ListDriversQuery,
+  ReimburseBody,
+  SuspendDriverBody,
 } from './drivers.validators.js';
 
 const adminDriversRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -54,6 +56,7 @@ const adminDriversRoutes: FastifyPluginAsyncZod = async (app) => {
         id: req.params.id,
         depositId: req.params.depositId,
         body: req.body,
+        requestId: req.id,
       }),
   );
 
@@ -69,16 +72,29 @@ const adminDriversRoutes: FastifyPluginAsyncZod = async (app) => {
         id: req.params.id,
         depositId: req.params.depositId,
         body: req.body,
+        requestId: req.id,
       }),
+  );
+
+  // Repay a driver the cash he paid out of pocket (his balance is negative).
+  app.post(
+    '/:id/cash/reimburse',
+    {
+      preHandler: requirePermission('drivers.manage'),
+      schema: { params: IdParam, body: ReimburseBody },
+    },
+    async (req) =>
+      ctrl.reimburseDriver({ auth: getAuth(req), id: req.params.id, body: req.body, requestId: req.id }),
   );
 
   app.post(
     '/:id/suspend',
     {
       preHandler: requirePermission('drivers.manage'),
-      schema: { params: IdParam },
+      schema: { params: IdParam, body: SuspendDriverBody },
     },
-    async (req) => ctrl.suspendDriver({ id: req.params.id }),
+    async (req) =>
+      ctrl.suspendDriver({ auth: getAuth(req), id: req.params.id, body: req.body, requestId: req.id }),
   );
 
   app.post(
@@ -87,7 +103,7 @@ const adminDriversRoutes: FastifyPluginAsyncZod = async (app) => {
       preHandler: requirePermission('drivers.manage'),
       schema: { params: IdParam },
     },
-    async (req) => ctrl.activateDriver({ id: req.params.id }),
+    async (req) => ctrl.activateDriver({ auth: getAuth(req), id: req.params.id, requestId: req.id }),
   );
 };
 

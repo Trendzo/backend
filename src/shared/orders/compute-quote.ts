@@ -14,7 +14,10 @@
  * (a snapshot read); the authoritative guard is the atomic reserve inside the
  * placement transaction.
  */
+import { assertOnlineSellingAllowed } from '@/shared/stores/online-selling.js';
+import { readTcsRateBp } from '@/shared/money/tcs.js';
 import { and, eq, inArray, sql } from 'drizzle-orm';
+import { loyaltyStanding } from '@/shared/loyalty/tier.js';
 import type { db as Db } from '@/db/client.js';
 import {
   addresses,
@@ -39,7 +42,6 @@ import type {
   CartLine,
   EngineConfig,
   EnginePromotion,
-  PricingBreakdown,
 } from '@/shared/discounts/types.js';
 import type {
   AppliedTo,
@@ -163,7 +165,6 @@ export async function resolveExplicitPromotions(
     couponCode?: string | undefined;
     voucherCode?: string | undefined;
     storeIdsInCart: string[];
-    consumerLoyaltyBalance: number;
     now?: Date | undefined;
   },
 ): Promise<{
@@ -173,7 +174,7 @@ export async function resolveExplicitPromotions(
   voucherCodeId?: string;
   voucherCodePromotionId?: string;
 }> {
-  const { consumer, isGuest, consumerLoyaltyBalance } = args;
+  const { consumer, isGuest } = args;
   const rejectedCodes: RejectedCode[] = [];
   const promoIds = new Set<string>();
   const explicitCodeByPromoId = new Map<string, { code: string; kind: 'coupon' | 'voucher' }>();
@@ -275,23 +276,9 @@ export async function resolveExplicitPromotions(
     }
   }
 
-  // G4: loyaltyTierFilter — derive consumer tier (guest = bronze).
+  // G4: loyaltyTierFilter. The consumer's tier is the one definition (lifetime points earned), a guest is bronze.
   if (enginePromos.some((p) => p.scope?.loyaltyTierFilter?.length)) {
-    const tierCfg = await database.query.platformConfig.findMany({
-      where: inArray(platformConfig.key, [
-        'loyalty_tier_silver_min',
-        'loyalty_tier_gold_min',
-        'loyalty_tier_platinum_min',
-      ]),
-    });
-    const silver = (tierCfg.find((c) => c.key === 'loyalty_tier_silver_min')?.value as number | undefined) ?? 500;
-    const gold   = (tierCfg.find((c) => c.key === 'loyalty_tier_gold_min')?.value   as number | undefined) ?? 2000;
-    const plat   = (tierCfg.find((c) => c.key === 'loyalty_tier_platinum_min')?.value as number | undefined) ?? 5000;
-    const consumerTier: 'bronze' | 'silver' | 'gold' | 'platinum' =
-      consumerLoyaltyBalance >= plat ? 'platinum'
-        : consumerLoyaltyBalance >= gold ? 'gold'
-        : consumerLoyaltyBalance >= silver ? 'silver'
-        : 'bronze';
+    const consumerTier = consumer ? (await loyaltyStanding(database, consumer.id)).tier : 'bronze';
     for (let i = enginePromos.length - 1; i >= 0; i--) {
       const filter = enginePromos[i]!.scope?.loyaltyTierFilter;
       if (filter?.length && !filter.includes(consumerTier)) {
@@ -393,6 +380,7 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
       `Store ${input.storeId} is not active (status='${store.status}')`,
     );
   }
+  assertOnlineSellingAllowed(store);
   // Retailer self-serve "stop accepting orders" toggle. Store stays browsable;
   // only placement is rejected until it auto-reopens (or the retailer reopens).
   if (!isAcceptingOrders(store)) {
@@ -405,9 +393,12 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
 
   let address: typeof addresses.$inferSelect | undefined;
   if (input.addressId) {
-    address = await database.query.addresses.findFirst({
-      where: eq(addresses.id, input.addressId),
-    });
+    // Scoped to the caller: an address id is not a capability. A guest has no addresses.
+    address = input.consumerId
+      ? await database.query.addresses.findFirst({
+          where: and(eq(addresses.id, input.addressId), eq(addresses.consumerId, input.consumerId)),
+        })
+      : undefined;
     if (!address) throw new AppError(404, ErrorCode.NotFound, 'Address not found');
   } else if (input.deliveryMethod !== 'pickup' && consumer) {
     // Fall back to the consumer's default address when caller omits addressId.
@@ -524,7 +515,6 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
         ...(input.couponCode !== undefined && { couponCode: input.couponCode }),
         ...(input.voucherCode !== undefined && { voucherCode: input.voucherCode }),
         storeIdsInCart: [store.id],
-        consumerLoyaltyBalance,
       });
   const enginePromos = resolved.enginePromos;
   const rejectedCodes = resolved.rejectedCodes;
@@ -570,8 +560,8 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
     });
   }
 
-  // ── Per-item allocations (proportional to line subtotal) ──
-  const lineAllocations = allocateDiscountsToLines(cartLines, breakdown);
+  // ── Per-item allocations and GST: priced once, per line, by the engine ──
+  const lineAllocations = breakdown.lines;
 
   // ── Per-line priced output (zero math on the client) ──
   const lines: PricedLine[] = cartLines.map((l) => {
@@ -652,60 +642,6 @@ export type QuoteContext = Awaited<ReturnType<typeof computeQuote>>;
 
 // ─────────────── helpers (moved from place-order.ts; shared by quote + placement) ───────────────
 
-export type LineAllocation = {
-  retailerPromo: number;
-  platformPromo: number;
-  coupon: number;
-  points: number;
-  gst: number;
-};
-
-/**
- * Allocate aggregate discounts + tax to individual lines proportionally to line subtotal.
- * Last line picks up rounding crumbs so totals reconcile.
- */
-export function allocateDiscountsToLines(
-  lines: CartLine[],
-  breakdown: PricingBreakdown,
-): Map<string, LineAllocation> {
-  const totalSubtotal = lines.reduce((s, l) => s + l.unitPricePaise * l.qty, 0);
-  const totalGst = breakdown.cgstPaise + breakdown.sgstPaise + breakdown.igstPaise;
-  const out = new Map<string, LineAllocation>();
-  let usedRetailer = 0;
-  let usedPlatform = 0;
-  let usedCoupon = 0;
-  let usedPoints = 0;
-  let usedGst = 0;
-
-  lines.forEach((l, idx) => {
-    const lineSubtotal = l.unitPricePaise * l.qty;
-    const isLast = idx === lines.length - 1;
-    const share = totalSubtotal === 0 ? 0 : lineSubtotal / totalSubtotal;
-    const alloc: LineAllocation = {
-      retailerPromo: isLast
-        ? breakdown.retailerPromoDiscountPaise - usedRetailer
-        : Math.floor(breakdown.retailerPromoDiscountPaise * share),
-      platformPromo: isLast
-        ? breakdown.platformPromoDiscountPaise - usedPlatform
-        : Math.floor(breakdown.platformPromoDiscountPaise * share),
-      coupon: isLast
-        ? breakdown.couponDiscountPaise - usedCoupon
-        : Math.floor(breakdown.couponDiscountPaise * share),
-      points: isLast
-        ? breakdown.loyaltyDiscountPaise - usedPoints
-        : Math.floor(breakdown.loyaltyDiscountPaise * share),
-      gst: isLast ? totalGst - usedGst : Math.floor(totalGst * share),
-    };
-    usedRetailer += alloc.retailerPromo;
-    usedPlatform += alloc.platformPromo;
-    usedCoupon += alloc.coupon;
-    usedPoints += alloc.points;
-    usedGst += alloc.gst;
-    out.set(l.lineId, alloc);
-  });
-  return out;
-}
-
 export async function loadEngineConfig(
   database: typeof Db,
   store: typeof retailerStores.$inferSelect,
@@ -717,7 +653,7 @@ export async function loadEngineConfig(
     'max_redeem_fraction_bp',
     'base_delivery_fee_table',
     'surge_multiplier',
-    'tcs_rate_bp',
+    'coupon_gst_mode',
   ];
   const rows = await database.query.platformConfig.findMany({
     where: inArray(platformConfig.key, keys),
@@ -738,7 +674,8 @@ export async function loadEngineConfig(
         try_and_buy: 9900,
       },
     surgeMultiplier: (map.get('surge_multiplier') as number) ?? 1.0,
-    tcsRateBp: (map.get('tcs_rate_bp') as number) ?? 100,
+    tcsRateBp: await readTcsRateBp(database),
+    couponGstMode: map.get('coupon_gst_mode') === 'customer' ? 'customer' : 'platform',
   };
   if (store.deliveryOverridePaise !== null) {
     cfg.deliveryOverridePaise = store.deliveryOverridePaise;

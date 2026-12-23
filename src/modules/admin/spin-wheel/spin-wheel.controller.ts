@@ -120,6 +120,7 @@ export async function patchWheel(input: { id: string; body: z.infer<typeof Patch
       }),
       ...(patch.guestSpinAllowed !== undefined && { guestSpinAllowed: patch.guestSpinAllowed }),
       ...(patch.claimWindowHours !== undefined && { claimWindowHours: patch.claimWindowHours }),
+      ...(patch.pointsBudget !== undefined && { pointsBudget: patch.pointsBudget }),
       ...(patch.validFrom !== undefined && { validFrom: patch.validFrom }),
       ...(patch.validUntil !== undefined && { validUntil: patch.validUntil }),
       updatedAt: new Date(),
@@ -157,6 +158,12 @@ export async function replaceSegments(input: { id: string; body: z.infer<typeof 
   }
 
   return db.transaction(async (tx) => {
+    // A spin points at its slice for good (the win, its reserved prize and its points all hang on it), so the
+    // slices of a wheel somebody has already spun cannot be swapped out: start a new wheel instead.
+    const [spun] = await tx.select({ id: spinPlays.id }).from(spinPlays).where(eq(spinPlays.wheelId, input.id)).limit(1);
+    if (spun) {
+      throw new AppError(409, ErrorCode.InvalidState, 'This wheel has already been spun, so its slices cannot be replaced. Create a new wheel for a new prize list.');
+    }
     const previous = await tx
       .select()
       .from(spinWheelSegments)

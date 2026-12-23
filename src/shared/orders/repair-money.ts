@@ -25,8 +25,6 @@ import { restoreRedeemedPointsOnCancel } from '@/shared/loyalty/grant.js';
 import { codGatewayRef } from '@/shared/payments/settle-cod.js';
 import {
   createRefundForCancellationTx,
-  finishCancellationRefund,
-  type CancellationRefund,
 } from '@/shared/refunds/create-cancellation-refund.js';
 
 export type RepairStep = 'cod' | 'refund' | 'points';
@@ -75,7 +73,7 @@ class DryRunRollback extends Error {
   }
 }
 
-async function inRepairTx<T>(database: typeof Db, dryRun: boolean, work: (tx: Parameters<Parameters<typeof Db.transaction>[0]>[0]) => Promise<T>): Promise<T> {
+export async function inRepairTx<T>(database: typeof Db, dryRun: boolean, work: (tx: Parameters<Parameters<typeof Db.transaction>[0]>[0]) => Promise<T>): Promise<T> {
   let out: { value: T } | undefined;
   try {
     await database.transaction(async (tx) => {
@@ -194,7 +192,6 @@ export async function repairStrandedOrderMoney(
         ),
       ),
     );
-  const toFinish: CancellationRefund[] = [];
   for (const o of paidCancelled) {
     if (!inScope('refund', o.id)) continue;
     try {
@@ -219,19 +216,11 @@ export async function repairStrandedOrderMoney(
           refundId: refund.refundId,
           totalRefundPaise: refund.totalRefundPaise,
         });
-        if (!dryRun) toFinish.push(refund);
       }
     } catch (err) {
       report.failed.push({ orderId: o.id, step: 'refund', error: (err as Error).message });
     }
   }
-  // After every transaction has committed: settle the tender legs, claw back, notify.
-  for (const refund of toFinish) {
-    await finishCancellationRefund(database, refund).catch((err) => {
-      report.failed.push({ orderId: refund.post.orderId, step: 'refund', error: (err as Error).message });
-    });
-  }
-
   // 3 ── cancelled, points redeemed, never given back ────────────────────────────────────────
   const redeemedCancelled = await database
     .select({ id: orders.id })

@@ -2,6 +2,7 @@ import { desc, eq, inArray } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
+  consumerLoyalty,
   consumerWallets,
   consumers,
   loyaltyTransactions,
@@ -10,8 +11,14 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
+import { gateMoneyAction } from '@/shared/approvals/gate.js';
+import { recordAudit } from '@/shared/audit.js';
+import { adminActor } from '@/shared/ledger/actor.js';
+import { ADMIN_MONEY_CAPS, assertWithinCap } from '@/shared/ledger/cap.js';
 import { applyLoyaltyDelta } from '@/shared/loyalty/apply-delta.js';
+import { loadLoyaltyConfig } from '@/shared/loyalty/grant.js';
+import { loyaltyStanding } from '@/shared/loyalty/tier.js';
+import { applyWalletDelta } from '@/shared/wallet/apply-delta.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
   ConsumerSearchQuery,
@@ -60,6 +67,8 @@ export async function patchConfig(input: {
 }) {
   const { auth, body: updates } = input;
   const updated: string[] = [];
+  const before: Record<string, unknown> = {};
+  const after: Record<string, unknown> = {};
 
   await db.transaction(async (tx) => {
     for (const [key, value] of Object.entries(updates)) {
@@ -69,6 +78,8 @@ export async function patchConfig(input: {
       const existing = await tx.query.platformConfig.findFirst({
         where: eq(platformConfig.key, k),
       });
+      before[k] = existing?.value ?? null;
+      after[k] = value;
       if (existing) {
         await tx
           .update(platformConfig)
@@ -87,6 +98,13 @@ export async function patchConfig(input: {
         });
       }
       updated.push(k);
+    }
+    // The point value and the earn rate set what every balance is worth, so a change is on the record.
+    if (updated.length > 0) {
+      await recordAudit(
+        { actor: auth, action: 'loyalty.config.update', resourceKind: 'platform_config', before, after },
+        { tx },
+      );
     }
   });
 
@@ -128,66 +146,54 @@ export async function getWallet(id: string) {
   return ok({ wallet, transactions: txns });
 }
 
+/**
+ * An admin credit or debit on a consumer's wallet. One transaction: the movement (through the wallet
+ * choke-point, keyed by the request's idempotency key), the cap, the maker-checker gate and the audit row.
+ * A replay of the same key returns the movement already made and neither re-gates nor re-audits it.
+ */
 export async function adjustWallet(input: {
   id: string;
   body: z.infer<typeof WalletAdjustBody>;
+  auth: Auth;
+  requestId?: string;
 }) {
-  const { id, body } = input;
-  const consumer = await db.query.consumers.findFirst({
-    where: eq(consumers.id, id),
-  });
-  if (!consumer) throw new AppError(404, ErrorCode.NotFound, 'Consumer not found');
+  const { id, body, auth } = input;
+  const result = await db.transaction(async (tx) => {
+    const consumer = await tx.query.consumers.findFirst({ where: eq(consumers.id, id), columns: { id: true } });
+    if (!consumer) throw new AppError(404, ErrorCode.NotFound, 'Consumer not found');
+    await assertWithinCap(tx, ADMIN_MONEY_CAPS.walletAdjust, body.amountPaise, 'A wallet adjustment');
 
-  // CAS loop — read wallet, write txn at the read version, retry on conflict.
-  // For an admin adjustment with a single writer, retries are highly unlikely.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const result = await db.transaction(async (tx) => {
-      let wallet = await tx.query.consumerWallets.findFirst({
-        where: eq(consumerWallets.consumerId, consumer.id),
-      });
-      if (!wallet) {
-        const [created] = await tx
-          .insert(consumerWallets)
-          .values({
-            id: newId(IdPrefix.WalletTx).replace(/^wtx_/, 'wlt_'),
-            consumerId: consumer.id,
-            balancePaise: 0,
-            version: 0,
-          })
-          .returning();
-        wallet = created!;
-      }
-      const newBalance = wallet.balancePaise + body.amountPaise;
-      if (newBalance < 0) {
-        throw new AppError(
-          409,
-          ErrorCode.ExceedsBalance,
-          `Adjustment would drop balance below zero (current ${wallet.balancePaise})`,
-        );
-      }
-      const newVersion = wallet.version + 1;
-      // CAS update — if version changed under us, this returns 0 rows.
-      const [updated] = await tx
-        .update(consumerWallets)
-        .set({ balancePaise: newBalance, version: newVersion, updatedAt: new Date() })
-        .where(eq(consumerWallets.id, wallet.id))
-        .returning();
-      if (!updated) throw new Error('cas_collision');
-      // Write the ledger row.
-      await tx.insert(walletTransactions).values({
-        id: newId(IdPrefix.WalletTx),
-        walletId: wallet.id,
-        kind: 'adjustment',
-        amountPaise: body.amountPaise,
-        balanceAfterPaise: newBalance,
-        walletVersionAfter: newVersion,
-        note: body.note,
-      });
-      return { walletId: wallet.id, balancePaise: newBalance };
+    const movement = await applyWalletDelta(tx, {
+      consumerId: id,
+      deltaPaise: body.amountPaise,
+      kind: 'adjustment',
+      actor: adminActor(auth.sub),
+      idempotencyKey: `admin:${body.idempotencyKey}`,
+      note: body.reason,
+      insufficientMessage: 'Adjustment would drop the wallet balance below zero',
     });
-    return ok(result);
-  }
-  throw new AppError(503, ErrorCode.InternalError, 'wallet adjust failed after retries');
+    if (!movement) throw AppError.validation('Amount must be non-zero');
+    if (!movement.replayed) {
+      await gateMoneyAction(tx, {
+        auth,
+        action: 'wallet.adjust',
+        resourceKind: 'consumer_wallet',
+        resourceId: movement.walletId,
+        approval: {
+          kind: 'wallet_adjust',
+          subjectId: id,
+          payload: { consumerId: id, amountPaise: body.amountPaise, idempotencyKey: body.idempotencyKey },
+          amountPaise: Math.abs(body.amountPaise),
+          approvalId: body.approvalId,
+          reason: body.reason,
+        },
+        after: { consumerId: id, amountPaise: body.amountPaise, balanceAfterPaise: movement.balanceAfterPaise },
+        ...(input.requestId && { requestId: input.requestId }),
+      });
+    }
+    return { walletId: movement.walletId, balancePaise: movement.balanceAfterPaise, replayed: movement.replayed };
+  });
+  return ok(result);
 }
 
 export async function getLoyalty(id: string) {
@@ -196,47 +202,61 @@ export async function getLoyalty(id: string) {
     orderBy: desc(loyaltyTransactions.at),
     limit: 50,
   });
-  // Balance = balanceAfterPoints of the most recent txn (or 0 if none).
-  const balancePoints = txns[0]?.balanceAfterPoints ?? 0;
-  // Tier — simple thresholds per spec line 242 (tunable later).
-  const earned = txns
-    .filter((t) => t.kind === 'earn' || t.kind === 'bonus' || t.kind === 'refund_credit')
-    .reduce((s, t) => s + Math.max(0, t.points), 0);
-  const tier =
-    earned >= 5000
-      ? 'platinum'
-      : earned >= 2000
-        ? 'gold'
-        : earned >= 500
-          ? 'silver'
-          : 'bronze';
-  return ok({ balancePoints, lifetimeEarned: earned, tier, transactions: txns });
+  // The balance is the projection the ledger is kept in step with, not "the latest of the 50 rows shown".
+  const acct = await db.query.consumerLoyalty.findFirst({ where: eq(consumerLoyalty.consumerId, id) });
+  const standing = await loyaltyStanding(db, id);
+  return ok({
+    balancePoints: acct?.balancePoints ?? 0,
+    lifetimeEarned: standing.lifetimeEarnedPoints,
+    tier: standing.tier,
+    nextTier: standing.nextTier,
+    pointsToNextTier: standing.pointsToNextTier,
+    transactions: txns,
+  });
 }
 
 export async function adjustLoyalty(input: {
   id: string;
   body: z.infer<typeof LoyaltyAdjustBody>;
+  auth: Auth;
+  requestId?: string;
 }) {
-  const { id, body } = input;
-  const consumer = await db.query.consumers.findFirst({
-    where: eq(consumers.id, id),
-  });
-  if (!consumer) throw new AppError(404, ErrorCode.NotFound, 'Consumer not found');
+  const { id, body, auth } = input;
+  const result = await db.transaction(async (tx) => {
+    const consumer = await tx.query.consumers.findFirst({ where: eq(consumers.id, id), columns: { id: true } });
+    if (!consumer) throw new AppError(404, ErrorCode.NotFound, 'Consumer not found');
+    // Points are gated by what they are worth, so the same thresholds mean the same money as for the wallet.
+    const { pointValuePaise } = await loadLoyaltyConfig(tx);
+    const valuePaise = Math.abs(body.points) * pointValuePaise;
+    await assertWithinCap(tx, ADMIN_MONEY_CAPS.loyaltyAdjust, valuePaise, 'A points adjustment');
 
-  // Route through the CAS-guarded balance row; applyLoyaltyDelta rejects an adjustment that
-  // would drive the balance below zero (409 InsufficientPoints).
-  const created = await db.transaction(async (tx) => {
-    await applyLoyaltyDelta(tx, {
-      consumerId: consumer.id,
+    const movement = await applyLoyaltyDelta(tx, {
+      consumerId: id,
       points: body.points,
       kind: 'adjustment',
-      note: body.note,
+      actor: adminActor(auth.sub),
+      idempotencyKey: `admin:${body.idempotencyKey}`,
+      note: body.reason,
     });
-    const row = await tx.query.loyaltyTransactions.findFirst({
-      where: eq(loyaltyTransactions.consumerId, consumer.id),
-      orderBy: desc(loyaltyTransactions.at),
-    });
-    return row!;
+    if (!movement.replayed) {
+      await gateMoneyAction(tx, {
+        auth,
+        action: 'loyalty.adjust',
+        resourceKind: 'consumer_loyalty',
+        resourceId: id,
+        approval: {
+          kind: 'loyalty_adjust',
+          subjectId: id,
+          payload: { consumerId: id, points: body.points, idempotencyKey: body.idempotencyKey },
+          amountPaise: valuePaise,
+          approvalId: body.approvalId,
+          reason: body.reason,
+        },
+        after: { consumerId: id, points: body.points, balanceAfter: movement.balanceAfter },
+        ...(input.requestId && { requestId: input.requestId }),
+      });
+    }
+    return { balancePoints: movement.balanceAfter, replayed: movement.replayed };
   });
-  return ok(created);
+  return ok(result);
 }

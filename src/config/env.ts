@@ -107,7 +107,13 @@ const EnvSchema = z
     // rather than inventing one.
     PUBLIC_SUPPORT_HOURS: z.string().optional(),
 
-    TCS_RATE_BP: z.coerce.number().int().nonnegative().default(100),
+    // ClosetX's own legal identity: the seller on the commission invoices it issues to retailers.
+    // Required in production (config/production-readiness.ts); there is no placeholder to fall back on.
+    PLATFORM_LEGAL_NAME: z.string().trim().optional(),
+    PLATFORM_GSTIN: z.string().trim().toUpperCase().optional(),
+    PLATFORM_ADDRESS: z.string().trim().optional(),
+    // Two-digit GST state code (e.g. 27), the same form as retailer_stores.state_code: it decides CGST+SGST vs IGST.
+    PLATFORM_STATE_CODE: z.string().trim().toUpperCase().optional(),
 
     // Cloudinary — the legacy media provider, kept while the S3 migration runs.
     // Optional at boot so dev environments without media work, but uploads 503 until

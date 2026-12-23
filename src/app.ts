@@ -83,6 +83,7 @@ import adminInvoicingRoutes from '@/modules/admin/invoicing/invoicing.routes.js'
 import adminWalletRoutes from '@/modules/admin/wallet/wallet.routes.js';
 import adminPostPayoutRecoveryRoutes from '@/modules/admin/recovery/recovery.routes.js';
 import adminMoneyApprovalsRoutes from '@/modules/admin/money-approvals/money-approvals.routes.js';
+import adminFinanceHealthRoutes from '@/modules/admin/finance-health/finance-health.routes.js';
 import adminPayoutHoldsRoutes from '@/modules/admin/payout-holds/payout-holds.routes.js';
 import adminPayoutAdjustmentsRoutes from '@/modules/admin/payout-adjustments/payout-adjustments.routes.js';
 import retailerReportsRoutes from '@/modules/retailer/reports/reports.routes.js';
@@ -363,6 +364,7 @@ export function buildApp() {
       await api.register(adminPostPayoutRecoveryRoutes, { prefix: '/admin' });
       await api.register(adminPayoutHoldsRoutes, { prefix: '/admin' });
       await api.register(adminMoneyApprovalsRoutes, { prefix: '/admin' });
+      await api.register(adminFinanceHealthRoutes, { prefix: '/admin' });
       await api.register(adminPayoutAdjustmentsRoutes, { prefix: '/admin' });
       // §7 AI Catalog
       await api.register(retailerAiCatalogRoutes, { prefix: '/retailer' });

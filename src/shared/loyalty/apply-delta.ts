@@ -7,13 +7,19 @@
  * index is a belt-and-suspenders integrity guard against any duplicate-version bug.
  *
  * Every loyalty writer (earn, redeem, refund credit/clawback, referral bonus, admin
- * adjustment) MUST route through here — never insert into loyalty_transactions directly.
+ * adjustment) MUST route through here — never insert into loyalty_transactions directly (a test
+ * fails if any other file does).
+ *
+ * Every movement names its actor and carries one idempotency key, looked up under the balance
+ * lock: the same key with the same request returns the movement already made (a retried request
+ * or a re-delivered outbox job cannot grant twice); the same key with a different request is a 409.
  */
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { consumerLoyalty, loyaltyTransactions } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
+import { actorColumns, type LedgerActor } from '@/shared/ledger/actor.js';
 
 type Tx = Parameters<Parameters<typeof Db.transaction>[0]>[0];
 
@@ -46,11 +52,13 @@ export async function applyLoyaltyDelta(
     consumerId: string;
     points: number; // signed: + credit, - debit
     kind: LoyaltyKind;
+    actor: LedgerActor;
+    /** Names the movement, e.g. `order:<id>:earn`. Identical requests carry identical keys. */
+    idempotencyKey: string;
     refOrderId?: string | null;
     note?: string | null;
-    expiresAt?: Date | null;
   },
-): Promise<{ balanceAfter: number; balanceVersionAfter: number }> {
+): Promise<{ balanceAfter: number; balanceVersionAfter: number; replayed: boolean }> {
   await ensureLoyaltyAccount(tx, args.consumerId);
 
   // Lock the balance row: concurrent loyalty writers for this consumer queue behind us and
@@ -61,6 +69,23 @@ export async function applyLoyaltyDelta(
     .where(eq(consumerLoyalty.consumerId, args.consumerId))
     .for('update');
   if (!acct) throw new AppError(500, ErrorCode.InternalError, 'Loyalty account vanished');
+
+  const [prior] = await tx
+    .select()
+    .from(loyaltyTransactions)
+    .where(
+      and(
+        eq(loyaltyTransactions.consumerId, args.consumerId),
+        eq(loyaltyTransactions.idempotencyKey, args.idempotencyKey),
+      ),
+    )
+    .limit(1);
+  if (prior) {
+    if (prior.kind !== args.kind || prior.points !== args.points) {
+      throw new AppError(409, ErrorCode.IdempotencyConflict, 'This key was already used for a different points movement');
+    }
+    return { balanceAfter: prior.balanceAfterPoints, balanceVersionAfter: prior.balanceVersionAfter, replayed: true };
+  }
 
   const newBalance = acct.balancePoints + args.points;
   if (newBalance < 0) {
@@ -81,8 +106,9 @@ export async function applyLoyaltyDelta(
     balanceAfterPoints: newBalance,
     balanceVersionAfter: newVersion,
     refOrderId: args.refOrderId ?? null,
+    ...actorColumns(args.actor),
+    idempotencyKey: args.idempotencyKey,
     note: args.note ?? null,
-    expiresAt: args.expiresAt ?? null,
   });
-  return { balanceAfter: newBalance, balanceVersionAfter: newVersion };
+  return { balanceAfter: newBalance, balanceVersionAfter: newVersion, replayed: false };
 }

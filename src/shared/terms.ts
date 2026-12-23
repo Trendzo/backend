@@ -12,13 +12,21 @@ export const LEGAL_DOC_LABELS: Record<LegalDocKind, string> = {
 };
 
 /**
+ * Version 2 of the Retailer Terms added this clause: ClosetX generates the tax documents in the retailer's name,
+ * so the retailer must have agreed that she is their issuer. Migration 0116 appends the same text to the published
+ * terms row, so every store re-accepts before it goes live or publishes again.
+ */
+export const TAX_DOCUMENTS_CLAUSE =
+  '8. Tax documents. ClosetX prepares the tax invoices and credit notes for your sales as your tool, in your name and under your GSTIN, from the facts of each order; you are the issuer and stay responsible for them and for your own GST returns. Documents are numbered in one series per type per financial year and are never edited once issued: a correction is a credit note and a new document. Online orders are supplies made through an e-commerce operator, which collects tax at source (TCS) on them. Where ClosetX funds a coupon, your invoice shows the full value of the supply and ClosetX reimburses the discount. Stores registered under the composition scheme sell at the counter only.';
+
+/**
  * Bootstrap Retailer Terms — used until an admin publishes the first version into
  * `retailer_terms`. Once admins publish versions, the latest DB row is authoritative
  * and this constant is no longer served.
  */
 export const RETAILER_TERMS = {
-  version: '2026-08-12',
-  label: 'Version 1',
+  version: '2026-12-21',
+  label: 'Version 2',
   shortText: [
     'Retailer Terms & Conditions — summary',
     '',
@@ -29,6 +37,7 @@ export const RETAILER_TERMS = {
     '5. Data. You grant the platform the rights needed to operate the marketplace (display listings, process orders/payments, provide support). Buyer data is provided only to fulfil orders and must not be misused.',
     '6. Suspension & termination. The platform may suspend or terminate a store or account for policy, legal or risk reasons; you may exit subject to settling open orders and dues.',
     '7. Changes. These terms are versioned; continued use after a new version requires re-acceptance.',
+    TAX_DOCUMENTS_CLAUSE,
     '',
     'By accepting you confirm you have read and agree to the full Retailer Terms.',
   ].join('\n'),

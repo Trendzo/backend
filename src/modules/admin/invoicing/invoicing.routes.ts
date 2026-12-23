@@ -1,37 +1,17 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
-import { requireAuth } from '@/shared/auth/middleware.js';
+import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
 import * as ctrl from './invoicing.controller.js';
 import {
   GenerateGstReturnBody,
   IssueCommissionInvoiceBody,
+  RepairDocumentsBody,
   IssueCreditNoteBody,
   IssueInvoiceBody,
-  LegalEntityParam,
-  UpdateNumberingBody,
 } from './invoicing.validators.js';
 
 const adminInvoicingRoutes: FastifyPluginAsyncZod = async (app) => {
   app.addHook('preHandler', requireAuth('admin'));
-
-  app.get(
-    '/invoice-numbering',
-    { preHandler: requirePermission('invoicing.numbering.edit') },
-    async () => ctrl.listInvoiceNumbering(),
-  );
-
-  app.put(
-    '/invoice-numbering/:legalEntityId',
-    {
-      preHandler: requirePermission('invoicing.numbering.edit'),
-      schema: { params: LegalEntityParam, body: UpdateNumberingBody },
-    },
-    async (req) =>
-      ctrl.updateInvoiceNumbering({
-        legalEntityId: req.params.legalEntityId,
-        body: req.body,
-      }),
-  );
 
   app.get(
     '/gst-returns',
@@ -51,28 +31,34 @@ const adminInvoicingRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/invoices/issue',
     {
-      preHandler: requirePermission('invoicing.numbering.edit'),
+      preHandler: requirePermission('invoicing.issue'),
       schema: { body: IssueInvoiceBody },
     },
-    async (req) => ctrl.issueInvoiceManual({ body: req.body }),
+    async (req) => ctrl.issueInvoiceManual({ auth: getAuth(req), body: req.body }),
   );
 
   app.post(
     '/credit-notes/issue',
     {
-      preHandler: requirePermission('invoicing.numbering.edit'),
+      preHandler: requirePermission('invoicing.issue'),
       schema: { body: IssueCreditNoteBody },
     },
-    async (req) => ctrl.issueCreditNoteManual({ body: req.body }),
+    async (req) => ctrl.issueCreditNoteManual({ auth: getAuth(req), body: req.body }),
   );
 
   app.post(
     '/invoices/commission/issue',
     {
-      preHandler: requirePermission('invoicing.numbering.edit'),
+      preHandler: requirePermission('invoicing.issue'),
       schema: { body: IssueCommissionInvoiceBody },
     },
-    async (req) => ctrl.issueCommissionInvoiceManual({ body: req.body }),
+    async (req) => ctrl.issueCommissionInvoiceManual({ auth: getAuth(req), body: req.body }),
+  );
+
+  app.post(
+    '/invoices/repair',
+    { preHandler: requirePermission('invoicing.issue'), schema: { body: RepairDocumentsBody } },
+    async (req) => ctrl.repairDocumentsManual({ auth: getAuth(req), body: req.body, requestId: req.id }),
   );
 };
 

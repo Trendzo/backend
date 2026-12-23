@@ -5,6 +5,9 @@
  * Nothing here touches the DB. The orchestrator will be called by Phase 7 checkout AND
  * by the admin Promotion Preview tool. Both feed the same shape.
  */
+import type { CouponGstMode, LinePricing } from './line-pricing.js';
+import type { Scope } from '../promotions/schemas.js';
+
 import type {
   AppliedTo,
   ClubbingDefaultValue,
@@ -58,7 +61,7 @@ export type EnginePromotion = {
   /** Who bears the discount: only platform-funded discounts are reimbursed to the retailer. */
   fundedBy: 'retailer' | 'platform';
   config: PromotionConfig;
-  scope: import('../promotions/schemas.js').Scope;
+  scope: Scope;
   stackableWith: string[];
   nonStackable: string[];
   /** Voucher code id that resolved to this promo (if any). Used in the audit trail. */
@@ -94,6 +97,8 @@ export type EngineConfig = {
   convenienceFeePaise?: number | undefined;
   /** TCS basis points withheld per transaction (passthrough — surfaced in breakdown). */
   tcsRateBp: number;
+  /** Who bears the GST on a platform-funded discount. One global switch (`coupon_gst_mode`). */
+  couponGstMode: CouponGstMode;
 };
 
 /** Output of evaluating one promotion against the cart. */
@@ -135,7 +140,15 @@ export type PricingBreakdown = {
   loyaltyDiscountPaise: number;
   shippingSubsidyPaise: number;
   postPromoSubtotalPaise: number;
+  /** What the customer pays for the goods before tax: the price after every discount. */
   taxBasePaise: number;
+  /** Value of supply: what the GST invoice is written on (price less only the retailer-funded discount). */
+  supplyValuePaise: number;
+  /** ClosetX-paid GST on its own discounts ('platform' mode); 0 in 'customer' mode. */
+  gstTopUpPaise: number;
+  couponGstMode: CouponGstMode;
+  /** Per-line discount allocation and GST, keyed by cart line id. */
+  lines: Map<string, LinePricing>;
   cgstPaise: number;
   sgstPaise: number;
   igstPaise: number;

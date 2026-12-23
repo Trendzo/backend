@@ -13,17 +13,21 @@
  */
 import { and, eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
+import type { InTx } from '@/shared/db/in-tx.js';
 import { heldItems, orderItems, platformConfig, returns } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import type { ActorType } from '@/shared/orders/state-machine.js';
 import {
   createRefundForReturnsTx,
-  settleRefundPostCommit,
 } from '@/shared/refunds/create-refund.js';
 import { applyAcceptedReturnStockEffect } from '@/shared/returns/restock.js';
 import { recomputeAfterPartialReturn } from '@/shared/orders/recompute-on-return.js';
 import { finalizeReturnedOrder } from '@/shared/orders/finalize-return.js';
+
+function logPostAccept(step: 'recompute' | 'finalize', orderId: string, err: unknown): void {
+  console.error(`[returns] post-accept ${step} failed for order ${orderId}: ${err instanceof Error ? err.message : String(err)}`);
+}
 
 export async function verifyReturn(
   database: typeof Db,
@@ -36,6 +40,8 @@ export async function verifyReturn(
     actor: { type: ActorType; id: string };
     /** When set, retailer-side caller asserting ownership. */
     expectedStoreId?: string | undefined;
+    /** Runs inside the decision's transaction (see `InTx`). */
+    inTx?: InTx | undefined;
   },
 ): Promise<{
   returnId: string;
@@ -101,18 +107,21 @@ export async function verifyReturn(
         variantId: ret.orderItem.variantId,
         qty: ret.orderItem.qty,
       });
-      return createRefundForReturnsTx(tx, {
+      const created = await createRefundForReturnsTx(tx, {
         orderId: order.id,
         returnIds: [input.returnId],
         reason: input.reasonNote ?? `Accepted return ${input.returnId}`,
         actor: input.actor,
       });
+      await input.inTx?.(tx);
+      return created;
     });
-    // Network + cross-module effects only — never throws, so a gateway hiccup cannot
-    // undo an accept that is already durable.
-    if (post) await settleRefundPostCommit(database, post);
-    await recomputeAfterPartialReturn(database, order.id).catch(() => undefined);
-    await finalizeReturnedOrder(database, order.id, input.actor).catch(() => undefined);
+    // The gateway leg, loyalty credit-back and credit note were queued in the accept transaction
+    // (outbox), so a gateway hiccup can neither undo this accept nor be forgotten.
+    // The return is accepted and refunded (committed above). These two only tidy the order's own totals and
+    // status; the lifecycle sweeps redo both, so a failure here is logged for the sweep to retry.
+    await recomputeAfterPartialReturn(database, order.id).catch((e: unknown) => logPostAccept('recompute', order.id, e));
+    await finalizeReturnedOrder(database, order.id, input.actor).catch((e: unknown) => logPostAccept('finalize', order.id, e));
     return {
       returnId: input.returnId,
       decision: 'accepted',
@@ -149,6 +158,7 @@ export async function verifyReturn(
       status: 'holding',
       holdingWindowExpiresAt: expiresAt,
     });
+    await input.inTx?.(tx);
   });
   return { returnId: input.returnId, decision: 'rejected', refundId: null, heldItemId: heldId };
 }

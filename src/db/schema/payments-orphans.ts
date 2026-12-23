@@ -27,6 +27,12 @@ export const gatewayCaptureOrphans = pgTable(
   'gateway_capture_orphans',
   {
     id: text('id').primaryKey(),
+    /**
+     * `<gateway payment id>|<payment row id, or empty>` — one orphan per (capture, payment row). A group
+     * checkout is ONE capture across N rows; keying on the capture alone kept only the first orphaned
+     * child and refunded only its slice.
+     */
+    orphanKey: text('orphan_key').notNull(),
     gatewayOrderId: text('gateway_order_id').notNull(),
     gatewayPaymentId: text('gateway_payment_id').notNull(),
     paymentId: text('payment_id').references(() => payments.id, { onDelete: 'set null' }),
@@ -38,6 +44,11 @@ export const gatewayCaptureOrphans = pgTable(
     gatewayRefundRef: text('gateway_refund_ref'),
     failureMessage: text('failure_message'),
     attempts: integer('attempts').notNull().default(0),
+    /**
+     * Bumped on every definitive refund failure. The refund's key at the gateway carries it, so a retry
+     * after a bounce is a new refund rather than a lookup that finds the failed one again.
+     */
+    refundGeneration: integer('refund_generation').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true, mode: 'date' }),
     resolvedAt: timestamp('resolved_at', { withTimezone: true, mode: 'date' }),
@@ -47,8 +58,12 @@ export const gatewayCaptureOrphans = pgTable(
     resolutionNote: text('resolution_note'),
   },
   (t) => ({
-    // One row per captured payment — this is what makes webhook replays a no-op.
-    paymentRefUniq: uniqueIndex('gateway_capture_orphans_payment_ref_uniq').on(t.gatewayPaymentId),
+    // One row per (capture, payment row) — this is what makes webhook replays a no-op.
+    keyUniq: uniqueIndex('gateway_capture_orphans_key_uniq').on(t.orphanKey),
+    gatewayPaymentIdx: index('gateway_capture_orphans_gateway_payment_idx').on(t.gatewayPaymentId),
+    refundRefIdx: index('gateway_capture_orphans_refund_ref_idx')
+      .on(t.gatewayRefundRef)
+      .where(sql`${t.gatewayRefundRef} IS NOT NULL`),
     openIdx: index('gateway_capture_orphans_open_idx')
       .on(t.status)
       .where(sql`${t.resolvedAt} IS NULL`),

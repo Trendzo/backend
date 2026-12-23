@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { GstinValueSchema } from '@/shared/validation/gstin.js';
 
 // Mirrors the order core's enums (see modules/admin/orders/orders.validators.ts),
 // minus what a consumer must not be able to ask for.
@@ -18,6 +19,9 @@ export const DeliveryMethodEnum = z.enum(['express', 'standard', 'pickup', 'try_
  * genuinely debits a card balance.
  */
 export const PaymentMethodEnum = z.enum(['upi', 'card', 'cod', 'wallet']);
+
+/** A real GSTIN (shape, state code, check character); the database repeats the shape check. */
+const BuyerGstinSchema = GstinValueSchema;
 
 export const OrderIdParam = z.object({ id: z.string() });
 
@@ -69,6 +73,8 @@ export const PaymentFailedBody = z.object({
 
 export const PlaceOrderBody = QuoteBody.extend({
   idempotencyKey: z.string().min(1).optional(),
+  // A business buyer's GSTIN: the invoice is issued to it (B2B), not to the consumer.
+  buyerGstin: BuyerGstinSchema.optional(),
   // §9 pickup slot snap — required for real consumer pickup orders.
   pickupSlotId: z.string().min(1).optional(),
   pickupSlotStart: z.coerce.date().optional(),

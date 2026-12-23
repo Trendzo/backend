@@ -22,14 +22,15 @@
  *                               moves zero money and zero stock)
  *   9. return-leg rot    ALERTS order stuck in returning_to_store; arrival is a refund
  *                               trigger, so only a human may assert it
- *  10. refund integrity  MIXED  alert on accepted-but-unrefunded, retry stalled tender legs
+ *  10. refund integrity  ALERTS accepted-but-unrefunded (the outbox is the only refund executor)
  *  11. paid-not-routed   ACTS   finish an advance a captured payment already earned
  *
  * Ordering note (sweep 2): the wallet portion is debited inside the placement tx
- * even when the gateway remainder never succeeds — cancelOrder restores it. A
- * late gateway success after a sweep-cancel surfaces via payments-recon as a
- * discrepancy; `payment_abandon_minutes` (default 30) comfortably exceeds real
- * gateway pending windows.
+ * even when the gateway remainder never succeeds — cancelOrder restores it.
+ * Stale payments ASK THE GATEWAY before cancelling (`checkOrderAgainstGateway`): a customer who
+ * paid while the webhook was lost keeps their order, and an unreachable gateway means "skip",
+ * never "cancel". A capture that still lands after a cancel becomes an orphan and is refunded.
+ * `payment_abandon_minutes` (default 30) comfortably exceeds real gateway pending windows.
  */
 import { and, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
@@ -40,7 +41,6 @@ import {
   orderTransitions,
   orders,
   payments,
-  refundDisbursements,
   refundLines,
   retailerStores,
   returns,
@@ -48,9 +48,9 @@ import {
 } from '@/db/schema/index.js';
 import { readConfigNumber } from '@/shared/config/read.js';
 import { markExpired } from '@/shared/held-items/dispositions.js';
+import { checkOrderAgainstGateway } from '@/shared/payments/gateway-check.js';
 import { orderPaidPaise } from '@/shared/payments/payment-truth.js';
 import { advanceOrderAfterCapture } from '@/shared/payments/settle-gateway.js';
-import { settleTenderDisbursement } from '@/shared/refunds/disburse-tender.js';
 import { sweepKycDeadlines } from '@/shared/kyc/sweep.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
 import { notifyConsumer } from '@/shared/notify-consumer.js';
@@ -231,6 +231,9 @@ export async function sweepStalePayments(
         columns: { id: true },
       });
       if (paid) continue; // capture landed — the normal flow owns it now
+      // Our rows are not the whole truth: the customer may have paid while the webhook was lost.
+      // Ask the gateway; cancel only when it positively reports no capture (never on an error).
+      if ((await checkOrderAgainstGateway(database, o.id)) !== 'unpaid') continue;
       await cancelOrder(database, {
         orderId: o.id,
         actorType: 'system',
@@ -264,6 +267,8 @@ export async function sweepStalePayments(
     try {
       const entered = await lastEnteredStatusAt(database, o.id, 'payment_failed');
       if (entered && entered.getTime() > failedCutoff.getTime()) continue;
+      // A failed first attempt can be followed by a successful one whose webhook never arrived.
+      if ((await checkOrderAgainstGateway(database, o.id)) !== 'unpaid') continue;
       await cancelOrder(database, {
         orderId: o.id,
         actorType: 'system',
@@ -527,7 +532,7 @@ export async function sweepDispatchRot(
         actorId: 'system',
         reason: 'dispatch_auto_unassigned',
         metadata: { driverId, assignedAt: o.agentAssignedAt?.toISOString() ?? null },
-      }).catch(() => undefined);
+      }).catch((e: unknown) => console.error(`[dispatch-sweep] could not log the unassign marker for order ${o.id}: ${e instanceof Error ? e.message : String(e)}`));
       await notifyAllAdmins({
         kind: 'system',
         title: 'Driver auto-unassigned — order back in pool',
@@ -857,25 +862,21 @@ export async function sweepReturnLegRot(database: typeof Db): Promise<number> {
 /* ── 10. Refund integrity ────────────────────────────────────────────────── */
 
 /**
- * Two safety nets behind the refund machinery.
- *
- * Phase A — a return accepted with no refund line. ALERT ONLY: whether a refund is
+ * Safety net behind the refund machinery: a return accepted with no refund line. ALERT ONLY: whether a refund is
  * owed depends on whether a cancellation refund already covered the item, and a
  * duplicate refund is a worse failure than a late one. Since refund creation now
  * commits inside the accept transaction this can only fire on pre-fix rows — which is
  * exactly what a watchdog is for.
  *
- * Phase B — a tender leg still `pending` long after it was raised. ACTS: the refund
- * decision is already persisted, so this only completes it, and the settler passes
- * `idempotencyKey = disbursementId` so a gateway retry cannot double-pay. Cash and
- * manual-payout legs are deliberately excluded — they wait for a human.
+ *
+ * There is deliberately no second phase that re-drives stalled gateway legs: the outbox
+ * (`refund.tender_leg`) is the only executor of a refund leg, and a second executor racing it is
+ * how a customer gets paid twice.
  */
 export async function sweepRefundIntegrity(database: typeof Db): Promise<{
   missingRefundAlerts: number;
-  disbursementsRetried: number;
 }> {
   let missingRefundAlerts = 0;
-  let disbursementsRetried = 0;
 
   const acceptedCutoff = new Date(Date.now() - 15 * 60_000);
   const accepted = await database.query.returns.findMany({
@@ -919,44 +920,7 @@ export async function sweepRefundIntegrity(database: typeof Db): Promise<{
     }
   }
 
-  const staleMinutes = await readConfigNumber(database, 'refund_disbursement_stale_minutes', 15);
-  const stalled = await database.query.refundDisbursements.findMany({
-    where: and(
-      eq(refundDisbursements.status, 'pending'),
-      eq(refundDisbursements.destination, 'original_tender'),
-      lt(refundDisbursements.initiatedAt, new Date(Date.now() - staleMinutes * 60_000)),
-    ),
-    columns: {
-      id: true,
-      refundId: true,
-      amountPaise: true,
-      sourcePaymentId: true,
-      destination: true,
-    },
-    limit: BATCH,
-  });
-  for (const d of stalled) {
-    try {
-      const source = d.sourcePaymentId
-        ? await database.query.payments.findFirst({
-            where: eq(payments.id, d.sourcePaymentId),
-            columns: { gatewayRef: true },
-          })
-        : null;
-      await settleTenderDisbursement(database, {
-        refundId: d.refundId,
-        disbursementId: d.id,
-        amountPaise: d.amountPaise,
-        sourceGatewayRef: source?.gatewayRef ?? null,
-        destination: 'original_tender',
-      });
-      disbursementsRetried += 1;
-    } catch (e) {
-      console.error(`[lifecycle-sweep] refund-retry ${d.id}: ${(e as Error).message}`);
-    }
-  }
-
-  return { missingRefundAlerts, disbursementsRetried };
+  return { missingRefundAlerts };
 }
 
 /* ── 11. Paid but not routed ─────────────────────────────────────────────── */
@@ -1009,7 +973,6 @@ export type SweepCounts = {
   returnsWithdrawn: number;
   returnLegAlerted: number;
   refundMissingAlerts: number;
-  disbursementsRetried: number;
   paidNotRouted: number;
 };
 
@@ -1031,7 +994,6 @@ const ZERO_COUNTS: SweepCounts = {
   returnsWithdrawn: 0,
   returnLegAlerted: 0,
   refundMissingAlerts: 0,
-  disbursementsRetried: 0,
   paidNotRouted: 0,
 };
 
@@ -1110,7 +1072,6 @@ export async function runLifecycleSweeps(database: typeof Db): Promise<SweepCoun
     try {
       const r = await sweepRefundIntegrity(database);
       counts.refundMissingAlerts = r.missingRefundAlerts;
-      counts.disbursementsRetried = r.disbursementsRetried;
     } catch (e) {
       console.error(`[lifecycle-sweep] refund-integrity failed: ${(e as Error).message}`);
     }

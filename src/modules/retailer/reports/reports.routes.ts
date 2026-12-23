@@ -6,7 +6,10 @@ import { toCsv } from '@/shared/reports/meta.js';
 import * as ctrl from './reports.controller.js';
 import * as gstCtrl from './gst-reports.controller.js';
 
+const PeriodParam = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'period must be YYYY-MM');
+
 const GstPeriodQuery = z.object({
+  period: PeriodParam.optional(),
   since: z.string().datetime().optional(),
   until: z.string().datetime().optional(),
   channel: z.enum(['all', 'pos', 'online']).optional(),
@@ -192,7 +195,7 @@ const retailerReportsRoutes: FastifyPluginAsyncZod = async (app) => {
     async (req) => ctrl.getPlatformPromoCommission({ auth: getAuth(req) }),
   );
 
-  // ── GST filing-support (offline counter / POS sales) ──
+  // ── GST filing-support: built from the seller's issued invoices and credit notes ──
   app.get(
     '/reports/gst/summary',
     { preHandler: requirePermission('reports.view'), schema: { querystring: GstPeriodQuery } },
@@ -203,6 +206,25 @@ const retailerReportsRoutes: FastifyPluginAsyncZod = async (app) => {
     '/reports/gst/hsn-summary',
     { preHandler: requirePermission('reports.view'), schema: { querystring: GstPeriodQuery } },
     async (req) => gstCtrl.getGstHsnSummary({ auth: getAuth(req), query: req.query }),
+  );
+
+  // The return itself, one Indian calendar month: as tables, and as a CSV to hand to a bookkeeper.
+  app.get(
+    '/reports/gst/gstr1',
+    { preHandler: requirePermission('reports.view'), schema: { querystring: z.object({ period: PeriodParam }) } },
+    async (req) => gstCtrl.getGstr1({ auth: getAuth(req), period: req.query.period }),
+  );
+
+  app.get(
+    '/reports/gst/gstr1.csv',
+    { preHandler: requirePermission('reports.view'), schema: { querystring: z.object({ period: PeriodParam }) } },
+    async (req, reply) => {
+      const csv = await gstCtrl.getGstr1Csv({ auth: getAuth(req), period: req.query.period });
+      return reply
+        .type('text/csv; charset=utf-8')
+        .header('content-disposition', `attachment; filename="gstr1-${req.query.period}.csv"`)
+        .send(csv);
+    },
   );
 };
 

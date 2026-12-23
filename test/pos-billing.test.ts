@@ -39,7 +39,7 @@ async function makeStore(posBillingEnabled: boolean): Promise<{ storeId: string;
     email: `owner+${accountId}@test.local`,
     passwordHash: 'x'.repeat(20),
     legalName: 'Owner',
-    phone: '+91900000000',
+    phone: `+91${String(Math.floor(Math.random() * 9e9) + 1e9)}`, // unique: other suites hold fixed numbers
     gstin: '27AAFCK1234M1Z5',
     subRole: 'owner',
     status: 'active',

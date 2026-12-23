@@ -25,6 +25,7 @@ import {
   orderStatus,
   paymentMethod,
   paymentStatus,
+  couponGstMode,
   taxSplitKind,
 } from './enums.js';
 import { consumers, deliveryAgents } from './identity.js';
@@ -123,6 +124,8 @@ export const orders = pgTable(
 
     // Consumer PII snapshot (scrubbed on account deletion → pii_scrubbed_at set)
     consumerNameSnap: text('consumer_name_snap').notNull(),
+    // The buyer's GSTIN when they asked for a business (B2B) invoice; null for an ordinary consumer.
+    buyerGstin: text('buyer_gstin'),
     consumerEmailSnap: text('consumer_email_snap').notNull(),
     consumerPhoneSnap: text('consumer_phone_snap').notNull(),
 
@@ -163,9 +166,16 @@ export const orders = pgTable(
     /**
      * Which money rules this order was placed under. 1 = before promotion funding existed:
      * every discount is reimbursed to the retailer. 2 = `retailerFundedDiscountPaise` says how
-     * much of the discount the retailer bears. One column, so grandfathering is one condition.
+     * much of the discount the retailer bears. 3 = per-line GST, and the GST invoice is written on the
+     * value of supply (a ClosetX-funded discount is a payment to the retailer, not a price cut).
+     * One column, so grandfathering is one condition.
      */
-    moneyRulesVersion: smallint('money_rules_version').notNull().default(2),
+    moneyRulesVersion: smallint('money_rules_version').notNull().default(3),
+    // Rules 3: who bears the GST on a platform-funded discount, as set when the order was placed.
+    couponGstMode: couponGstMode('coupon_gst_mode').notNull().default('platform'),
+    // Rules 3, 'platform' mode: GST ClosetX pays on its own discounts so the invoice can carry the tax
+    // on the full supply value. Added to the reimbursement; 0 in 'customer' mode.
+    gstTopUpPaise: integer('gst_topup_paise').notNull().default(0),
     // Part of retailerPromo + platformPromo + coupon that the retailer funds (promotion.funded_by).
     // Loyalty points are always platform-funded.
     retailerFundedDiscountPaise: integer('retailer_funded_discount_paise').notNull().default(0),
@@ -281,6 +291,10 @@ export const orders = pgTable(
         AND ${t.retailerFundedDiscountPaise} <= ${t.retailerPromoPaise} + ${t.platformPromoPaise} + ${t.couponPaise}`,
     ),
     // Delivered orders must record when delivery completed.
+    buyerGstinShape: check(
+      'orders_buyer_gstin_shape',
+      sql`${t.buyerGstin} IS NULL OR ${t.buyerGstin} ~ '^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$'`,
+    ),
     deliveredAtGuard: check(
       'orders_delivered_at_guard',
       sql`${t.status} <> 'delivered' OR ${t.deliveredAt} IS NOT NULL`,
@@ -381,6 +395,10 @@ export const orderItems = pgTable(
     pointsAllocPaise: integer('points_alloc_paise').notNull().default(0),
     gstRateBp: integer('gst_rate_bp').notNull(), // 500 = 5%, 1200 = 12%, 1800 = 18%
     gstAllocPaise: integer('gst_alloc_paise').notNull(),
+    // Rules 3: the part of this line's discount the retailer funds (so supply value = subtotal - this),
+    // and the GST top-up ClosetX pays on the line.
+    retailerFundedAllocPaise: integer('retailer_funded_alloc_paise').notNull().default(0),
+    gstTopUpAllocPaise: integer('gst_topup_alloc_paise').notNull().default(0),
     netLinePaise: integer('net_line_paise').notNull(), // after discounts + tax
 
     outcome: orderItemOutcome('outcome').notNull().default('pending_delivery'),
@@ -479,6 +497,11 @@ export const payments = pgTable(
   (t) => ({
     orderStatusIdx: index('payments_order_status_idx').on(t.orderId, t.status),
     idempotencyIdx: uniqueIndex('payments_idempotency_idx').on(t.idempotencyKey),
+    // A gateway reference names ONE payment row: refund matching, reconciliation and the webhook all
+    // look a payment up by it.
+    gatewayRefUniq: uniqueIndex('payments_gateway_ref_uniq')
+      .on(t.gatewayRef)
+      .where(sql`${t.gatewayRef} IS NOT NULL`),
     gatewayOrderIdx: index('payments_gateway_order_idx')
       .on(t.gatewayOrderId)
       .where(sql`${t.gatewayOrderId} IS NOT NULL`),

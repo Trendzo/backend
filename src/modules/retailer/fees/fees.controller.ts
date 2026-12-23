@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm';
+import { readTcsRateBp } from '@/shared/money/tcs.js';
 import { db } from '@/db/client.js';
 import { platformConfig, retailerAccounts, retailerStores } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -28,7 +29,7 @@ export async function getFees(input: { auth: Auth }) {
 
   const [gstRateBp, tcsRateBp] = await Promise.all([
     getConfigValue<number>('gst_rate_bp', 1800),
-    getConfigValue<number>('tcs_rate_bp', 100),
+    readTcsRateBp(db),
   ]);
 
   return ok({

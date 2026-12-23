@@ -13,7 +13,7 @@
  * - POST /admin/held-items/:id/mark-expired
  */
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
-import { requireAuth } from '@/shared/auth/middleware.js';
+import { getAuth, requireAuth } from '@/shared/auth/middleware.js';
 import { requirePermission } from '@/shared/permissions.js';
 import * as ctrl from './returns.controller.js';
 import {
@@ -108,7 +108,8 @@ const adminReturnsRoutes: FastifyPluginAsyncZod = async (app) => {
     async (req) =>
       ctrl.forceFail({
         dId: req.params.dId,
-        adminId: req.auth?.sub ?? 'admin',
+        auth: getAuth(req),
+        requestId: req.id,
         body: req.body,
       }),
   );
@@ -120,10 +121,7 @@ const adminReturnsRoutes: FastifyPluginAsyncZod = async (app) => {
       schema: { params: RefundDisbParam },
     },
     async (req) =>
-      ctrl.retryDisb({
-        dId: req.params.dId,
-        adminId: req.auth?.sub ?? 'admin',
-      }),
+      ctrl.retryDisb({ dId: req.params.dId, auth: getAuth(req), requestId: req.id }),
   );
 
   /**

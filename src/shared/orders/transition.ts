@@ -169,13 +169,9 @@ export async function applyTransition(tx: Tx, input: TransitionInput): Promise<T
     }
 
     // Everything that follows delivery but must never block or undo it: the loyalty grant, the
-    // consumer tax invoice (§17) and the store commission invoice (§18). Queued here, atomic
-    // with the delivery; run by the outbox worker with retry, backoff and a dead-letter.
-    for (const kind of [
-      MoneyJobKind.OrderLoyaltyGrant,
-      MoneyJobKind.OrderTaxInvoice,
-      MoneyJobKind.OrderCommissionInvoice,
-    ]) {
+    // consumer tax invoice (§17). Queued here, atomic with the delivery; run by the outbox worker
+    // with retry, backoff and a dead-letter. (The commission invoice is per payout: see payout completion.)
+    for (const kind of [MoneyJobKind.OrderLoyaltyGrant, MoneyJobKind.OrderTaxInvoice]) {
       await enqueueJob(tx, { kind, subjectId: input.orderId });
     }
     // A short COD collection is money ops must chase: the ledger row is the durable flag, this
@@ -187,6 +183,11 @@ export async function applyTransition(tx: Tx, input: TransitionInput): Promise<T
         payload: { shortfallPaise: cod.shortfallPaise, duePaise: cod.duePaise },
       });
     }
+  }
+
+  // A closed order is kept revenue: the point at which a referral it completes is paid.
+  if (input.toStatus === 'closed') {
+    await enqueueJob(tx, { kind: MoneyJobKind.OrderReferralReward, subjectId: input.orderId });
   }
 
   return { orderId: input.orderId, fromStatus: from, toStatus: input.toStatus, transitionId };

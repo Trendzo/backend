@@ -394,7 +394,7 @@ describe('fee and TCS edits', () => {
     const world = await createMoneyWorld(app);
     try {
       await setThresholds(BIG);
-      const res = await admin(world, '/fees', { tcsRateBp: 100, reason: 'statutory change' }, 'PATCH');
+      const res = await admin(world, '/fees', { tcsRateBp: 100, tcsEffectiveFrom: '2091-01-01T00:00:00.000Z', reason: 'statutory change' }, 'PATCH');
       expect(res.statusCode).toBe(403); // even below any threshold, a rate change needs approval
     } finally {
       await setThresholds(null);
@@ -445,13 +445,15 @@ describe('promotion funding: only platform-funded discounts are reimbursed', () 
     const platform = await closedOrderWithCoupon('platform');
     expect(platform.order.couponPaise).toBe(5000);
     expect(platform.order.retailerFundedDiscountPaise).toBe(0);
-    expect(platform.line.reimbursementPaise).toBe(5000);
+    // ClosetX reimburses its coupon plus (default 'platform' mode) the GST it pays on it.
+    expect(platform.line.reimbursementPaise).toBe(5000 + platform.order.gstTopUpPaise);
+    expect(platform.order.gstTopUpPaise).toBeGreaterThan(0);
 
     const retailer = await closedOrderWithCoupon('retailer');
     expect(retailer.order.couponPaise).toBe(5000);
     expect(retailer.order.retailerFundedDiscountPaise).toBe(5000);
     expect(retailer.line.reimbursementPaise).toBe(0);
-    expect(retailer.order.moneyRulesVersion).toBe(2);
+    expect(retailer.order.moneyRulesVersion).toBe(3);
   });
 
   it('a retailer-issued promotion cannot be platform-funded', async () => {
@@ -684,8 +686,8 @@ describe('a second admin approval, end to end', () => {
   it('a fee change always goes through a second admin, whatever the threshold', async () => {
     const world = await createMoneyWorld(app);
     const checker = await secondAdmin();
-    const [row] = await db.select().from(platformConfig).where(eq(platformConfig.key, 'tcs_rate_bp'));
-    const change = { tcsRateBp: Number(row?.value ?? 100) };
+    // Starts far in the future, so it schedules a rate without touching any order placed in this run.
+    const change = { tcsRateBp: 100, tcsEffectiveFrom: new Date(Date.UTC(2090, 0, 1, 0, 0, Math.floor(Math.random() * 3000))).toISOString() };
     try {
       await setThresholds(BIG);
       const first = await as(world.adminToken, '/fees', change, 'PATCH');
@@ -698,7 +700,6 @@ describe('a second admin approval, end to end', () => {
       expect(audits.length).toBeGreaterThan(0);
     } finally {
       await setThresholds(null);
-      if (!row) await db.delete(platformConfig).where(eq(platformConfig.key, 'tcs_rate_bp'));
     }
   });
 });

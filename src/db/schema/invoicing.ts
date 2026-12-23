@@ -18,7 +18,6 @@ import {
   gstReturnKind,
   gstReturnStatus,
   invoiceKind,
-  invoiceResetCycle,
   invoiceStatus,
   payoutAdjustmentDirection,
   payoutAdjustmentKind,
@@ -49,7 +48,15 @@ export const invoices = pgTable(
     fiscalYear: text('fiscal_year').notNull(), // "2026-27"
     series: text('series').notNull(), // e.g. "TAX-A", "BOS-A"
     sequenceNo: integer('sequence_no').notNull(),
-    invoiceNumber: text('invoice_number').notNull(), // human-readable composed value
+    // {SERIES}/{FY4}/{SEQ6}, e.g. INV/2627/000123. Unique per legal entity.
+    invoiceNumber: text('invoice_number').notNull(),
+    /**
+     * 1 = legacy documents (old numbering pattern, TCS folded into the total).
+     * 2 = issued under the Phase 5 rules: the number format below is enforced.
+     */
+    calcVersion: smallint('calc_version').notNull().default(1),
+    // A supplementary invoice covers exactly one held item; one held item is invoiced once.
+    heldItemId: text('held_item_id'),
 
     // Nullable: an invoice belongs to EITHER a marketplace order OR an offline POS
     // (counter) sale, never both. The check constraint below enforces exactly-one.
@@ -57,6 +64,8 @@ export const invoices = pgTable(
     // Soft FK to pos_sales (kept plain to avoid an invoices<->pos_sales import cycle;
     // the hard FK lives on pos_sales.invoiceId). Set for kind = 'pos_tax_invoice'.
     posSaleId: text('pos_sale_id'),
+    // A commission invoice covers one payout (one per store per cycle); it is issued when the payout completes.
+    payoutId: text('payout_id').references(() => payouts.id),
     storeId: text('store_id')
       .notNull()
       .references(() => retailerStores.id),
@@ -74,7 +83,14 @@ export const invoices = pgTable(
     subtotalPaise: integer('subtotal_paise').notNull(),
     discountPaise: integer('discount_paise').notNull().default(0),
     taxableValuePaise: integer('taxable_value_paise').notNull(),
+    // Rules 2 documents: the part of the total ClosetX pays the seller ("paid by ClosetX": a platform-funded
+    // discount and the GST on it). The customer's own payment is total - this.
+    platformFundedPaise: integer('platform_funded_paise').notNull().default(0),
+    // Rounding to the whole rupee (counter bills). 0 for online orders, which are exact to the paisa.
+    roundOffPaise: integer('round_off_paise').notNull().default(0),
     taxSplitKind: taxSplitKind('tax_split_kind').notNull(),
+    /** State code the supply is made in: the seller's own state within the state, the buyer's state across states. */
+    placeOfSupply: text('place_of_supply'),
     cgstPaise: integer('cgst_paise').notNull().default(0),
     sgstPaise: integer('sgst_paise').notNull().default(0),
     igstPaise: integer('igst_paise').notNull().default(0),
@@ -101,25 +117,65 @@ export const invoices = pgTable(
       t.series,
       t.sequenceNo,
     ),
+    // A number is unique per seller: the tax authority's view of "a document".
+    entityNumberUniq: uniqueIndex('invoices_entity_number_uniq').on(t.legalEntityId, t.invoiceNumber),
+    // One tax invoice per order; a supplementary invoice is keyed by its held item instead.
+    taxPerOrderUniq: uniqueIndex('invoices_tax_per_order_uniq')
+      .on(t.orderId)
+      .where(sql`${t.kind} = 'tax_invoice'`),
+    commissionPerOrderUniq: uniqueIndex('invoices_commission_per_order_uniq')
+      .on(t.orderId)
+      .where(sql`${t.kind} = 'commission_invoice'`),
+    heldItemUniq: uniqueIndex('invoices_held_item_uniq')
+      .on(t.heldItemId)
+      .where(sql`${t.heldItemId} IS NOT NULL`),
+    numberFormatGuard: check(
+      'invoices_number_format_guard',
+      sql`${t.calcVersion} < 2 OR ${t.invoiceNumber} ~ '^[A-Z]{3}/[0-9]{4}/[0-9]{6}$'`,
+    ),
+    commissionPerPayoutUniq: uniqueIndex('invoices_commission_per_payout_uniq')
+      .on(t.payoutId)
+      .where(sql`${t.kind} = 'commission_invoice' AND ${t.payoutId} IS NOT NULL`),
+    payoutIdx: index('invoices_payout_idx').on(t.payoutId),
     orderIdx: index('invoices_order_idx').on(t.orderId),
-    posSaleIdx: index('invoices_pos_sale_idx').on(t.posSaleId),
+    // One invoice per counter sale: a racing finalise can never mint a second one.
+    posSaleIdx: uniqueIndex('invoices_pos_sale_uniq')
+      .on(t.posSaleId)
+      .where(sql`${t.posSaleId} IS NOT NULL`),
     storeIdx: index('invoices_store_idx').on(t.storeId),
-    // An invoice has exactly one source: a marketplace order OR a POS sale.
+    // An invoice has exactly one source: a marketplace order, a POS sale, or a payout (commission).
     sourceGuard: check(
       'invoices_source_guard',
-      sql`(${t.orderId} IS NOT NULL) <> (${t.posSaleId} IS NOT NULL)`,
+      sql`num_nonnulls(${t.orderId}, ${t.posSaleId}, ${t.payoutId}) = 1`,
     ),
-    // GST split must match jurisdiction — same invariant as orders.
+    // GST split must match jurisdiction — same invariant as orders. Legacy documents folded TCS into
+    // the total; documents issued under rules 2 do not (TCS is a memo: it is withheld from the seller's
+    // payout, never charged to the buyer), and their total is exactly taxable + tax + round-off.
+    placeOfSupplySplit: check(
+      'invoices_place_of_supply_split',
+      sql`(${t.taxSplitKind} = 'intra_state' AND ${t.placeOfSupply} = ${t.storeStateCodeSnap}) OR ${t.taxSplitKind} = 'inter_state'`,
+    ),
     gstSplitGuard: check(
       'invoices_gst_split_guard',
-      sql`(${t.taxSplitKind} = 'intra_state'
+      sql`${t.calcVersion} < 2 AND (
+          (${t.taxSplitKind} = 'intra_state'
             AND ${t.igstPaise} = 0
             AND ${t.cgstPaise} + ${t.sgstPaise} + ${t.taxableValuePaise} >= 0
             AND ${t.cgstPaise} + ${t.sgstPaise} = ${t.grandTotalPaise} - ${t.subtotalPaise} + ${t.discountPaise} - ${t.tcsPaise})
-        OR (${t.taxSplitKind} = 'inter_state'
+          OR (${t.taxSplitKind} = 'inter_state'
             AND ${t.cgstPaise} = 0
             AND ${t.sgstPaise} = 0
-            AND ${t.igstPaise} = ${t.grandTotalPaise} - ${t.subtotalPaise} + ${t.discountPaise} - ${t.tcsPaise})`,
+            AND ${t.igstPaise} = ${t.grandTotalPaise} - ${t.subtotalPaise} + ${t.discountPaise} - ${t.tcsPaise})
+        ) OR ${t.calcVersion} >= 2 AND (
+          ${t.taxableValuePaise} = ${t.subtotalPaise} - ${t.discountPaise}
+          AND ${t.grandTotalPaise} = ${t.taxableValuePaise} + ${t.cgstPaise} + ${t.sgstPaise} + ${t.igstPaise} + ${t.roundOffPaise}
+          AND ((${t.taxSplitKind} = 'intra_state' AND ${t.igstPaise} = 0)
+            OR (${t.taxSplitKind} = 'inter_state' AND ${t.cgstPaise} = 0 AND ${t.sgstPaise} = 0))
+        )`,
+    ),
+    platformFundedGuard: check(
+      'invoices_platform_funded_guard',
+      sql`${t.platformFundedPaise} >= 0 AND ${t.platformFundedPaise} <= ${t.grandTotalPaise}`,
     ),
   }),
 );
@@ -161,6 +217,8 @@ export const creditNotes = pgTable(
     series: text('series').notNull(),
     sequenceNo: integer('sequence_no').notNull(),
     creditNoteNumber: text('credit_note_number').notNull(),
+    // 1 = legacy numbering; 2 = {SERIES}/{FY4}/{SEQ6} enforced below.
+    calcVersion: smallint('calc_version').notNull().default(1),
 
     // PII LEGAL HOLD
     consumerNameSnap: text('consumer_name_snap').notNull(),
@@ -171,6 +229,12 @@ export const creditNotes = pgTable(
     subtotalReversedPaise: integer('subtotal_reversed_paise').notNull(),
     taxReversedPaise: integer('tax_reversed_paise').notNull(),
     tcsReversedPaise: integer('tcs_reversed_paise').notNull().default(0),
+    // Rules 2 notes: the tax reversed, by head (sums of the credit_note_lines).
+    cgstReversedPaise: integer('cgst_reversed_paise').notNull().default(0),
+    sgstReversedPaise: integer('sgst_reversed_paise').notNull().default(0),
+    igstReversedPaise: integer('igst_reversed_paise').notNull().default(0),
+    // Signed: a counter sale is paid rounded to the rupee, and its credit note gives back the same figure.
+    roundOffReversedPaise: integer('round_off_reversed_paise').notNull().default(0),
     grandTotalReversedPaise: integer('grand_total_reversed_paise').notNull(),
     pdfUrl: text('pdf_url'),
     pdfKey: text('pdf_key'),
@@ -187,6 +251,101 @@ export const creditNotes = pgTable(
       t.sequenceNo,
     ),
     parentInvoiceIdx: index('credit_notes_parent_invoice_idx').on(t.parentInvoiceId),
+    entityNumberUniq: uniqueIndex('credit_notes_entity_number_uniq').on(t.legalEntityId, t.creditNoteNumber),
+    // A refund is credited once. POS credit notes carry no refund row.
+    refundUniq: uniqueIndex('credit_notes_refund_uniq')
+      .on(t.refundId)
+      .where(sql`${t.refundId} IS NOT NULL`),
+    numberFormatGuard: check(
+      'credit_notes_number_format_guard',
+      sql`${t.calcVersion} < 2 OR ${t.creditNoteNumber} ~ '^[A-Z]{3}/[0-9]{4}/[0-9]{6}$'`,
+    ),
+    moneyGuard: check(
+      'credit_notes_money_guard',
+      sql`${t.calcVersion} < 2 OR (
+        ${t.taxReversedPaise} = ${t.cgstReversedPaise} + ${t.sgstReversedPaise} + ${t.igstReversedPaise}
+        AND ${t.grandTotalReversedPaise} = ${t.subtotalReversedPaise} + ${t.taxReversedPaise} + ${t.roundOffReversedPaise}
+      )`,
+    ),
+  }),
+);
+
+/**
+ * The lines of an invoice, as issued. The PDF, the GST reports and every credit note read THESE rows,
+ * never the order they came from, so a document always reproduces exactly as it was issued.
+ * `taxable = gross - discount` (discount = what the SELLER gave up; a ClosetX-funded discount is not
+ * one) and `line_total = taxable + cgst + sgst + igst`, per line.
+ */
+export const invoiceLines = pgTable(
+  'invoice_lines',
+  {
+    id: text('id').primaryKey(),
+    invoiceId: text('invoice_id')
+      .notNull()
+      .references(() => invoices.id),
+    lineNo: smallint('line_no').notNull(),
+    // What the line came from: an order item or a counter-sale item (commission lines have neither).
+    orderItemId: text('order_item_id'),
+    posSaleItemId: text('pos_sale_item_id'),
+    // The order a service line (a commission) is for; goods lines name their order item instead.
+    orderId: text('order_id').references(() => orders.id),
+    description: text('description').notNull(),
+    hsn: text('hsn'),
+    qty: integer('qty').notNull(),
+    unitPricePaise: integer('unit_price_paise').notNull(),
+    grossPaise: integer('gross_paise').notNull(),
+    discountPaise: integer('discount_paise').notNull().default(0),
+    taxableValuePaise: integer('taxable_value_paise').notNull(),
+    gstRateBp: integer('gst_rate_bp').notNull(),
+    cgstPaise: integer('cgst_paise').notNull().default(0),
+    sgstPaise: integer('sgst_paise').notNull().default(0),
+    igstPaise: integer('igst_paise').notNull().default(0),
+    lineTotalPaise: integer('line_total_paise').notNull(),
+  },
+  (t) => ({
+    invoiceLineUniq: uniqueIndex('invoice_lines_invoice_line_uniq').on(t.invoiceId, t.lineNo),
+    orderItemIdx: index('invoice_lines_order_item_idx').on(t.orderItemId),
+    posSaleItemIdx: index('invoice_lines_pos_sale_item_idx').on(t.posSaleItemId),
+    orderIdx: index('invoice_lines_order_idx').on(t.orderId),
+    mathGuard: check(
+      'invoice_lines_math_guard',
+      sql`${t.qty} > 0
+        AND ${t.taxableValuePaise} = ${t.grossPaise} - ${t.discountPaise}
+        AND ${t.lineTotalPaise} = ${t.taxableValuePaise} + ${t.cgstPaise} + ${t.sgstPaise} + ${t.igstPaise}`,
+    ),
+  }),
+);
+
+/**
+ * What a credit note reverses, line by line. The tax and taxable value come from the invoice line (pro
+ * rata for a part quantity), never recomputed. A trigger (credit_note_lines_guard) refuses any insert that
+ * would credit more than the invoice line carries, in total over all its credit notes.
+ */
+export const creditNoteLines = pgTable(
+  'credit_note_lines',
+  {
+    id: text('id').primaryKey(),
+    creditNoteId: text('credit_note_id')
+      .notNull()
+      .references(() => creditNotes.id),
+    invoiceLineId: text('invoice_line_id')
+      .notNull()
+      .references(() => invoiceLines.id),
+    qty: integer('qty').notNull(),
+    taxableValuePaise: integer('taxable_value_paise').notNull(),
+    cgstPaise: integer('cgst_paise').notNull().default(0),
+    sgstPaise: integer('sgst_paise').notNull().default(0),
+    igstPaise: integer('igst_paise').notNull().default(0),
+    lineTotalPaise: integer('line_total_paise').notNull(),
+  },
+  (t) => ({
+    noteLineUniq: uniqueIndex('credit_note_lines_note_line_uniq').on(t.creditNoteId, t.invoiceLineId),
+    invoiceLineIdx: index('credit_note_lines_invoice_line_idx').on(t.invoiceLineId),
+    mathGuard: check(
+      'credit_note_lines_math_guard',
+      sql`${t.qty} >= 0 AND ${t.taxableValuePaise} >= 0
+        AND ${t.lineTotalPaise} = ${t.taxableValuePaise} + ${t.cgstPaise} + ${t.sgstPaise} + ${t.igstPaise}`,
+    ),
   }),
 );
 
@@ -388,6 +547,8 @@ export const payoutOrders = pgTable(
     commissionPaise: bigint('commission_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     commissionTaxPaise: bigint('commission_tax_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     tcsPaise: bigint('tcs_paise', { mode: 'bigint' }).notNull().default(sql`0`),
+    // The rate the TCS above was taken at (the order's snapshot): a later rate change never rewrites a payout.
+    tcsRateBpSnap: integer('tcs_rate_bp_snap').notNull().default(0),
     refundsPaise: bigint('refunds_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     netPaise: bigint('net_paise', { mode: 'bigint' }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
@@ -407,19 +568,6 @@ export const payoutOrders = pgTable(
 );
 
 /**
- * Per-legal-entity invoice numbering rules. Stored separately from the sequence counter
- * so prefix/pattern can be edited without resetting sequences.
- */
-export const invoiceNumberingRules = pgTable('invoice_numbering_rules', {
-  legalEntityId: text('legal_entity_id').primaryKey(),
-  legalEntityName: text('legal_entity_name').notNull(),
-  prefix: text('prefix').notNull().default('INV'),
-  pattern: text('pattern').notNull().default('{PREFIX}-{YYYY}-{SEQ}'),
-  resetCycle: invoiceResetCycle('reset_cycle').notNull().default('fiscal_year'),
-  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
-});
-
-/**
  * GST return file records. One row per (period, kind). Admin triggers generation;
  * status tracks background job; downloadUrl is set when ready.
  */
@@ -430,12 +578,15 @@ export const gstReturnFiles = pgTable(
     period: text('period').notNull(), // e.g. "2026-04"
     kind: gstReturnKind('kind').notNull(),
     status: gstReturnStatus('status').notNull().default('pending'),
-    downloadUrl: text('download_url'),
+    /** Private storage key of the file; read through a signed link, never a public URL. */
+    fileKey: text('file_key'),
     generatedAt: timestamp('generated_at', { withTimezone: true, mode: 'date' }),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   },
   (t) => ({
-    periodKindIdx: index('gst_return_files_period_kind_idx').on(t.period, t.kind),
+    // One file per return per month: generating again replaces it.
+    periodKindUq: uniqueIndex('gst_return_files_period_kind_uq').on(t.period, t.kind),
+    readyHasFile: check('gst_return_files_ready_has_file', sql`${t.status} <> 'ready' OR ${t.fileKey} IS NOT NULL`),
   }),
 );
 

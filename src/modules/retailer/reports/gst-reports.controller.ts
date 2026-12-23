@@ -1,256 +1,148 @@
 /**
- * GST filing-support reports — Stage 2 + Stage 3 (unified across channels).
+ * GST filing-support reports for ONE seller, all built from the same place: the lines of the seller's issued
+ * documents (`shared/invoicing/gstr1.ts`). An invoice adds, a credit note subtracts, so every figure here equals
+ * what the seller's own invoices and credit notes say, and the two views below can never disagree with the return.
  *
- * Anchored on the `invoices` table (the canonical GST document): a supply is reported when its tax
- * invoice is ISSUED, the GST-correct timing for GSTR-1 / GSTR-3B. Covers both offline counter (POS)
- * and online order channels — `?channel=all|pos|online` filters by which FK the invoice carries.
- *
- * Three figures: per-rate slab summary, B2B/B2C split, and the HSN-wise summary (GSTR-1 Table 12).
- * Header totals + B2B/B2C come from invoice rows (authoritative); per-rate/HSN breakups need line
- * items, unioned from `pos_sale_items` (POS) and `order_items` (online). Money is in paise.
- *
- * NOTE: this system has no credit-note invoice kind. Counter-sale returns are surfaced separately
- * (from `pos_sales`); online refunds use a different mechanism and are out of scope here.
+ * Periods are Indian calendar months (`period=YYYY-MM`) or an explicit `since`/`until` range; the default is the
+ * current month in India. Money is integer paise.
  */
-import { and, eq, gte, inArray, isNotNull, lt, sql, type SQL } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import { invoices, orderItems, posSaleItems, posSales, retailerAccounts } from '@/db/schema/index.js';
+import { retailerAccounts } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { buildGstr1ForPeriod, gstr1ToCsv, loadGstFacts, type GstFact } from '@/shared/invoicing/gstr1.js';
 import { wrapReport } from '@/shared/reports/meta.js';
+import { istMonthRange, istYearMonth } from '@/shared/time/ist.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 
 type Auth = AccessTokenPayload;
 type Channel = 'all' | 'pos' | 'online';
 
-/** Invoice kinds that represent the store's own OUTWARD taxable supply (excludes commission_invoice). */
-const OUTWARD_KINDS = ['tax_invoice', 'supplementary_invoice', 'bill_of_supply', 'pos_tax_invoice'] as const;
+export type GstPeriodQuery = {
+  period?: string | undefined;
+  since?: string | undefined;
+  until?: string | undefined;
+  channel?: Channel | undefined;
+};
 
 async function getStoreId(retailerId: string): Promise<string> {
-  const retailer = await db.query.retailerAccounts.findFirst({
-    where: eq(retailerAccounts.id, retailerId),
-  });
+  const retailer = await db.query.retailerAccounts.findFirst({ where: eq(retailerAccounts.id, retailerId) });
   if (!retailer?.storeId) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
   return retailer.storeId;
 }
 
-export type GstPeriodQuery = { since?: string | undefined; until?: string | undefined; channel?: Channel | undefined };
-
-/** Resolve [start, end) for a report. Defaults to the current calendar month (UTC). */
-function resolvePeriod(query: GstPeriodQuery): { start: Date; end: Date } {
-  const now = new Date();
-  const start = query.since
-    ? new Date(query.since)
-    : new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-  const end = query.until ? new Date(query.until) : now;
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
-    throw new AppError(400, ErrorCode.ValidationError, 'Invalid since/until date');
-  }
-  return { start, end };
-}
-
-/** Issued outward invoices for this store in the period, narrowed by channel. */
-function invoiceScope(storeId: string, start: Date, end: Date, channel: Channel): SQL {
-  const conds = [
-    eq(invoices.storeId, storeId),
-    eq(invoices.status, 'issued'),
-    gte(invoices.issuedAt, start),
-    lt(invoices.issuedAt, end),
-    inArray(invoices.kind, [...OUTWARD_KINDS]),
-  ];
-  if (channel === 'pos') conds.push(isNotNull(invoices.posSaleId));
-  if (channel === 'online') conds.push(isNotNull(invoices.orderId));
-  return and(...conds)!;
-}
-
-type SplitRow = {
-  taxSplitKind: 'intra_state' | 'inter_state';
-  taxableValuePaise: number;
-  taxPaise: number;
-  qty: number;
+const currentPeriod = () => {
+  const { year, month } = istYearMonth(new Date());
+  return `${year}-${String(month).padStart(2, '0')}`;
 };
 
-type Folded = {
-  qty: number;
-  taxableValuePaise: number;
-  cgstPaise: number;
-  sgstPaise: number;
-  igstPaise: number;
-  taxPaise: number;
-};
-
-/**
- * Fold rows grouped by (key, taxSplitKind) into one row per key, splitting tax into CGST+SGST
- * (intra) or IGST (inter). `metaFn` supplies the key's identity columns (from any row in the group).
- */
-function foldTaxSplit<R extends SplitRow, M>(
-  rows: R[],
-  keyFn: (r: R) => string,
-  metaFn: (r: R) => M,
-): Array<M & Folded> {
-  const acc = new Map<string, M & Folded>();
-  for (const r of rows) {
-    const key = keyFn(r);
-    let row = acc.get(key);
-    if (!row) {
-      row = { ...metaFn(r), qty: 0, taxableValuePaise: 0, cgstPaise: 0, sgstPaise: 0, igstPaise: 0, taxPaise: 0 };
-      acc.set(key, row);
+/** [start, end) for a report: a month on the Indian calendar, or an explicit range. */
+function resolveRange(query: GstPeriodQuery): { start: Date; end: Date } {
+  if (query.period) return istMonthRange(query.period);
+  if (query.since || query.until) {
+    const start = query.since ? new Date(query.since) : istMonthRange(currentPeriod()).start;
+    const end = query.until ? new Date(query.until) : new Date();
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+      throw new AppError(400, ErrorCode.ValidationError, 'Invalid since/until date');
     }
-    row.qty += r.qty;
-    row.taxableValuePaise += r.taxableValuePaise;
-    row.taxPaise += r.taxPaise;
-    if (r.taxSplitKind === 'inter_state') {
-      row.igstPaise += r.taxPaise;
-    } else {
-      const cgst = Math.floor(r.taxPaise / 2);
-      row.cgstPaise += cgst;
-      row.sgstPaise += r.taxPaise - cgst;
-    }
+    return { start, end };
   }
-  return Array.from(acc.values());
+  return istMonthRange(currentPeriod());
 }
 
-type ItemAggRow = { hsn: string; gstRateBp: number } & SplitRow;
+const inChannel = (f: GstFact, channel: Channel) =>
+  channel === 'all' || (channel === 'pos' ? f.channel === 'counter' : f.channel === 'online');
 
-/**
- * Line items behind the issued invoices in scope, from both channels (per the channel filter),
- * grouped by (hsn, rate, split). POS taxable/gst come straight off pos_sale_items; online taxable
- * is netLine − gstAlloc (tax-inclusive net minus the allocated GST).
- */
-async function unifiedItems(storeId: string, start: Date, end: Date, channel: Channel): Promise<ItemAggRow[]> {
-  const rows: ItemAggRow[] = [];
-
-  if (channel !== 'online') {
-    const posRows = await db
-      .select({
-        hsn: sql<string>`coalesce(${posSaleItems.hsnSnap}, '(unclassified)')`,
-        gstRateBp: posSaleItems.gstRateBp,
-        taxSplitKind: invoices.taxSplitKind,
-        taxableValuePaise: sql<number>`coalesce(sum(${posSaleItems.taxableValuePaise}),0)::int`,
-        taxPaise: sql<number>`coalesce(sum(${posSaleItems.gstPaise}),0)::int`,
-        qty: sql<number>`coalesce(sum(${posSaleItems.qty}),0)::int`,
-      })
-      .from(invoices)
-      .innerJoin(posSaleItems, eq(posSaleItems.saleId, invoices.posSaleId))
-      .where(invoiceScope(storeId, start, end, 'pos'))
-      .groupBy(sql`coalesce(${posSaleItems.hsnSnap}, '(unclassified)')`, posSaleItems.gstRateBp, invoices.taxSplitKind);
-    rows.push(...posRows);
-  }
-
-  if (channel !== 'pos') {
-    const orderRows = await db
-      .select({
-        hsn: sql<string>`coalesce(${orderItems.hsnSnap}, '(unclassified)')`,
-        gstRateBp: orderItems.gstRateBp,
-        taxSplitKind: invoices.taxSplitKind,
-        taxableValuePaise: sql<number>`coalesce(sum(${orderItems.netLinePaise} - ${orderItems.gstAllocPaise}),0)::int`,
-        taxPaise: sql<number>`coalesce(sum(${orderItems.gstAllocPaise}),0)::int`,
-        qty: sql<number>`coalesce(sum(${orderItems.qty}),0)::int`,
-      })
-      .from(invoices)
-      .innerJoin(orderItems, eq(orderItems.orderId, invoices.orderId))
-      .where(invoiceScope(storeId, start, end, 'online'))
-      .groupBy(sql`coalesce(${orderItems.hsnSnap}, '(unclassified)')`, orderItems.gstRateBp, invoices.taxSplitKind);
-    rows.push(...orderRows);
-  }
-
-  return rows;
+type Fold = { qty: number; taxableValuePaise: number; cgstPaise: number; sgstPaise: number; igstPaise: number; taxPaise: number };
+const emptyFold = (): Fold => ({ qty: 0, taxableValuePaise: 0, cgstPaise: 0, sgstPaise: 0, igstPaise: 0, taxPaise: 0 });
+function addTo(row: Fold, f: GstFact) {
+  row.qty += f.qty;
+  row.taxableValuePaise += f.taxablePaise;
+  row.cgstPaise += f.cgstPaise;
+  row.sgstPaise += f.sgstPaise;
+  row.igstPaise += f.igstPaise;
+  row.taxPaise += f.cgstPaise + f.sgstPaise + f.igstPaise;
 }
 
-/** GSTR-1 / GSTR-3B liability summary: per-rate slab, B2B/B2C split, credit notes, grand totals. */
+async function factsFor(auth: Auth, query: GstPeriodQuery) {
+  const storeId = await getStoreId(auth.sub);
+  const { start, end } = resolveRange(query);
+  const channel: Channel = query.channel ?? 'all';
+  const facts = (await loadGstFacts({ scope: { kind: 'seller', storeId }, start, end })).filter((f) => inChannel(f, channel));
+  return { facts, start, end, channel };
+}
+
+/** Liability summary: per-rate slab (net of credit notes), B2B/B2C split of invoices, credit notes, totals. */
 export async function getGstSummary(input: { auth: Auth; query: GstPeriodQuery }) {
-  const storeId = await getStoreId(input.auth.sub);
-  const { start, end } = resolvePeriod(input.query);
-  const channel: Channel = input.query.channel ?? 'all';
+  const { facts, start, end, channel } = await factsFor(input.auth, input.query);
 
-  // Per-rate slab — from line items, split-aware, one row per rate.
-  const items = await unifiedItems(storeId, start, end, channel);
-  const byRate = foldTaxSplit(
-    items,
-    (r) => String(r.gstRateBp),
-    (r) => ({ ratePct: r.gstRateBp / 100, gstRateBp: r.gstRateBp }),
-  ).sort((a, b) => a.gstRateBp - b.gstRateBp);
+  const rates = new Map<number, Fold>();
+  const totals = emptyFold();
+  const b2b = { taxableValuePaise: 0, taxPaise: 0, saleCount: 0 };
+  const b2c = { taxableValuePaise: 0, taxPaise: 0, saleCount: 0 };
+  const noteTotals = { taxableValuePaise: 0, taxPaise: 0 };
+  const invoiceDocs = { b2b: new Set<string>(), b2c: new Set<string>() };
+  const noteDocs = new Set<string>();
 
-  // B2B/B2C split + grand totals — from invoice headers (authoritative GST documents).
-  const headerRows = await db
-    .select({
-      isB2b: sql<boolean>`${invoices.consumerGstinSnap} is not null`,
-      taxableValuePaise: sql<number>`coalesce(sum(${invoices.taxableValuePaise}),0)::int`,
-      cgstPaise: sql<number>`coalesce(sum(${invoices.cgstPaise}),0)::int`,
-      sgstPaise: sql<number>`coalesce(sum(${invoices.sgstPaise}),0)::int`,
-      igstPaise: sql<number>`coalesce(sum(${invoices.igstPaise}),0)::int`,
-      count: sql<number>`count(*)::int`,
-    })
-    .from(invoices)
-    .where(invoiceScope(storeId, start, end, channel))
-    .groupBy(sql`${invoices.consumerGstinSnap} is not null`);
-
-  const blank = { taxableValuePaise: 0, taxPaise: 0, saleCount: 0 };
-  const b2b = { ...blank };
-  const b2c = { ...blank };
-  const totals = { taxableValuePaise: 0, cgstPaise: 0, sgstPaise: 0, igstPaise: 0, taxPaise: 0 };
-  for (const r of headerRows) {
-    const tax = r.cgstPaise + r.sgstPaise + r.igstPaise;
-    const tgt = r.isB2b ? b2b : b2c;
-    tgt.taxableValuePaise += r.taxableValuePaise;
-    tgt.taxPaise += tax;
-    tgt.saleCount += r.count;
-    totals.taxableValuePaise += r.taxableValuePaise;
-    totals.cgstPaise += r.cgstPaise;
-    totals.sgstPaise += r.sgstPaise;
-    totals.igstPaise += r.igstPaise;
-    totals.taxPaise += tax;
+  for (const f of facts) {
+    const slab = rates.get(f.rateBp) ?? emptyFold();
+    rates.set(f.rateBp, slab);
+    addTo(slab, f);
+    addTo(totals, f);
+    const tax = f.cgstPaise + f.sgstPaise + f.igstPaise;
+    if (f.doc === 'credit_note') {
+      noteTotals.taxableValuePaise += -f.taxablePaise;
+      noteTotals.taxPaise += -tax;
+      noteDocs.add(f.documentNumber);
+    } else {
+      const side = f.buyerGstin ? b2b : b2c;
+      side.taxableValuePaise += f.taxablePaise;
+      side.taxPaise += tax;
+      invoiceDocs[f.buyerGstin ? 'b2b' : 'b2c'].add(f.documentNumber);
+    }
   }
+  b2b.saleCount = invoiceDocs.b2b.size;
+  b2c.saleCount = invoiceDocs.b2c.size;
 
-  // Credit notes — counter-sale returns only (no credit-note invoice kind exists). POS channel only.
-  const [creditNotes] =
-    channel === 'online'
-      ? [{ taxableValuePaise: 0, taxPaise: 0, count: 0 }]
-      : await db
-          .select({
-            taxableValuePaise: sql<number>`coalesce(sum(${posSales.taxableValuePaise}),0)::int`,
-            taxPaise: sql<number>`coalesce(sum(${posSales.taxPaise}),0)::int`,
-            count: sql<number>`count(*)::int`,
-          })
-          .from(posSales)
-          .where(
-            and(
-              eq(posSales.storeId, storeId),
-              eq(posSales.status, 'completed'),
-              isNotNull(posSales.originalSaleId),
-              gte(posSales.completedAt, start),
-              lt(posSales.completedAt, end),
-            ),
-          );
+  const byRate = [...rates.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([gstRateBp, fold]) => ({ ratePct: gstRateBp / 100, gstRateBp, ...fold }));
 
   return ok(
     wrapReport({
       period: { since: start.toISOString(), until: end.toISOString() },
       channel,
+      basis: 'invoices less credit notes',
       byRate,
       supplyType: { b2b, b2c },
-      creditNotes: creditNotes ?? { taxableValuePaise: 0, taxPaise: 0, count: 0 },
-      totals,
+      creditNotes: { ...noteTotals, count: noteDocs.size },
+      totals: {
+        taxableValuePaise: totals.taxableValuePaise,
+        cgstPaise: totals.cgstPaise,
+        sgstPaise: totals.sgstPaise,
+        igstPaise: totals.igstPaise,
+        taxPaise: totals.taxPaise,
+      },
     }),
   );
 }
 
-/** HSN-wise summary (GSTR-1 Table 12): one row per (HSN, rate), split-aware, both channels. */
+/** HSN-wise summary (GSTR-1 Table 12): one row per (HSN, rate), net of credit notes. */
 export async function getGstHsnSummary(input: { auth: Auth; query: GstPeriodQuery }) {
-  const storeId = await getStoreId(input.auth.sub);
-  const { start, end } = resolvePeriod(input.query);
-  const channel: Channel = input.query.channel ?? 'all';
-
-  const items = await unifiedItems(storeId, start, end, channel);
-  const out = foldTaxSplit(
-    items,
-    (r) => `${r.hsn}|${r.gstRateBp}`,
-    (r) => ({ hsn: r.hsn, ratePct: r.gstRateBp / 100, gstRateBp: r.gstRateBp }),
-  )
+  const { facts, start, end, channel } = await factsFor(input.auth, input.query);
+  const rows = new Map<string, Fold & { hsn: string; gstRateBp: number }>();
+  for (const f of facts) {
+    const key = `${f.hsn}|${f.rateBp}`;
+    const row = rows.get(key) ?? { hsn: f.hsn, gstRateBp: f.rateBp, ...emptyFold() };
+    rows.set(key, row);
+    addTo(row, f);
+  }
+  const out = [...rows.values()]
     .sort((a, b) => (a.hsn < b.hsn ? -1 : a.hsn > b.hsn ? 1 : a.gstRateBp - b.gstRateBp))
     .map((r) => ({
       hsn: r.hsn,
-      ratePct: r.ratePct,
+      ratePct: r.gstRateBp / 100,
       totalQty: r.qty,
       taxableValuePaise: r.taxableValuePaise,
       cgstPaise: r.cgstPaise,
@@ -258,6 +150,19 @@ export async function getGstHsnSummary(input: { auth: Auth; query: GstPeriodQuer
       igstPaise: r.igstPaise,
       taxPaise: r.taxPaise,
     }));
-
   return ok(wrapReport({ period: { since: start.toISOString(), until: end.toISOString() }, channel, rows: out }));
+}
+
+/** The full GSTR-1 for one month, as tables. */
+export async function getGstr1(input: { auth: Auth; period: string }) {
+  const storeId = await getStoreId(input.auth.sub);
+  const r = await buildGstr1ForPeriod({ scope: { kind: 'seller', storeId }, period: input.period });
+  return ok(wrapReport({ period: input.period, ...r }));
+}
+
+/** The same return as one CSV a bookkeeper can open or upload from. */
+export async function getGstr1Csv(input: { auth: Auth; period: string }) {
+  const storeId = await getStoreId(input.auth.sub);
+  const r = await buildGstr1ForPeriod({ scope: { kind: 'seller', storeId }, period: input.period });
+  return gstr1ToCsv(input.period, r);
 }

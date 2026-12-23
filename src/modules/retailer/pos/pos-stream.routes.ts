@@ -2,45 +2,46 @@ import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import type { FastifyPluginAsync } from 'fastify';
 import { db } from '@/db/client.js';
-import { retailerAccounts } from '@/db/schema/index.js';
-import { verifyAccessToken } from '@/shared/auth/jwt.js';
+import { retailerAccounts, retailerStores } from '@/db/schema/index.js';
+import { isAllowed } from '@/shared/permissions.js';
+import { verifyScanTicket } from '@/shared/pos/scan-ticket.js';
 import * as scanBus from '@/shared/pos/scan-bus.js';
 
 /**
  * SSE stream for the QR-scan → register feature. Kept in its own plugin (mounted separately in
  * app.ts) so it does NOT inherit pos.routes' header-only `requireAuth` — browser `EventSource`
- * cannot set an `Authorization` header, so the web portal passes the bearer token as `?token=`.
+ * cannot set an `Authorization` header, so the web portal passes a 60-second ticket as `?ticket=`.
  *
- * A web Register page opens `GET /retailer/pos/scan/stream?token=&registerId=&label=` and stays
+ * A web Register page opens `GET /retailer/pos/scan/stream?ticket=&registerId=&label=` and stays
  * connected; the mobile app's `POST /retailer/pos/scan` fans a scanned row here via the scan bus.
  */
 const retailerPosStreamRoutes: FastifyPluginAsync = async (app) => {
   app.get('/scan/stream', async (req, reply) => {
-    const { token, registerId, label } = req.query as {
-      token?: string;
+    const { ticket, registerId, label } = req.query as {
+      ticket?: string;
       registerId?: string;
       label?: string;
     };
+    const deny = (code: number, error: string, message: string) =>
+      reply.code(code).send({ success: false, error: { code: error, message } });
 
-    // Authenticate from the query token (EventSource can't send headers).
-    if (!token) return reply.code(401).send({ success: false, error: { code: 'unauthorized', message: 'Missing token' } });
-    let sub: string;
-    try {
-      const payload = verifyAccessToken(token);
-      if (payload.kind !== 'retailer') {
-        return reply.code(403).send({ success: false, error: { code: 'forbidden', message: 'Retailer token required' } });
-      }
-      sub = payload.sub;
-    } catch {
-      return reply.code(401).send({ success: false, error: { code: 'unauthorized', message: 'Invalid or expired token' } });
-    }
+    // The ticket (minted by POST /scan/stream-ticket) stands in for the Authorization header EventSource cannot send.
+    const sub = ticket ? verifyScanTicket(ticket) : null;
+    if (!sub) return deny(401, 'unauthorized', 'Invalid or expired ticket');
 
+    // Same gate as every other counter route: an active account whose role may sell, in a store with POS on.
     const account = await db.query.retailerAccounts.findFirst({
       where: eq(retailerAccounts.id, sub),
-      columns: { storeId: true },
+      columns: { storeId: true, status: true, subRole: true },
     });
-    if (!account?.storeId) {
-      return reply.code(404).send({ success: false, error: { code: 'not_found', message: 'Store not found' } });
+    if (!account?.storeId || account.status !== 'active') return deny(404, 'not_found', 'Store not found');
+    const store = await db.query.retailerStores.findFirst({
+      where: eq(retailerStores.id, account.storeId),
+      columns: { posBillingEnabled: true },
+    });
+    if (!store?.posBillingEnabled) return deny(403, 'forbidden', 'POS billing is not enabled for this store');
+    if (!account.subRole || !(await isAllowed('retailer', account.subRole, 'pos.sell'))) {
+      return deny(403, 'forbidden', 'Not allowed to sell');
     }
     const storeId = account.storeId;
     const sessionId = (registerId && registerId.trim()) || randomUUID();
@@ -71,11 +72,8 @@ const retailerPosStreamRoutes: FastifyPluginAsync = async (app) => {
 
     // Keep-alive comment so idle connections don't get reaped by proxies.
     const heartbeat = setInterval(() => {
-      try {
-        raw.write(': ping\n\n');
-      } catch {
-        /* socket gone — cleanup handler will fire */
-      }
+      // A closed socket is cleaned up by its own close handler; writing to it again would only emit an error.
+      if (!raw.destroyed && !raw.writableEnded) raw.write(': ping\n\n');
     }, 25000);
 
     const cleanup = () => {

@@ -126,6 +126,17 @@ function accessoryRateBp(hsn: string | null): number {
   return GstRateBp.standard; // 4202/4203/9004 and unknown accessories → 18%
 }
 
+/**
+ * The value the ₹2,500 slab is tested on: the price actually charged per piece (after the shop's own discounts),
+ * before GST. A tax-inclusive price is first taken before GST at the reduced rate, because the reduced rate is the
+ * one that applies when the test passes. (Between ₹2,625 and ₹2,950 inclusive the two rates would give different
+ * answers; the test at 5% decides. A CA is yet to confirm this reading.) `ceil` keeps "at or below ₹2,500" exact.
+ */
+export function slabTestUnitPaise(input: { chargedPaise: number; qty: number; taxInclusive: boolean }): number {
+  const denominator = input.qty * (input.taxInclusive ? 10_000 + GstRateBp.reduced : 10_000);
+  return Math.ceil((input.chargedPaise * 10_000) / denominator);
+}
+
 /** Apparel/footwear price slab: ≤ ₹2,500 → 5%, above → 18%. */
 function slabRateBp(unitMrpPaise: number): number {
   return unitMrpPaise > APPAREL_FOOTWEAR_SLAB_PAISE ? GstRateBp.standard : GstRateBp.reduced;

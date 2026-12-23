@@ -13,7 +13,7 @@
  *   freezeClock / unfreezeClock   pin `new Date()` (DB `now()` is NOT affected)
  */
 import { createHmac } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { expect, vi } from 'vitest';
 import type { buildApp } from '@/app.js';
 import { db } from '@/db/client.js';
@@ -23,6 +23,7 @@ import {
   bankAccounts,
   categories,
   consumers,
+  moneyJobs,
   orders,
   orderTransitions,
   payments,
@@ -265,6 +266,18 @@ export const retailerPost = (world: MoneyWorld, orderId: string, action: string,
  * few seconds. Post-delivery work (tax invoice, commission invoice, loyalty) is queued in the
  * delivery transaction and executed here.
  */
+/**
+ * The test database outlives a test, so jobs an earlier test queued and never drained would run in
+ * THIS test's drain and spend its scripted gateway outcomes. A test that asserts on what reached the
+ * gateway starts from an empty backlog.
+ */
+export async function retireOutboxBacklog() {
+  await db
+    .update(moneyJobs)
+    .set({ status: 'succeeded', completedAt: new Date() })
+    .where(inArray(moneyJobs.status, ['pending', 'running']));
+}
+
 export async function drainJobs(maxTicks = 20) {
   // Registered here, not in the global test setup: that would load the real outbox before a test
   // file's own `vi.mock`s (the outbox unit tests mock the admin notifier) could apply.

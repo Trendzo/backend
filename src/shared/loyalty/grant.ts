@@ -23,6 +23,7 @@ import type { Tx } from '@/shared/db/executor.js';
 import type { LoyaltyConfig } from '@/shared/discounts/types.js';
 import { loyaltyEarned } from '@/shared/discounts/loyalty.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { SYSTEM_ACTOR } from '@/shared/ledger/actor.js';
 import { applyLoyaltyDelta, loyaltyBalance } from './apply-delta.js';
 
 /** Any executor with a relational `query` surface — the global db or an open transaction. */
@@ -123,6 +124,8 @@ export async function grantLoyaltyOnDelivery(orderId: string): Promise<number> {
       consumerId: order.consumerId,
       points,
       kind: 'earn',
+      actor: SYSTEM_ACTOR,
+      idempotencyKey: `order:${order.id}:earn`,
       refOrderId: order.id,
       note: `Earn on delivery ${order.id}`,
     });
@@ -169,6 +172,8 @@ export async function restoreRedeemedPointsOnCancel(
     consumerId: order.consumerId,
     points: restoredPoints,
     kind: 'refund_credit',
+    actor: SYSTEM_ACTOR,
+    idempotencyKey: `order:${orderId}:cancel_restore`,
     refOrderId: orderId,
     note: `Order cancelled: points restored (${orderId})`,
   });
@@ -217,13 +222,36 @@ export async function creditBackOnRefund(input: {
     return { creditedPoints: 0, clawedBackPoints: 0 };
   }
 
+  const creditKey = `refund:${input.refundId}:points_credit`;
+  const clawbackKey = `refund:${input.refundId}:points_clawback`;
   let clawedBackPoints = 0;
+  let alreadyApplied = false;
   await db.transaction(async (tx) => {
+    // Idempotent per refund: this runs from the outbox, which may deliver a job again after the
+    // work committed but before the job was marked done. The credit and the claw-back commit
+    // together, so either key proves the whole step ran (the claw-back amount depends on the live
+    // balance, so a second run must not recompute it).
+    const done = await tx
+      .select({ id: loyaltyTransactions.id })
+      .from(loyaltyTransactions)
+      .where(
+        and(
+          eq(loyaltyTransactions.consumerId, order.consumerId),
+          inArray(loyaltyTransactions.idempotencyKey, [creditKey, clawbackKey]),
+        ),
+      )
+      .limit(1);
+    if (done.length > 0) {
+      alreadyApplied = true;
+      return;
+    }
     if (creditedPoints > 0) {
       await applyLoyaltyDelta(tx, {
         consumerId: order.consumerId,
         points: creditedPoints,
         kind: 'refund_credit',
+        actor: SYSTEM_ACTOR,
+        idempotencyKey: creditKey,
         refOrderId: order.id,
         note: `Refund credit ${input.refundId}`,
       });
@@ -238,6 +266,8 @@ export async function creditBackOnRefund(input: {
           consumerId: order.consumerId,
           points: -clawedBackPoints,
           kind: 'adjustment',
+          actor: SYSTEM_ACTOR,
+          idempotencyKey: clawbackKey,
           refOrderId: order.id,
           note: `Earn claw-back on refund ${input.refundId}`,
         });
@@ -245,5 +275,6 @@ export async function creditBackOnRefund(input: {
     }
   });
 
+  if (alreadyApplied) return { creditedPoints: 0, clawedBackPoints: 0 };
   return { creditedPoints, clawedBackPoints };
 }

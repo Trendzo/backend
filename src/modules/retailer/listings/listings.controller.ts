@@ -25,6 +25,11 @@ import { ok } from '@/shared/http/envelope.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { assertGuestProductSlot } from '@/shared/guest/limits.js';
 import { assertTermsAcceptedForGoLive } from '@/shared/terms.js';
+import {
+  assertOnlineSellingAllowed,
+  COMPOSITION_ONLINE_MESSAGE,
+  isOnlineSellingAllowed,
+} from '@/shared/stores/online-selling.js';
 import { compact } from '@/shared/object.js';
 import {
   LONG_DESC_MAX_BYTES,
@@ -335,6 +340,10 @@ export async function getListingReadiness(input: { auth: Auth; id: string }) {
           ? 'Create an account to publish your products'
           : 'Your account or store must be active before publishing',
     });
+    readiness.canPublish = false;
+  }
+  if (!isOnlineSellingAllowed(store)) {
+    readiness.publishIssues.push({ code: 'composition_store', field: 'store', message: COMPOSITION_ONLINE_MESSAGE });
     readiness.canPublish = false;
   }
   if (store.status === 'onboarding') {
@@ -764,6 +773,7 @@ export async function patchListing(input: {
         actorKind: 'retailer',
         actorId: input.auth.sub,
       });
+      assertOnlineSellingAllowed(store);
       if (store.status === 'onboarding') {
         // Legal gate — a store cannot go live until the Retailer Terms are accepted.
         await assertTermsAcceptedForGoLive(db, store.id);
@@ -1366,6 +1376,7 @@ export async function publishVariant(input: { auth: Auth; listingId: string; vid
         actorId: input.auth.sub,
         note: `via variant=${existing.id}`,
       });
+      assertOnlineSellingAllowed(store);
       if (store.status === 'onboarding') {
         // Legal gate — a store cannot go live until the Retailer Terms are accepted.
         await assertTermsAcceptedForGoLive(db, store.id);
@@ -1503,6 +1514,7 @@ export async function bulkStatus(input: { auth: Auth; body: z.infer<typeof BulkS
         .where(eq(productListings.id, id));
       updated++;
     }
+    if (input.body.status === 'active' && updated > 0) assertOnlineSellingAllowed(store);
     if (input.body.status === 'active' && updated > 0 && store.status === 'onboarding') {
       // Legal gate — a store cannot go live until the Retailer Terms are accepted.
       await assertTermsAcceptedForGoLive(db, store.id);

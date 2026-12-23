@@ -59,12 +59,14 @@ const WheelCommon = {
   maxClaimsPerConsumer: z.number().int().min(1).max(100).nullable(),
   guestSpinAllowed: z.boolean(),
   claimWindowHours: z.number().int().min(1).max(8760),
+  /** Null = no ceiling on the points the wheel may pay out. */
+  pointsBudget: z.number().int().min(1).nullable(),
   validFrom: z.coerce.date(),
   validUntil: z.coerce.date(),
 };
 
 export const CreateWheelBody = z
-  .object(WheelCommon)
+  .object({ ...WheelCommon, pointsBudget: WheelCommon.pointsBudget.default(null) })
   .refine((b) => b.validUntil > b.validFrom, {
     path: ['validUntil'],
     message: 'The end date must be after the start date',
@@ -77,6 +79,7 @@ export const PatchWheelBody = z.object({
   maxClaimsPerConsumer: WheelCommon.maxClaimsPerConsumer.optional(),
   guestSpinAllowed: WheelCommon.guestSpinAllowed.optional(),
   claimWindowHours: WheelCommon.claimWindowHours.optional(),
+  pointsBudget: WheelCommon.pointsBudget.optional(),
   validFrom: WheelCommon.validFrom.optional(),
   validUntil: WheelCommon.validUntil.optional(),
 });
