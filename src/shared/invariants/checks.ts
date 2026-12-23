@@ -366,6 +366,20 @@ const payoutTcsSnapshot = sqlCheck({
     WHERE po.tcs_rate_bp_snap <> o.tcs_rate_bp_snap AND ${p}`,
 });
 
+// ───────────────────────────── stock ─────────────────────────────
+
+const stockLedger = sqlCheck({
+  key: 'stock_ledger',
+  title: 'Stock does not equal its ledger',
+  rule: 'Every variant\'s stock equals the sum of the ledger rows the database wrote for it, from its opening balance on.',
+  query: () => sql`
+    SELECT v.id, jsonb_build_object('storeId', v.store_id, 'stock', v.stock, 'ledger', coalesce(t.s, 0)) AS detail
+    FROM variants v
+    LEFT JOIN (SELECT variant_id, sum(delta)::bigint AS s FROM inventory_adjustments WHERE by_db GROUP BY variant_id) t
+      ON t.variant_id = v.id
+    WHERE v.stock <> coalesce(t.s, 0)`,
+});
+
 // ───────────────────────────── seller statement ─────────────────────────────
 
 /** Not SQL: the identity is between two computations, so it is evaluated with the functions that pay. */
@@ -523,6 +537,7 @@ export const INVARIANT_CHECKS: readonly InvariantCheck[] = [
   payoutBankStatement,
   payoutTcsSnapshot,
   statementBalance,
+  stockLedger,
   commissionInvoices,
   commissionGstin,
   posDayCash,

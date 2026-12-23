@@ -12,12 +12,12 @@
  *   quotePosSale     — server-authoritative totals preview (no writes).
  */
 import { and, eq, inArray, or, sql } from 'drizzle-orm';
+import { setStockContext } from '@/shared/inventory/stock-context.js';
 import type { db as Db } from '@/db/client.js';
 import { recordAudit } from '@/shared/audit.js';
 import { casStatus } from '@/shared/db/cas.js';
 import type { DbOrTx, Tx } from '@/shared/db/executor.js';
 import {
-  inventoryAdjustments,
   invoices,
   posPayments,
   posReturnLines,
@@ -339,6 +339,13 @@ export async function completePosSale(
     const saleId = input.holdSaleId ?? newId(IdPrefix.PosSale);
 
     // Decrement shared stock atomically — never oversell against online reservations.
+    await setStockContext(tx, {
+      reason: 'pos_sale',
+      actorKind: 'retailer',
+      actorId: input.cashierAccountId,
+      refKind: 'pos_sale',
+      refId: saleId,
+    });
     for (const l of lines) {
       const [updated] = await tx
         .update(variants)
@@ -350,17 +357,6 @@ export async function completePosSale(
       if (!updated) {
         throw new AppError(409, ErrorCode.OrderStockUnavailable, `Insufficient stock for one or more items`);
       }
-      await tx.insert(inventoryAdjustments).values({
-        id: newId(IdPrefix.InventoryAdjustment),
-        variantId: l.variantId,
-        delta: -l.qty,
-        newStock: updated.stock,
-        reason: 'pos_sale',
-        actorKind: 'retailer',
-        actorId: input.cashierAccountId,
-        refKind: 'pos_sale',
-        refId: saleId,
-      });
     }
 
     const saleValues = {
@@ -643,24 +639,19 @@ async function reverseOriginal(
   const returned = await loadReturnedByItem(tx, original.items.map((i) => i.id));
   const { plans, refundPaise } = planReturn(input.lines, itemById, returned);
 
+  await setStockContext(tx, {
+    reason: input.restockReason,
+    actorKind: 'retailer',
+    actorId: input.actorId,
+    refKind: 'pos_sale',
+    refId: input.refId,
+  });
   for (const p of plans) {
     if (!p.restock) continue;
-    const [updated] = await tx
+    await tx
       .update(variants)
       .set({ stock: sql`${variants.stock} + ${p.qty}` })
-      .where(eq(variants.id, p.item.variantId))
-      .returning({ stock: variants.stock });
-    await tx.insert(inventoryAdjustments).values({
-      id: newId(IdPrefix.InventoryAdjustment),
-      variantId: p.item.variantId,
-      delta: p.qty,
-      newStock: updated?.stock ?? 0,
-      reason: input.restockReason,
-      actorKind: 'retailer',
-      actorId: input.actorId,
-      refKind: 'pos_sale',
-      refId: input.refId,
-    });
+      .where(eq(variants.id, p.item.variantId));
   }
 
   const perItem = new Map<string, number>();
@@ -1107,6 +1098,13 @@ export async function createPosExchange(
     });
 
     // ── New side: decrement stock atomically (never oversell) ──
+    await setStockContext(tx, {
+      reason: 'pos_sale',
+      actorKind: 'retailer',
+      actorId: input.cashierAccountId,
+      refKind: 'pos_sale',
+      refId: exchangeSaleId,
+    });
     for (const l of newLines) {
       const [updated] = await tx
         .update(variants)
@@ -1118,17 +1116,6 @@ export async function createPosExchange(
       if (!updated) {
         throw new AppError(409, ErrorCode.OrderStockUnavailable, `Insufficient stock for one or more items`);
       }
-      await tx.insert(inventoryAdjustments).values({
-        id: newId(IdPrefix.InventoryAdjustment),
-        variantId: l.variantId,
-        delta: -l.qty,
-        newStock: updated.stock,
-        reason: 'pos_sale',
-        actorKind: 'retailer',
-        actorId: input.cashierAccountId,
-        refKind: 'pos_sale',
-        refId: exchangeSaleId,
-      });
     }
 
     // ── Net settlement ──

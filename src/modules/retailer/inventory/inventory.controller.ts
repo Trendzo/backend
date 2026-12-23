@@ -2,6 +2,7 @@
  * Retailer-side inventory operations — flat across listings.
  */
 import { and, desc, eq, gt, gte, ilike, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { lastStockEntry, setStockContext, visibleStockEntries } from '@/shared/inventory/stock-context.js';
 import type { FastifyReply } from 'fastify';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
@@ -20,7 +21,7 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
+import { newId } from '@/shared/ids.js';
 import {
   colorFromAttributes,
   insertDefaultGroup,
@@ -208,25 +209,13 @@ export async function adjustStock(input: {
     }
     if (target === row.stock) return ok({ ...row, adjustment: null });
 
+    await setStockContext(tx, { reason, actorKind: 'retailer', actorId: input.auth.sub, note });
     const [updated] = await tx
       .update(variants)
       .set({ stock: target })
       .where(eq(variants.id, row.id))
       .returning();
-    const [adjustment] = await tx
-      .insert(inventoryAdjustments)
-      .values({
-        id: newId(IdPrefix.InventoryAdjustment),
-        variantId: row.id,
-        delta: target - row.stock,
-        newStock: target,
-        reason,
-        actorKind: 'retailer',
-        actorId: input.auth.sub,
-        note,
-      })
-      .returning();
-    return ok({ ...updated!, adjustment: adjustment! });
+    return ok({ ...updated!, adjustment: await lastStockEntry(tx, row.id) });
   });
 }
 
@@ -276,7 +265,7 @@ export async function listAdjustments(input: {
   const variantIds = storeVariants.flatMap((l) => l.variants.map((v) => v.id));
   if (variantIds.length === 0) return ok([]);
 
-  const conditions = [inArray(inventoryAdjustments.variantId, variantIds)];
+  const conditions = [inArray(inventoryAdjustments.variantId, variantIds), visibleStockEntries()];
   if (input.query.variantId) conditions.push(eq(inventoryAdjustments.variantId, input.query.variantId));
   if (input.query.from) conditions.push(gte(inventoryAdjustments.at, new Date(input.query.from)));
   if (input.query.to) conditions.push(lte(inventoryAdjustments.at, new Date(input.query.to)));
@@ -509,17 +498,6 @@ export async function importInventory(input: { auth: Auth; body: z.infer<typeof 
         stock: lc.variant.stock,
       });
       createdVariants.push({ row: p.row, variantId: vid, listingId: lid, sku: lc.variant.sku ?? null });
-      if (lc.variant.stock > 0) {
-        await tx.insert(inventoryAdjustments).values({
-          id: newId(IdPrefix.InventoryAdjustment),
-          variantId: vid,
-          delta: lc.variant.stock,
-          newStock: lc.variant.stock,
-          reason: 'csv_import',
-          actorKind: 'retailer',
-          actorId: input.auth.sub,
-        });
-      }
       await tx.insert(listingAuditEntries).values({
         id: newId('lae'),
         listingId: lid,
@@ -567,17 +545,6 @@ export async function importInventory(input: { auth: Auth; body: z.infer<typeof 
         stock: vc.stock,
       });
       createdVariants.push({ row: p.row, variantId: vid, listingId, sku: vc.sku ?? null });
-      if (vc.stock > 0) {
-        await tx.insert(inventoryAdjustments).values({
-          id: newId(IdPrefix.InventoryAdjustment),
-          variantId: vid,
-          delta: vc.stock,
-          newStock: vc.stock,
-          reason: 'csv_import',
-          actorKind: 'retailer',
-          actorId: input.auth.sub,
-        });
-      }
     }
 
     for (const p of plan) {
@@ -590,17 +557,6 @@ export async function importInventory(input: { auth: Auth; body: z.infer<typeof 
       if (priceChanged) patch.pricePaise = u.newPricePaise;
       if (Object.keys(patch).length > 0) {
         await tx.update(variants).set(patch).where(eq(variants.id, u.variantId));
-      }
-      if (u.delta !== 0) {
-        await tx.insert(inventoryAdjustments).values({
-          id: newId(IdPrefix.InventoryAdjustment),
-          variantId: u.variantId,
-          delta: u.delta,
-          newStock: u.newStock,
-          reason: 'csv_import',
-          actorKind: 'retailer',
-          actorId: input.auth.sub,
-        });
       }
       if (priceChanged) {
         priceUpdates++;

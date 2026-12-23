@@ -13,6 +13,7 @@
  * on its own.
  */
 import { eq, sql } from 'drizzle-orm';
+import { setStockContext } from '@/shared/inventory/stock-context.js';
 import type { db as Db } from '@/db/client.js';
 import { variants } from '@/db/schema/index.js';
 
@@ -23,10 +24,14 @@ export async function applyAcceptedReturnStockEffect(
   input: { returnKind: 'door_return' | 'standard_return' | string; variantId: string; qty: number },
 ): Promise<void> {
   if (input.returnKind === 'standard_return') {
-    await executor
-      .update(variants)
-      .set({ stock: sql`${variants.stock} + ${input.qty}` })
-      .where(eq(variants.id, input.variantId));
+    // A transaction of its own when the caller has none: the reason and the change must travel together.
+    await executor.transaction(async (tx) => {
+      await setStockContext(tx, { reason: 'return_restock', actorKind: 'system' });
+      await tx
+        .update(variants)
+        .set({ stock: sql`${variants.stock} + ${input.qty}` })
+        .where(eq(variants.id, input.variantId));
+    });
     return;
   }
   // door_return (and any future not-yet-finalized kind): release the reservation.

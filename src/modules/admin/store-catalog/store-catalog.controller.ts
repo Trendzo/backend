@@ -1,12 +1,12 @@
 /**
  * Admin store-catalog (per-store read + light edit) — listings/variants/inventory/orders.
  */
-import { and, desc, eq, ilike, isNull, or } from 'drizzle-orm';
+import { and, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
+import { setStockContext } from '@/shared/inventory/stock-context.js';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
   brands,
-  inventoryAdjustments,
   inventoryReservations,
   orders,
   productListings,
@@ -16,7 +16,6 @@ import {
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
 import { compact } from '@/shared/object.js';
 import { recordAudit } from '@/shared/audit.js';
 import { notify } from '@/shared/notify.js';
@@ -297,17 +296,17 @@ export async function inventoryAdjust(input: {
     );
   }
   await db.transaction(async (tx) => {
-    await tx.update(variants).set({ stock: nextStock }).where(eq(variants.id, variant.id));
-    await tx.insert(inventoryAdjustments).values({
-      id: newId(IdPrefix.InventoryAdjustment),
-      variantId: variant.id,
-      delta: input.body.delta,
-      newStock: nextStock,
+    await setStockContext(tx, {
       reason: 'audit_correction',
       actorKind: 'admin',
       actorId: input.auth.sub,
       note: input.body.note ?? `Admin adjustment (${input.auth.sub})`,
     });
+    // Relative to the row as it is now, so a sale since the read above is kept.
+    await tx
+      .update(variants)
+      .set({ stock: sql`${variants.stock} + ${input.body.delta}` })
+      .where(eq(variants.id, variant.id));
   });
   await recordAudit({
     actor: input.auth,

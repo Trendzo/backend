@@ -214,6 +214,9 @@ export const inventoryAdjustmentReason = pgEnum('inventory_adjustment_reason', [
   'pos_sale', // stock sold over the counter
   'pos_return_restock', // returned counter item put back on the shelf
   'pos_void_restock', // a completed sale voided same-day; stock restored
+  'opening_balance', // where a variant's ledger starts
+  'purchase_receipt', // stock bought in on a supplier bill
+  'purchase_return', // stock sent back to a supplier
 ]);
 
 // ===== Store =====

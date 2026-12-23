@@ -240,6 +240,12 @@ const cases = (): Case[] => [
     restore: () => [`UPDATE payout_orders SET tcs_rate_bp_snap = tcs_rate_bp_snap - 1 WHERE order_id = ${q(ids.paidA)}`],
   },
   {
+    key: 'stock_ledger',
+    // A ledger row altered after the fact: the stock it explains no longer adds up.
+    corrupt: () => [`UPDATE inventory_adjustments SET delta = delta + 1 WHERE id = (SELECT id FROM inventory_adjustments WHERE by_db ORDER BY id LIMIT 1)`],
+    restore: () => [`UPDATE inventory_adjustments SET delta = delta - 1 WHERE id = (SELECT id FROM inventory_adjustments WHERE by_db ORDER BY id LIMIT 1)`],
+  },
+  {
     key: 'statement_balance',
     // A payout wired for less than its orders explain: the balance no longer matches what would be paid.
     corrupt: () => [`UPDATE payouts SET status = 'superseded' WHERE id = ${q(ids.payoutId)}`],
