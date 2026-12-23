@@ -33,7 +33,9 @@ function balanced(entries: Entry[]): Entry[] {
   }
   const rest = -[...merged.values()].reduce((n, e) => n + e.paise, 0);
   const out = [...merged.values()];
-  if (rest !== 0) out.push({ ledger: Math.abs(rest) <= 100 ? 'Round Off' : 'Other Charges', group: 'Indirect Expenses', paise: rest });
+  // Documents are sums of their lines up to a rupee of rounding. Anything more is a fault to surface, not to book.
+  if (Math.abs(rest) > 100) throw new Error(`Voucher does not balance: ${rest} paise over (${out.map((e) => e.ledger).join(', ')})`);
+  if (rest !== 0) out.push({ ledger: 'Round Off', group: 'Indirect Expenses', paise: rest });
   return out.filter((e) => e.paise !== 0);
 }
 
@@ -41,6 +43,7 @@ export function salesVouchers(facts: GstFact[]): Voucher[] {
   return groupBy(facts, (f) => `${f.doc}:${f.documentNumber}`).map((lines) => {
     const first = lines[0]!;
     const note = first.doc === 'credit_note';
+    // A note's line figures are already negative; only its party total is stored positive.
     const sign = note ? -1 : 1;
     const party = first.buyerGstin ? `B2B ${first.buyerGstin}` : first.channel === 'counter' ? 'Counter Sales' : 'ClosetX Marketplace';
     return {
@@ -51,8 +54,8 @@ export function salesVouchers(facts: GstFact[]): Voucher[] {
       entries: balanced([
         { ledger: party, group: 'Sundry Debtors', paise: sign * first.documentValuePaise },
         ...lines.flatMap((f): Entry[] => [
-          { ledger: 'Sales', group: 'Sales Accounts', paise: -sign * f.taxablePaise },
-          ...taxEntries('Output', f, sign === 1 ? -1 : 1),
+          { ledger: 'Sales', group: 'Sales Accounts', paise: -f.taxablePaise },
+          ...taxEntries('Output', f, -1),
         ]),
       ]),
     };
@@ -93,13 +96,12 @@ export function purchaseVouchers(register: PurchaseRegister): Voucher[] {
     }),
     ...groupBy(register.returns, (r) => r.ret.id).map((rows): Voucher => {
       const { ret, bill } = rows[0]!;
-      const tax = ret.cgstPaise + ret.sgstPaise + ret.igstPaise + ret.cessPaise;
       return {
         type: 'Debit Note',
         number: ret.number,
         date: ret.returnDate,
         narration: `Return against ${bill.supplierBillNo ?? bill.id}`,
-        entries: buyEntries(bill, rows.map((r) => ({ line: r.line, amounts: r.amounts })), -1, ret.totalPaise - (bill.reverseCharge ? tax : 0)),
+        entries: buyEntries(bill, rows.map((r) => ({ line: r.line, amounts: r.amounts })), -1, ret.payableReductionPaise),
       };
     }),
   ];

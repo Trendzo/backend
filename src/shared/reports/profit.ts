@@ -66,20 +66,37 @@ async function movements(scope: GstScope, start: Date, end: Date): Promise<Movem
 async function itemFacts(keys: string[]) {
   const facts = new Map<string, { listingId: string; name: string; unitCost: number | undefined }>();
   if (keys.length === 0) return facts;
-  const rows = [
+  const rows = [];
+  // In slices: a year's sales would exceed the bind-parameter limit of one statement.
+  for (let at = 0; at < keys.length; at += 5_000) {
+    const slice = keys.slice(at, at + 5_000);
+    rows.push(
     ...(await db
       .select({ id: orderItems.id, listingId: orderItems.listingId, name: orderItems.listingNameSnap, cost: orderItemCosts.unitCostPaise })
       .from(orderItems)
       .leftJoin(orderItemCosts, eq(orderItemCosts.orderItemId, orderItems.id))
-      .where(inArray(orderItems.id, keys))),
+      .where(inArray(orderItems.id, slice))),
     ...(await db
       .select({ id: posSaleItems.id, listingId: posSaleItems.listingId, name: posSaleItems.listingNameSnap, cost: posSaleItemCosts.unitCostPaise })
       .from(posSaleItems)
       .leftJoin(posSaleItemCosts, eq(posSaleItemCosts.posSaleItemId, posSaleItems.id))
-      .where(inArray(posSaleItems.id, keys))),
-  ];
+      .where(inArray(posSaleItems.id, slice))),
+    );
+  }
   for (const r of rows) facts.set(r.id, { listingId: r.listingId, name: r.name, unitCost: r.cost ?? undefined });
   return facts;
+}
+
+/** Cost of counter returns that did not go back on the shelf: the sale is reversed, the goods are lost. */
+async function writtenOff(storeId: string, start: Date, end: Date): Promise<number> {
+  const res = await db.execute(sql`
+    SELECT coalesce(sum(r.qty * c.unit_cost_paise), 0)::bigint AS lost
+    FROM pos_return_lines r
+    JOIN pos_sales s ON s.id = r.return_sale_id
+    JOIN pos_sale_item_costs c ON c.pos_sale_item_id = r.original_sale_item_id
+    WHERE s.store_id = ${storeId} AND NOT r.restock
+      AND s.created_at >= ${start.toISOString()} AND s.created_at < ${end.toISOString()}`);
+  return Number((res.rows[0] as { lost: string }).lost);
 }
 
 /** ClosetX's commission and fees before GST (with GST for a composition dealer, who cannot claim it back). */
@@ -143,6 +160,7 @@ export async function profitReport(storeId: string, from: string, to: string) {
   }));
   const expensesPaise = expenses.reduce((n, e) => n + e.paise, 0);
   const feesPaise = await platformFees(storeId, start, end, composition);
+  const writeOffPaise = await writtenOff(storeId, start, end);
   return {
     from,
     to,
@@ -153,7 +171,8 @@ export async function profitReport(storeId: string, from: string, to: string) {
     platformFeesPaise: feesPaise,
     expensesPaise,
     expenses,
-    operatingProfitPaise: total.marginPaise - feesPaise - expensesPaise,
+    writeOffPaise,
+    operatingProfitPaise: total.marginPaise - writeOffPaise - feesPaise - expensesPaise,
     units: total.units,
     uncostedUnits: total.uncostedUnits,
     stock: await stockValue(storeId),

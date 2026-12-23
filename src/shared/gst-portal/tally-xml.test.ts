@@ -12,11 +12,15 @@ describe('tally vouchers', () => {
   it('balances every voucher, naming a paise difference as round-off', () => {
     const [sale, note] = salesVouchers([
       fact({ documentValuePaise: 105_00, taxablePaise: 99_60 }),
-      fact({ doc: 'credit_note', documentNumber: 'CN-1', parentNumber: 'INV-1' }),
+      // As the loader hands them over: a note's line figures are negative, its own total is not.
+      fact({ doc: 'credit_note', documentNumber: 'CN-1', parentNumber: 'INV-1', taxablePaise: -100_00, cgstPaise: -2_50, sgstPaise: -2_50 }),
     ]);
     for (const v of [sale!, note!]) expect(v.entries.reduce((n, e) => n + e.paise, 0)).toBe(0);
     expect(sale!.entries.find((e) => e.ledger === 'Round Off')!.paise).toBe(-40);
-    expect(note!.entries.find((e) => e.ledger === 'Sales')!.paise).toBe(100_00);
+    expect(Object.fromEntries(note!.entries.map((e) => [e.ledger, e.paise]))).toEqual({
+      'Counter Sales': -105_00, Sales: 100_00, 'Output CGST': 2_50, 'Output SGST': 2_50,
+    });
+    expect(() => salesVouchers([fact({ documentValuePaise: 130_00 })])).toThrow(/does not balance/);
   });
 
   it('writes debits as negative amounts, declares its ledgers and escapes names', () => {
