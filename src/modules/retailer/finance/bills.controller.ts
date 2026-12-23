@@ -1,7 +1,7 @@
-import { and, asc, desc, eq, gte, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, inArray, eq, gte, lte, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
-import { purchaseBillLines, purchaseBills, purchaseReturnLines, purchaseReturns } from '@/db/schema/index.js';
+import { purchaseBillLines, purchaseBills, purchaseReturnLines, purchaseReturns, suppliers } from '@/db/schema/index.js';
 import { recordAudit } from '@/shared/audit.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { violatesConstraint } from '@/shared/db/errors.js';
@@ -83,7 +83,16 @@ export async function listBills(input: { auth: Auth; query: z.infer<typeof ListB
     limit,
   });
   const owed = await outstandingOf(db, rows.filter(owes).map((r) => r.id));
-  return ok(rows.map((r) => ({ ...r, outstandingPaise: owed.get(r.id) ?? 0 })));
+  // A draft carries no name snapshot yet (that is taken on posting), so it is listed under the supplier's own.
+  const unnamed = rows.flatMap((r) => (!r.supplierName && r.supplierId ? [r.supplierId] : []));
+  const names = new Map(
+    unnamed.length
+      ? (await db.select({ id: suppliers.id, name: suppliers.name }).from(suppliers).where(inArray(suppliers.id, unnamed))).map((x) => [x.id, x.name])
+      : [],
+  );
+  return ok(
+    rows.map((r) => ({ ...r, supplierName: r.supplierName ?? names.get(r.supplierId ?? '') ?? null, outstandingPaise: owed.get(r.id) ?? 0 })),
+  );
 }
 
 export async function getBill(input: { auth: Auth; id: string }) {
