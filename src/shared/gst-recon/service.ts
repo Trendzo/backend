@@ -16,7 +16,7 @@ import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
 import { istDate, istMonthRange } from '@/shared/time/ist.js';
 import { loadBookDocs } from './books.js';
 import { lineKey, reconcile, type Claim, type BookKind, type PortalLine, type ReconRow } from './match.js';
-import { addHeads, buildWorksheet, claimOf, claimsFor, lastClaimPeriod, zeroHeads, type Claims } from './worksheet.js';
+import { addHeads, buildWorksheet, claimOf, claimsFor, lastClaimPeriod, zeroHeads, type Claims, type TaxHeads } from './worksheet.js';
 
 /** A composition dealer claims no input credit, so there is nothing to reconcile it for. */
 async function creditStore(storeId: string) {
@@ -53,8 +53,11 @@ export async function importGstr2b(input: {
   if (!period) throw AppError.validation('Choose the month this statement is for');
   if (period > istDate(new Date()).slice(0, 7)) throw AppError.validation('That month has not happened yet');
 
-  if (await filedMonth(input.storeId, period)) {
-    throw new AppError(409, ErrorCode.InvalidState, `${period} is marked as filed, so its statement cannot be replaced`);
+  // A statement for a month already behind a filed one would pour its whole credit into the next open month,
+  // though it may have been claimed long ago.
+  const lastFiled = (await filedMonths(input.storeId)).at(-1)?.period;
+  if (lastFiled && period <= lastFiled) {
+    throw new AppError(409, ErrorCode.InvalidState, `Months up to ${lastFiled} are marked as filed, so their statements cannot be added or replaced`);
   }
 
   const sha256 = createHash('sha256').update(input.file).digest('hex');
@@ -101,9 +104,6 @@ async function current(storeId: string) {
   return { imports, lines };
 }
 
-const filedMonth = (storeId: string, period: string) =>
-  db.query.itcFiledMonths.findFirst({ where: and(eq(itcFiledMonths.storeId, storeId), eq(itcFiledMonths.period, period)) });
-
 const filedMonths = (storeId: string) =>
   db.query.itcFiledMonths.findMany({ where: eq(itcFiledMonths.storeId, storeId), orderBy: asc(itcFiledMonths.period) });
 
@@ -112,15 +112,19 @@ const nextPeriod = (period: string) => istDate(istMonthRange(period).end).slice(
 /** The last day to claim credit for a document of a financial year (section 16(4)): 30 November after it. */
 export const claimBy = (fiscalYear: string) => `${Number(fiscalYear.slice(0, 4)) + 1}-11-30`;
 
-async function rows(storeId: string): Promise<{ rows: ReconRow[]; imports: Awaited<ReturnType<typeof current>>['imports'] }> {
-  const [{ imports, lines }, docs, decisions] = await Promise.all([
+async function statements(storeId: string) {
+  const [{ imports, lines }, docs, stored] = await Promise.all([
     current(storeId),
     loadBookDocs(storeId),
     db.query.itcDecisions.findMany({ where: eq(itcDecisions.storeId, storeId) }),
   ]);
+  const decisions = stored.map((d) => ({ ...d, linkKind: d.linkKind as BookKind | null, claim: d.claim as Claim | null }));
   return {
     imports,
-    rows: reconcile(lines, docs, decisions.map((d) => ({ ...d, linkKind: d.linkKind as BookKind | null, claim: d.claim as Claim | null }))),
+    /** Everything known today: what says whether a purchase document is on the portal at all. */
+    all: reconcile(lines, docs, decisions),
+    /** As a month stood: a later amendment does not reach back into it. */
+    asOf: (period: string) => reconcile(lines.filter((l) => l.period <= period), docs, decisions),
   };
 }
 
@@ -150,23 +154,15 @@ async function reverseCharge(storeId: string, from: string, to: string) {
   return out;
 }
 
-export async function reconciliation(storeId: string, period: string) {
-  const store = await creditStore(storeId);
-  const { start, end } = istMonthRange(period);
-  const from = istDate(start);
-  const to = istDate(new Date(end.getTime() - 1));
-  const all = await rows(storeId);
-  const month = all.rows.filter((r) => (r.line ? r.line.period === period : r.doc!.docDate >= from && r.doc!.docDate <= to));
-  /** Earlier months' credit still waiting on something, with the last date it can be claimed. */
-  const carried = all.rows.filter((r) => {
-    if (r.line) {
-      const part = claimOf(r);
-      if (r.line.period >= period || period > lastClaimPeriod(r.line.fiscalYear)) return false;
-      return Object.values(addHeads(addHeads(zeroHeads(), part.pending), part.deferred)).some((v) => v !== 0);
-    }
-    return r.doc!.docDate < from && claimBy(r.doc!.fiscalYear) >= from;
-  });
+const NO_CREDIT: TaxHeads = { igstPaise: 0, cgstPaise: 0, sgstPaise: 0, cessPaise: 0 };
 
+const bounds = (period: string) => {
+  const { start, end } = istMonthRange(period);
+  return { start, end, from: istDate(start), to: istDate(new Date(end.getTime() - 1)) };
+};
+
+async function worksheetFor(storeId: string, period: string, month: ReconRow[], claims: Claims, opening: TaxHeads) {
+  const { start, end, from, to } = bounds(period);
   const facts = await loadGstFacts({ scope: { kind: 'seller', storeId }, start, end });
   const outward = zeroHeads();
   let nilRatedPaise = 0;
@@ -174,22 +170,66 @@ export async function reconciliation(storeId: string, period: string) {
     if (f.rateBp === 0) nilRatedPaise += f.taxablePaise;
     else addHeads(outward, { ...f, cessPaise: 0 });
   }
-  const [tcs, tds] = await Promise.all([tcsByGstin(period), tdsDeductions({ start, end, storeId })]);
-  const filed = await filedMonths(storeId);
+  return buildWorksheet({ outward, nilRatedPaise, reverseCharge: await reverseCharge(storeId, from, to), rows: month, claims, opening });
+}
+
+export async function reconciliation(storeId: string, period: string) {
+  const store = await creditStore(storeId);
+  const { start, end, from } = bounds(period);
+  const [{ imports, all, asOf }, filed] = await Promise.all([statements(storeId), filedMonths(storeId)]);
+  const view = asOf(period);
+  const inMonth = (p: string, lines: ReconRow[]) => {
+    const range = bounds(p);
+    return [
+      ...lines.filter((r) => r.line?.period === p),
+      ...all.filter((r) => !r.line && r.doc!.docDate >= range.from && r.doc!.docDate <= range.to),
+    ];
+  };
+  const month = inMonth(period, view);
+
+  // A filed month is what was frozen. The open ones are worked out in order, each leaving the next only what
+  // it did not take, whether or not it has been marked as filed yet.
   const thisMonth = filed.find((f) => f.period === period);
-  const earlier = filed.filter((f) => f.period < period).map((f) => f.claims as unknown as Claims);
-  const claims = thisMonth ? (thisMonth.claims as unknown as Claims) : claimsFor(period, all.rows, earlier);
-  const worksheet = thisMonth
-    ? (thisMonth.worksheet as unknown as ReturnType<typeof buildWorksheet>)
-    : buildWorksheet({ outward, nilRatedPaise, reverseCharge: await reverseCharge(storeId, from, to), rows: month, claims });
-  // Months are filed one after another, from the first one a statement was uploaded for.
-  const first = [...all.imports.map((i) => i.period), ...filed.map((f) => f.period)].sort()[0];
+  const first = [...imports.map((i) => i.period), ...filed.map((f) => f.period)].sort()[0];
   const last = filed.at(-1)?.period;
+  let claims: Claims = {};
+  let worksheet: Awaited<ReturnType<typeof worksheetFor>>;
+  if (thisMonth) {
+    claims = thisMonth.claims as unknown as Claims;
+    worksheet = thisMonth.worksheet as unknown as typeof worksheet;
+  } else {
+    const before = filed.filter((f) => f.period < period);
+    const taken = before.map((f) => f.claims as unknown as Claims);
+    let opening = (before.at(-1)?.worksheet as typeof worksheet | undefined)?.creditCarriedForward ?? NO_CREDIT;
+    const start = last && last < period ? nextPeriod(last) : first;
+    for (let p = start && start < period ? start : period; p < period; p = nextPeriod(p)) {
+      const lines = asOf(p);
+      const takes = claimsFor(p, lines, taken);
+      opening = (await worksheetFor(storeId, p, inMonth(p, lines), takes, opening)).creditCarriedForward;
+      taken.push(takes);
+    }
+    if (first && period >= first) claims = claimsFor(period, view, taken);
+    worksheet = await worksheetFor(storeId, period, month, claims, opening);
+  }
+
+  /** Earlier months' credit this return takes, or that is still waiting, with the last date for it. */
+  const carried = [
+    ...view.filter((r) => {
+      if (!r.line || r.line.period >= period) return false;
+      if (claims[r.line.key]) return true;
+      const part = claimOf(r);
+      if (period > lastClaimPeriod(r.line.fiscalYear)) return false;
+      return Object.values(addHeads(addHeads(zeroHeads(), part.pending), part.deferred)).some((v) => v !== 0);
+    }),
+    ...all.filter((r) => !r.line && r.doc!.docDate < from && claimBy(r.doc!.fiscalYear) >= from),
+  ];
+  const [tcs, tds] = await Promise.all([tcsByGstin(period), tdsDeductions({ start, end, storeId })]);
+  // Months are filed one after another, from the first one a statement was uploaded for.
   const due = last ? nextPeriod(last) : first;
   const withClaimBy = (r: ReconRow) => ({ ...r, claimBy: claimBy((r.line ?? r.doc!).fiscalYear) });
   return {
     period,
-    imports: all.imports
+    imports: imports
       .filter((i) => i.period === period)
       .map((i) => ({ id: i.id, source: i.source, createdAt: i.createdAt.toISOString(), documents: i.lines.length, skipped: i.skipped })),
     rows: month.map(withClaimBy),

@@ -113,6 +113,8 @@ export function buildWorksheet(input: {
   rows: ReconRow[];
   /** The credit this return takes, from `claimsFor`. */
   claims: Claims;
+  /** Credit the previous month's return left unused. */
+  opening: TaxHeads;
 }) {
   const itc = Object.values(input.claims).reduce((into, c) => addHeads(into, c), zeroHeads());
   const deferred = zeroHeads();
@@ -126,6 +128,7 @@ export function buildWorksheet(input: {
     addHeads(pending, part.pending, sign);
   }
   const credit = addHeads(addHeads(zeroHeads(), itc), input.reverseCharge.credit);
+  addHeads(credit, { taxablePaise: 0, ...input.opening });
   const set = setOff(input.outward, credit);
   const rcm = input.reverseCharge.liability;
   return {
@@ -138,6 +141,7 @@ export function buildWorksheet(input: {
     itcIneligible: ineligible,
     itcPending: pending,
     utilisation: set.used,
+    openingCredit: input.opening,
     creditCarriedForward: set.carried,
     cashPayable: {
       igstPaise: set.cash.igstPaise + rcm.igstPaise,

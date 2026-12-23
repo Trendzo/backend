@@ -48,6 +48,27 @@ describe('reading a GSTR-2B', () => {
   });
 });
 
+describe('a whole workbook', () => {
+  it('passes over header-only amendment sheets, and tells original from revised by the group label', async () => {
+    const wb = new ExcelJS.Workbook();
+    const header = (ws: ExcelJS.Worksheet) => {
+      ws.addRow(['GSTIN of supplier', 'Original details', '', 'Revised details', '', 'Taxable Value', 'Integrated Tax', 'Central Tax', 'State/UT Tax', 'Cess', 'ITC Availability']);
+      ws.addRow(['', 'Invoice number', 'Invoice Date', 'Invoice number', 'Invoice Date']);
+      ws.mergeCells('B1:C1');
+      ws.mergeCells('D1:E1');
+    };
+    const b2b = wb.addWorksheet('B2B');
+    b2b.addRow(['GSTIN of supplier', 'Invoice number', 'Invoice Date', 'Taxable Value', 'Integrated Tax', 'Central Tax', 'State/UT Tax', 'Cess', 'ITC Availability']);
+    b2b.addRow([GSTIN, 'A-1', '10-04-2026', 600, 30, 0, 0, 0, 'Yes']);
+    header(wb.addWorksheet('B2BA'));
+    expect((await parseGstr2bXlsx(Buffer.from(await wb.xlsx.writeBuffer()))).lines).toHaveLength(1);
+
+    wb.getWorksheet('B2BA')!.addRow([GSTIN, 'A-1', '10-04-2026', 'A-1R', '11-04-2026', 500, 25, 0, 0, 0, 'Yes']);
+    const amended = (await parseGstr2bXlsx(Buffer.from(await wb.xlsx.writeBuffer()))).lines.find((l) => l.section === 'b2ba')!;
+    expect(amended).toMatchObject({ docNo: 'A-1R', originalDocNoNorm: 'A1', docDate: '2026-04-11', igstPaise: 25_00 });
+  });
+});
+
 describe('matching', () => {
   const buckets = (rows: ReturnType<typeof reconcile>) => rows.map((r) => [r.line?.docNo ?? r.doc!.docNo, r.bucket]).sort();
 

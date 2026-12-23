@@ -90,6 +90,61 @@ describe('GSTR-2B reconciliation', () => {
     expect(view.imports).toHaveLength(1);
   });
 
+  it('rolls credit across open and filed months, taking each rupee once', async () => {
+    const other = await createMoneyWorld(app, { posBilling: true });
+    const mine = (await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, other.storeId) }))!;
+    await db.update(retailerStores).set({ stateCode: '27' }).where(eq(retailerStores.id, other.storeId));
+    const before = { token: world.retailerToken, gstin: storeGstin };
+    world.retailerToken = other.retailerToken;
+    storeGstin = mine.gstin!;
+    const ago = (n: number) => new Date(Date.UTC(Number(period.slice(0, 4)), Number(period.slice(5)) - 1 - n, 15)).toISOString().slice(0, 10);
+    const [m1, m2] = [ago(2).slice(0, 7), ago(1).slice(0, 7)];
+    const rtnprd = (p: string) => `${p.slice(5)}${p.slice(0, 4)}`;
+    const dated = (inum: string, txval: number, date: string) => ({ ...entry(inum, txval), dt: dmy(date) });
+    const supplier = await ok('POST', '/suppliers', { name: 'Mill', gstin: mill });
+    const bill = async (no: string, rupees: number, date: string) => {
+      const d = await ok('POST', '/purchase-bills', {
+        clientKey: `roll-bill-${no}`, supplierId: supplier.id, supplierBillNo: no, billDate: date,
+        lines: [{ expenseCategory: 'packaging', description: 'Bags', qty: 1, unitCostPaise: rupees * 100, rateBp: 500 }],
+      });
+      await ok('POST', `/purchase-bills/${d.id}/post`);
+    };
+    const sheet = async (p: string) => ok('GET', `/itc?period=${p}`);
+    const cgst = (v: { worksheet: { itcAllOther: { cgstPaise: number } } }) => v.worksheet.itcAllOther.cgstPaise;
+
+    await bill('R-1', 1000, ago(2));
+    expect((await upload(statement([dated('R-1', 1000, ago(2)), dated('R-2', 400, ago(2))], { rtnprd: rtnprd(m1) }))).status).toBe(200);
+    expect((await upload(statement([dated('R-3', 200, ago(1))], { rtnprd: rtnprd(m2) }))).status).toBe(200);
+    await bill('R-3', 200, ago(1));
+    // Neither month is marked: the second takes its own only.
+    expect(cgst(await sheet(m1))).toBe(25_00);
+    expect(cgst(await sheet(m2))).toBe(5_00);
+
+    await ok('PUT', '/itc/filed', { period: m1, filed: true });
+    await bill('R-2', 400, ago(2));
+    let view = await sheet(m2);
+    expect(cgst(view)).toBe(15_00);
+    expect(view.carried.map((r: { line: { docNo: string } }) => r.line.docNo)).toEqual(['R-2']);
+    expect(view.worksheet.openingCredit).toEqual((await sheet(m1)).worksheet.creditCarriedForward);
+    expect(cgst(await sheet(m1))).toBe(25_00);
+    // The filed month's statement is closed to changes.
+    expect((await upload(statement([], { rtnprd: rtnprd(m1) }))).status).toBe(409);
+
+    await ok('PUT', '/itc/filed', { period: m1, filed: false });
+    view = await sheet(m1);
+    expect(view.filed).toBeNull();
+    expect(cgst(view)).toBe(35_00);
+
+    // The supplier amends R-1 downwards in the second month's statement: the first month reads as it did.
+    const amended = statement([dated('R-3', 200, ago(1))], { rtnprd: rtnprd(m2) });
+    Object.assign(amended.data.docdata, { b2ba: [{ ctin: mill, inv: [{ ...dated('R-1a', 800, ago(2)), oinum: 'R-1' }] }] });
+    expect((await upload(amended)).status).toBe(200);
+    expect(cgst(await sheet(m1))).toBe(35_00);
+
+    world.retailerToken = before.token;
+    storeGstin = before.gstin;
+  });
+
   it('files months in order and will not replace a filed statement', async () => {
     const lastMonth = new Date(Date.UTC(Number(period.slice(0, 4)), Number(period.slice(5)) - 2, 15)).toISOString().slice(0, 7);
     // The only statement is this month's, and a month that is not over cannot be filed.
