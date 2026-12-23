@@ -10,10 +10,10 @@ const inv = (inum: string, over: object = {}) => ({
 });
 const portal = (docdata: object, period = '2026-04'): PortalLine[] =>
   parseGstr2bJson(json(docdata)).lines.map((l) => ({ ...l, period, key: lineKey(l) }));
+const AMOUNTS = { taxablePaise: 1000_00, igstPaise: 50_00, cgstPaise: 0, sgstPaise: 0, cessPaise: 0 };
 const book = (docNo: string, over: Partial<BookDoc> = {}): BookDoc => ({
   kind: 'purchase_bill', id: docNo, ctin: GSTIN, supplierName: 'Mill', docNo, docNoNorm: docNo.replace(/\W/g, '').toUpperCase(),
-  fiscalYear: '2026-27', docDate: '2026-04-10', creditNote: false, itc: 'eligible',
-  taxablePaise: 1000_00, igstPaise: 50_00, cgstPaise: 0, sgstPaise: 0, cessPaise: 0, ...over,
+  fiscalYear: '2026-27', docDate: '2026-04-10', creditNote: false, deferred: false, claimable: AMOUNTS, ...AMOUNTS, ...over,
 });
 const b2b = (...docs: object[]) => ({ b2b: [{ ctin: GSTIN, trdnm: 'Mill', inv: docs }] });
 

@@ -19,12 +19,14 @@ export type BookDoc = Heads & {
   fiscalYear: string;
   docDate: string;
   creditNote: boolean;
-  /** Tax the store itself marked as not claimable or claimed later. */
-  itc: 'eligible' | 'ineligible' | 'deferred';
+  /** The part the store may claim now (its own input-credit marks), and whether any part is put off. */
+  claimable: Heads;
+  deferred: boolean;
 };
 
 export type PortalLine = TwoBLine & { period: string; key: string };
-export type Claim = 'accept' | 'ineligible' | 'deferred';
+/** `portal`: take the portal's figure. `books`: take the store's, never more than the portal's. */
+export type Claim = 'portal' | 'books' | 'ineligible' | 'deferred';
 export type Decision = { lineKey: string; linkKind: BookKind | null; linkId: string | null; claim: Claim | null; note: string | null };
 
 export type Bucket = 'matched' | 'partial' | 'missing_in_books' | 'missing_in_portal';

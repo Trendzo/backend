@@ -1,0 +1,100 @@
+/** GSTR-2B: import, buckets, decisions, drafts and the worksheet, against real purchase documents. */
+import { eq } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '@/app.js';
+import { db, pool } from '@/db/client.js';
+import { retailerStores } from '@/db/schema/index.js';
+import { istDate } from '@/shared/time/ist.js';
+import { gstinCheckChar } from '@/shared/validation/gstin.js';
+import { auth, createMoneyWorld, type MoneyWorld } from './helpers/money-kit.js';
+
+let app: ReturnType<typeof buildApp>;
+let world: MoneyWorld;
+let storeGstin: string;
+const today = istDate(new Date());
+const period = today.slice(0, 7);
+const dmy = (iso: string) => iso.split('-').reverse().join('-');
+const gstin = (state: string) => `${state}AABCU9603R1Z${gstinCheckChar(`${state}AABCU9603R1Z`)}`;
+const mill = gstin('27');
+
+beforeAll(async () => {
+  app = buildApp();
+  await app.ready();
+  world = await createMoneyWorld(app, { posBilling: true });
+  const store = (await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, world.storeId) }))!;
+  storeGstin = store.gstin!;
+  await db.update(retailerStores).set({ stateCode: '27' }).where(eq(retailerStores.id, world.storeId));
+});
+afterAll(async () => {
+  await app.close();
+  await pool.end();
+});
+
+async function call(method: 'GET' | 'POST' | 'PUT', url: string, payload?: object) {
+  const res = await app.inject({ method, url: `/api/v1/retailer/finance${url}`, headers: auth(world.retailerToken), ...(payload && { payload }) });
+  return { status: res.statusCode, body: res.body, data: JSON.parse(res.body).data };
+}
+const ok = async (...args: Parameters<typeof call>) => {
+  const res = await call(...args);
+  expect(res.status, res.body).toBe(200);
+  return res.data;
+};
+
+async function upload(file: object) {
+  const boundary = 'x-itc';
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/v1/retailer/finance/itc/imports',
+    headers: { ...auth(world.retailerToken), 'content-type': `multipart/form-data; boundary=${boundary}` },
+    payload: `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="2b.json"\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(file)}\r\n--${boundary}--\r\n`,
+  });
+  return { status: res.statusCode, body: res.body, data: JSON.parse(res.body).data };
+}
+const statement = (inv: object[], over: object = {}) => ({
+  data: { gstin: storeGstin, rtnprd: `${period.slice(5)}${period.slice(0, 4)}`, ...over, docdata: { b2b: [{ ctin: mill, trdnm: 'Mill', inv }] } },
+});
+const entry = (inum: string, txval: number) => ({
+  inum, dt: dmy(today), val: txval * 1.05, rev: 'N', itcavl: 'Y', items: [{ txval, cgst: txval * 0.025, sgst: txval * 0.025 }],
+});
+
+describe('GSTR-2B reconciliation', () => {
+  it('buckets the month, claims only what matches, and keeps decisions over a re-upload', async () => {
+    const supplier = await ok('POST', '/suppliers', { name: 'Mill', gstin: mill });
+    const draft = await ok('POST', '/purchase-bills', {
+      clientKey: 'itc-bill-0001', supplierId: supplier.id, supplierBillNo: 'M/1', billDate: today,
+      lines: [{ expenseCategory: 'packaging', description: 'Bags', qty: 1, unitCostPaise: 1000_00, rateBp: 500 }],
+    });
+    await ok('POST', `/purchase-bills/${draft.id}/post`);
+
+    expect((await upload(statement([entry('M-1', 1000)], { gstin: gstin('29') }))).status).toBe(422);
+    const first = await upload(statement([entry('M-1', 1000), entry('M-2', 400)]));
+    expect(first.status, first.body).toBe(200);
+
+    let view = await ok('GET', `/itc?period=${period}`);
+    const of = (no: string) => view.rows.find((r: { line?: { docNo: string } }) => r.line?.docNo === no);
+    expect(of('M-1').bucket).toBe('matched');
+    expect(of('M-2').bucket).toBe('missing_in_books');
+    expect(view.worksheet.itcAllOther.cgstPaise).toBe(25_00);
+    expect(view.worksheet.itcPending.cgstPaise).toBe(10_00);
+
+    const made = await ok('POST', '/itc/drafts', { lineKey: of('M-2').line.key });
+    expect(made).toMatchObject({ status: 'draft', supplierBillNo: 'M-2', lines: [] });
+    await ok('PUT', '/itc/decisions', { lineKey: of('M-1').line.key, claim: 'deferred', note: 'goods not received' });
+
+    expect((await upload(statement([entry('M-1', 1000), entry('M-3', 100)]))).status).toBe(200);
+    view = await ok('GET', `/itc?period=${period}`);
+    expect(of('M-2')).toBeUndefined();
+    expect(of('M-1')).toMatchObject({ claim: 'deferred', note: 'goods not received' });
+    expect(view.worksheet.itcAllOther.cgstPaise).toBe(0);
+    expect(view.worksheet.itcDeferred.cgstPaise).toBe(25_00);
+    expect(view.imports).toHaveLength(1);
+  });
+
+  it('links a document to one line only', async () => {
+    const view = await ok('GET', `/itc?period=${period}`);
+    const [a, b] = view.rows.filter((r: { line: unknown }) => r.line);
+    const link = { kind: 'purchase_bill', id: view.rows.find((r: { doc: unknown }) => r.doc).doc.id };
+    await ok('PUT', '/itc/decisions', { lineKey: a.line.key, link });
+    expect((await call('PUT', '/itc/decisions', { lineKey: b.line.key, link })).status).toBe(409);
+  });
+});

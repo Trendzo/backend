@@ -8,6 +8,7 @@ import * as bills from './bills.controller.js';
 import { CreateBillBody, ListBillsQuery, ReturnBody, SaveBillBody } from './bills.validators.js';
 import * as payments from './payments.controller.js';
 import { AllocationsBody, ExpenseBody, ListPaymentsQuery, PaymentBody, VoidBody } from './payments.validators.js';
+import * as itc from './itc.controller.js';
 import * as reports from './reports.controller.js';
 import { CostBody, CostsQuery, ExpenseSummaryQuery, ProfitQuery } from './reports.controller.js';
 import * as suppliers from './suppliers.controller.js';
@@ -96,6 +97,18 @@ const retailerFinanceRoutes: FastifyPluginAsyncZod = async (app) => {
   );
   app.put('/costs/:variantId', { ...manage, schema: { params: z.object({ variantId: z.string().min(1) }), body: CostBody } }, async (req) =>
     reports.changeCost({ auth: getAuth(req), variantId: req.params.variantId, body: req.body }),
+  );
+  app.post('/itc/imports', { preHandler: [requirePermission('purchases.manage'), uploadLimit], schema: { querystring: itc.ImportQuery } }, async (req) =>
+    itc.upload({ auth: getAuth(req), req, query: req.query }),
+  );
+  app.get('/itc', { ...view, schema: { querystring: itc.PeriodQuery } }, async (req) =>
+    itc.read({ auth: getAuth(req), query: req.query }),
+  );
+  app.put('/itc/decisions', { ...manage, schema: { body: itc.DecisionBody } }, async (req) =>
+    itc.saveDecision({ auth: getAuth(req), body: req.body }),
+  );
+  app.post('/itc/drafts', { ...manage, schema: { body: itc.DraftBody } }, async (req) =>
+    itc.draftFromLine({ auth: getAuth(req), body: req.body }),
   );
   app.get('/payables', view, async (req) => reports.outstanding({ auth: getAuth(req) }));
   app.get('/expenses/summary', { ...view, schema: { querystring: ExpenseSummaryQuery } }, async (req) =>
