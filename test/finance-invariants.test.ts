@@ -240,6 +240,12 @@ const cases = (): Case[] => [
     restore: () => [`UPDATE payout_orders SET tcs_rate_bp_snap = tcs_rate_bp_snap - 1 WHERE order_id = ${q(ids.paidA)}`],
   },
   {
+    key: 'statement_balance',
+    // A payout wired for less than its orders explain: the balance no longer matches what would be paid.
+    corrupt: () => [`UPDATE payouts SET status = 'superseded' WHERE id = ${q(ids.payoutId)}`],
+    restore: () => [`UPDATE payouts SET status = 'completed' WHERE id = ${q(ids.payoutId)}`],
+  },
+  {
     key: 'commission_invoices',
     // The expected side moves: the payout line now says one paisa more commission than was invoiced.
     corrupt: () => [`UPDATE payout_orders SET commission_paise = commission_paise + 1, net_paise = net_paise - 1 WHERE order_id = ${q(ids.paidA)}`],

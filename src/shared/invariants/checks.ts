@@ -15,6 +15,8 @@ import { readConfigNumber } from '@/shared/config/read.js';
 import { DELIVERED_STUCK_AFTER_DAYS } from '@/shared/returns/returnable.js';
 import { PAYABLE_STORE_STATUSES } from '@/shared/settlement/run-cycle.js';
 import { payableOrdersWhere, readSettlementCutover } from '@/shared/settlement/load.js';
+import type { Executor } from '@/shared/db/executor.js';
+import { reconcileBalance } from '@/shared/settlement/retailer-statement.js';
 
 /** What a check may touch: reads only. A transaction handle satisfies it, so the runner can bound each check. */
 export type Reader = Pick<typeof db, 'select' | 'execute'>;
@@ -364,6 +366,30 @@ const payoutTcsSnapshot = sqlCheck({
     WHERE po.tcs_rate_bp_snap <> o.tcs_rate_bp_snap AND ${p}`,
 });
 
+// ───────────────────────────── seller statement ─────────────────────────────
+
+/** Not SQL: the identity is between two computations, so it is evaluated with the functions that pay. */
+const statementBalance: InvariantCheck = {
+  key: 'statement_balance',
+  title: 'Seller account balance does not match what would be paid',
+  rule: 'Every store\'s statement balance equals what a payout run would pay now plus its payouts not yet received.',
+  async run({ database }) {
+    const stores = rowsOf(
+      await database.execute(sql`SELECT DISTINCT store_id AS id, '{}'::jsonb AS detail FROM payout_orders ORDER BY 1`),
+    );
+    const samples: Violation[] = [];
+    let total = 0;
+    for (const { id } of stores) {
+      // The settlement readers only select; `Executor` is the type they share with the writers.
+      const check = await reconcileBalance(database as unknown as Executor, id);
+      if (check.differencePaise === 0) continue;
+      total += 1;
+      if (samples.length < SAMPLE_LIMIT) samples.push({ id, detail: { ...check } });
+    }
+    return { gated: { total, samples }, legacyCount: null };
+  },
+};
+
 // ───────────────────────────── commission invoices ─────────────────────────────
 
 const commissionInvoices = sqlCheck({
@@ -496,6 +522,7 @@ export const INVARIANT_CHECKS: readonly InvariantCheck[] = [
   payoutComponents,
   payoutBankStatement,
   payoutTcsSnapshot,
+  statementBalance,
   commissionInvoices,
   commissionGstin,
   posDayCash,

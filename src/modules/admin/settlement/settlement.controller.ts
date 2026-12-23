@@ -4,6 +4,8 @@ import { db } from '@/db/client.js';
 import { billingStatements, payouts, settlementExceptions } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
+import { tdsCsv, tdsDeductions } from '@/shared/settlement/tds-report.js';
+import { parseReturnPeriod } from '@/shared/time/ist.js';
 import { payoutDeductions } from '@/shared/settlement/deductions.js';
 import { previewCycle, runCycle } from '@/shared/settlement/run-cycle.js';
 import { recordAudit } from '@/shared/audit.js';
@@ -12,7 +14,7 @@ import { gateMoneyAction } from '@/shared/approvals/gate.js';
 import { computeCycleAggregate, type CycleAggregate } from '@/shared/settlement/payout-math.js';
 import { findOwedOrderIds, reconstructLegacyPayouts } from '@/shared/settlement/reconstruct.js';
 import { normalizeUtr, retryPayout, transitionPayout } from '@/shared/settlement/transition-payout.js';
-import { runMonthlyClose } from '@/shared/settlement/statement.js';
+import { runMonthlyClose, statementPdfUrl } from '@/shared/settlement/statement.js';
 import type { Executor } from '@/shared/db/executor.js';
 import { matchBankStatement, parseBankStatementCsv } from '@/shared/settlement/bank-statement.js';
 import type {
@@ -355,10 +357,12 @@ export async function getBillingStatementPdf(input: { id: string }) {
     where: eq(billingStatements.id, input.id),
   });
   if (!row) throw new AppError(404, ErrorCode.NotFound, 'Statement not found');
-  if (!row.pdfUrl) {
-    throw new AppError(409, ErrorCode.InvalidState, 'Statement PDF not yet rendered');
-  }
-  return ok({ statementId: row.id, period: row.period, pdfUrl: row.pdfUrl });
+  return ok({ statementId: row.id, period: row.period, pdfUrl: await statementPdfUrl(row) });
+}
+
+/** ClosetX's 194-O working for a financial-year quarter, to file from. */
+export async function getTdsRegister(input: { period: string }) {
+  return tdsCsv(await tdsDeductions(parseReturnPeriod(input.period)));
 }
 
 function shapeStatement(row: typeof billingStatements.$inferSelect) {
@@ -374,7 +378,7 @@ function shapeStatement(row: typeof billingStatements.$inferSelect) {
     disputeLiabilitiesPaise: Number(row.disputeLiabilitiesPaise),
     adjustmentsPaise: Number(row.adjustmentsPaise),
     netPayoutPaise: Number(row.netPayoutPaise),
-    pdfUrl: row.pdfUrl,
+    closingPaise: row.closingPaise === null ? null : Number(row.closingPaise),
     status: row.status,
     closedAt: row.closedAt ? row.closedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),

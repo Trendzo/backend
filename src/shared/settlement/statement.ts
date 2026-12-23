@@ -1,19 +1,20 @@
 /**
  * §18 — Monthly billing statement close.
  *
- * For each store that has payouts whose cycleEnd falls in the requested period (YYYY-MM),
- * aggregate the cycle rollups into a `billing_statements` row and render a PDF.
- * Idempotent on (storeId, period) via the unique index.
+ * For each store with anything on its account, store the netted statement of the month (`retailer-statement.ts`)
+ * beside the month's payout roll-ups. Idempotent on (storeId, period) via the unique index.
  */
-import { and, count, eq, gte, inArray, lt, notInArray } from 'drizzle-orm';
+import { and, eq, gte, lt, notInArray } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import { billingStatements, payoutOrders, payouts, retailerStores } from '@/db/schema/index.js';
+import { billingStatements, orders, payouts, retailerStores } from '@/db/schema/index.js';
 import { recordAudit } from '@/shared/audit.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { newId } from '@/shared/ids.js';
-import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
-import { renderInvoicePdf } from '@/shared/invoicing/pdf.js';
+import { getPlatformEntity } from '@/shared/platform-entity.js';
+import { getSignedReadUrl, isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
+import { buildRetailerStatement, type RetailerStatement } from './retailer-statement.js';
+import { renderStatementPdf } from './statement-pdf.js';
 
 export type CloseResult = {
   period: string;
@@ -73,8 +74,13 @@ export async function runMonthlyClose(input: {
   }
 
   const statements: CloseResult['statements'] = [];
+  // A store with sales but no payout this month still has an account balance to state.
+  const sellers = await db.selectDistinct({ id: orders.storeId }).from(orders).where(eq(orders.status, 'closed'));
+  const anyPayout = await db.selectDistinct({ id: payouts.storeId }).from(payouts);
+  const storeIds = new Set([...byStore.keys(), ...sellers.map((r) => r.id), ...anyPayout.map((r) => r.id)]);
 
-  for (const [storeId, cyclePayouts] of byStore.entries()) {
+  for (const storeId of storeIds) {
+    const cyclePayouts = byStore.get(storeId) ?? [];
     const store = await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, storeId) });
     if (!store) continue;
 
@@ -89,10 +95,9 @@ export async function runMonthlyClose(input: {
       adjustmentsPaise: sum((p) => p.adjustmentsPaise),
       netPayoutPaise: sum((p) => p.netPaise),
     };
-    const [orderCountRow] = await db
-      .select({ n: count() })
-      .from(payoutOrders)
-      .where(inArray(payoutOrders.payoutId, cyclePayouts.map((p) => p.id)));
+    const statement = await buildRetailerStatement(db, { storeId, period: input.period });
+    const quiet = statement.lines.length === 0 && statement.openingPaise === 0 && statement.closingPaise === 0;
+    if (quiet && cyclePayouts.length === 0) continue;
 
     const result = await db.transaction(async (tx) => {
       const [existing] = await tx
@@ -103,7 +108,13 @@ export async function runMonthlyClose(input: {
       // Closed statements are immutable.
       if (existing?.status === 'closed') return { id: existing.id, alreadyExisted: true, net: existing.netPayoutPaise };
 
-      const values = { ...figures, status: 'closed' as const, closedAt: new Date() };
+      const values = {
+        ...figures,
+        statement,
+        closingPaise: BigInt(statement.closingPaise),
+        status: 'closed' as const,
+        closedAt: new Date(),
+      };
       let id: string;
       if (existing) {
         id = existing.id;
@@ -127,87 +138,36 @@ export async function runMonthlyClose(input: {
       return { id, alreadyExisted: false, net: figures.netPayoutPaise };
     });
     statements.push({ storeId, statementId: result.id, alreadyExisted: result.alreadyExisted, netPayoutPaise: result.net });
-    if (result.alreadyExisted) continue;
-
-    // Render PDF (post-commit best-effort; Phase 5 moves rendering onto the outbox).
-    setImmediate(() => {
-      void renderAndUploadStatementPdf({
-        statementId: result.id,
-        period: input.period,
-        store,
-        ...figures,
-        orderCount: orderCountRow?.n ?? 0,
-      }).catch((err) => {
-        console.error(`[settlement] statement PDF render failed for ${result.id}: ${(err as Error).message}`);
-      });
-    });
   }
 
   return { period: input.period, statements };
 }
 
-async function renderAndUploadStatementPdf(input: {
-  statementId: string;
-  period: string;
-  store: typeof retailerStores.$inferSelect;
-  commissionPaise: bigint;
-  commissionTaxPaise: bigint;
-  addOnFeesPaise: bigint;
-  tcsPaise: bigint;
-  disputeLiabilitiesPaise: bigint;
-  adjustmentsPaise: bigint;
-  netPayoutPaise: bigint;
-  orderCount: number;
-}): Promise<void> {
-  if (!isStorageConfigured()) return;
-  const n = (b: bigint) => Number(b);
-  const buffer = await renderInvoicePdf({
-    title: 'MONTHLY BILLING STATEMENT',
-    number: `STMT-${input.period}-${input.store.id.slice(-6)}`,
-    issuedAt: new Date(),
-    store: {
-      legalName: 'ClosetX',
-      address: 'ClosetX Platform Services',
-      gstin: 'PLATFORM-GSTIN',
-      stateCode: input.store.stateCode,
-    },
-    consumer: {
-      name: input.store.legalName,
-      billingAddress: input.store.address,
-      gstin: input.store.gstin,
-    },
-    lines: [
-      {
-        description: `Commission (period ${input.period}, ${input.orderCount} settled orders)`,
-        hsn: '9985',
-        qty: 1,
-        unitPricePaise: n(input.commissionPaise),
-        gstRateBp: 1800,
-        taxableValuePaise: n(input.commissionPaise),
-        cgstPaise: 0,
-        sgstPaise: 0,
-        igstPaise: n(input.commissionTaxPaise),
-        totalPaise: n(input.commissionPaise + input.commissionTaxPaise),
-      },
-    ],
-    totals: {
-      subtotalPaise: n(input.commissionPaise + input.addOnFeesPaise),
-      discountPaise: 0,
-      taxableValuePaise: n(input.commissionPaise + input.addOnFeesPaise),
-      cgstPaise: 0,
-      sgstPaise: 0,
-      igstPaise: n(input.commissionTaxPaise),
-      tcsPaise: n(input.tcsPaise),
-      grandTotalPaise: n(input.netPayoutPaise),
-    },
-    footer: `Net payout: ₹${(n(input.netPayoutPaise) / 100).toFixed(2)}. Dispute holds: ₹${(n(input.disputeLiabilitiesPaise) / 100).toFixed(2)}. Adjustments: ₹${(n(input.adjustmentsPaise) / 100).toFixed(2)}.`,
+/**
+ * A closed statement's PDF. Rendered from the stored snapshot the first time it is asked for and kept in
+ * private storage; every call hands out a fresh short-lived link.
+ */
+export async function statementPdfUrl(row: typeof billingStatements.$inferSelect): Promise<string> {
+  if (row.pdfKey) return getSignedReadUrl(row.pdfKey);
+  // Statements closed before the netted statement existed carry only their original file.
+  if (row.pdfUrl) return row.pdfUrl;
+  if (!row.statement || !isStorageConfigured()) {
+    throw new AppError(409, ErrorCode.InvalidState, 'Statement PDF not yet rendered');
+  }
+  const store = await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, row.storeId) });
+  if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
+  const buffer = await renderStatementPdf({
+    statement: row.statement as RetailerStatement,
+    platform: getPlatformEntity(),
+    seller: store,
   });
   const up = await uploadObject(buffer, {
-    folder: 'closetx/billing-statements',
+    folder: `billing-statements/${row.storeId}`,
     resourceType: 'raw',
     contentType: 'application/pdf',
-    publicId: `STMT-${input.period}-${input.store.id.slice(-8)}`,
+    publicId: `STMT-${row.period}-${row.id}`,
+    visibility: 'private',
   });
-  await db.update(billingStatements).set({ pdfUrl: up.url }).where(eq(billingStatements.id, input.statementId));
+  await db.update(billingStatements).set({ pdfKey: up.publicId }).where(eq(billingStatements.id, row.id));
+  return getSignedReadUrl(up.publicId);
 }
-
