@@ -1,21 +1,22 @@
 /**
  * Admin store lifecycle: list, approve, reject.
  */
-import { and, desc, eq, ilike, lt, ne, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, ilike, lt, notInArray, sql, type SQL } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import { retailerAccounts, retailerStores } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { guestStoreIds } from '@/shared/guest/filters.js';
 import { storeTransition } from '@/shared/lifecycle/transitions.js';
-import { assertTermsAcceptedForGoLive } from '@/shared/terms.js';
+import { assertCanGoLive } from '@/shared/store/go-live.js';
 import { ok } from '@/shared/http/envelope.js';
 import type { ApproveBody, ListQuery, RejectBody } from './stores.validators.js';
 
 export async function listStores(input: { query: z.infer<typeof ListQuery> }) {
   const { status, search, stateCode, limit, cursor } = input.query;
   // Guest workspaces are hidden placeholders, never real stores.
-  const conditions: SQL[] = [ne(retailerStores.status, 'guest')];
+  const conditions: SQL[] = [notInArray(retailerStores.id, guestStoreIds())];
   if (status) conditions.push(eq(retailerStores.status, status));
   if (search) conditions.push(ilike(retailerStores.legalName, `%${search}%`));
   if (stateCode) conditions.push(eq(retailerStores.stateCode, stateCode));
@@ -32,6 +33,7 @@ export async function listStores(input: { query: z.infer<typeof ListQuery> }) {
       lat: retailerStores.lat,
       lng: retailerStores.lng,
       status: retailerStores.status,
+      verifiedAt: retailerStores.verifiedAt,
       suspendReason: retailerStores.suspendReason,
       pauseReason: retailerStores.pauseReason,
       pauseVisibility: retailerStores.pauseVisibility,
@@ -75,9 +77,8 @@ export async function listStores(input: { query: z.infer<typeof ListQuery> }) {
 }
 
 export async function approveStore(input: { id: string; body: z.infer<typeof ApproveBody> }) {
+  // Fee and payout cadence already hold the settings defaults from signup; only an explicit override changes them.
   const body = input.body as { platformFeeBp?: number; payoutCadenceDays?: number };
-  const platformFeeBp = body.platformFeeBp ?? 1500;
-  const payoutCadenceDays = body.payoutCadenceDays ?? 15;
   const store = await db.query.retailerStores.findFirst({
     where: eq(retailerStores.id, input.id),
   });
@@ -104,16 +105,20 @@ export async function approveStore(input: { id: string; body: z.infer<typeof App
     throw new AppError(
       409,
       ErrorCode.RetailerNotApproved,
-      `Approve the retailer (${owner.email}) before approving its storefront — currently '${owner.status}'.`,
+      `The owner account is '${owner.status}', so this storefront cannot go live.`,
     );
   }
 
-  // Legal gate — the retailer must have accepted the current Terms before the store goes live.
-  await assertTermsAcceptedForGoLive(db, store.id);
+  // Verified KYC + accepted legal documents, the same gate as going live by publishing.
+  await assertCanGoLive(db, store);
 
   const [updated] = await db
     .update(retailerStores)
-    .set({ status: 'active', platformFeeBp, payoutCadenceDays })
+    .set({
+      status: 'active',
+      ...(body.platformFeeBp !== undefined && { platformFeeBp: body.platformFeeBp }),
+      ...(body.payoutCadenceDays !== undefined && { payoutCadenceDays: body.payoutCadenceDays }),
+    })
     .where(eq(retailerStores.id, store.id))
     .returning();
   return ok(updated);

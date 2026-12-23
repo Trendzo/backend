@@ -21,6 +21,7 @@ async function makeStore(posBillingEnabled: boolean): Promise<{ storeId: string;
   const storeId = newId(IdPrefix.Store);
   const accountId = newId(IdPrefix.Retailer);
   await db.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId,
     legalEntityId: `LE_${storeId}`,
     legalName: 'POS Test Store',
@@ -40,7 +41,6 @@ async function makeStore(posBillingEnabled: boolean): Promise<{ storeId: string;
     passwordHash: 'x'.repeat(20),
     legalName: 'Owner',
     phone: `+91${String(Math.floor(Math.random() * 9e9) + 1e9)}`, // unique: other suites hold fixed numbers
-    gstin: '27AAFCK1234M1Z5',
     subRole: 'owner',
     status: 'active',
   });

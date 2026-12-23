@@ -5,6 +5,7 @@
  * aggregate the cycle rollups into a `billing_statements` row and render a PDF.
  * Idempotent on (storeId, period) via the unique index.
  */
+import { sellerIdentity } from '@/shared/store/seller-identity.js';
 import { and, count, eq, gte, inArray, lt, notInArray } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import { billingStatements, payoutOrders, payouts, retailerStores } from '@/db/schema/index.js';
@@ -161,6 +162,7 @@ async function renderAndUploadStatementPdf(input: {
 }): Promise<void> {
   if (!isStorageConfigured()) return;
   const n = (b: bigint) => Number(b);
+  const seller = sellerIdentity(input.store);
   const buffer = await renderInvoicePdf({
     title: 'MONTHLY BILLING STATEMENT',
     number: `STMT-${input.period}-${input.store.id.slice(-6)}`,
@@ -169,12 +171,12 @@ async function renderAndUploadStatementPdf(input: {
       legalName: 'ClosetX',
       address: 'ClosetX Platform Services',
       gstin: 'PLATFORM-GSTIN',
-      stateCode: input.store.stateCode,
+      stateCode: seller.stateCode,
     },
     consumer: {
-      name: input.store.legalName,
-      billingAddress: input.store.address,
-      gstin: input.store.gstin,
+      name: seller.registeredName,
+      billingAddress: seller.address,
+      gstin: seller.gstin,
     },
     lines: [
       {

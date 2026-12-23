@@ -9,7 +9,7 @@
  */
 
 import { relations } from 'drizzle-orm';
-import { jsonb, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import { index, jsonb, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
 import {
   accountDeletionStatus,
   changeRequestField,
@@ -17,6 +17,7 @@ import {
   dataExportStatus,
   enforcementBreachKind,
   enforcementStep,
+  kycCycleKind,
   kycDocumentStatus,
   kycReverificationStatus,
 } from './enums.js';
@@ -24,24 +25,41 @@ import { consumers } from './identity.js';
 import { retailerStores } from './store.js';
 
 /**
- * Annual KYC re-verification cycle. One row per cycle per retailer; the
- * `dueAt` + `gracePeriodEndsAt` decide when the gate flips to overdue.
+ * A verification cycle: the one model for proving who a store is.
+ *   kind 'initial'  - first verification; unlocks selling (stores.verified_at). The retailer fills
+ *                     `details` + documents at their own pace, submits, and the admin approves,
+ *                     asks for changes (per-field / per-document) or rejects. No deadline.
+ *   kind 'renewal'  - periodic re-check (documents only); `dueAt` + `gracePeriodEndsAt` decide
+ *                     when the gate flips to overdue.
+ * At most one OPEN cycle (pending | submitted | changes_requested | overdue) per store and kind.
  */
 export const kycReverifications = pgTable('kyc_reverifications', {
   id: text('id').primaryKey(),
   storeId: text('store_id')
     .notNull()
     .references(() => retailerStores.id, { onDelete: 'cascade' }),
+  kind: kycCycleKind('kind').notNull().default('renewal'),
   status: kycReverificationStatus('status').notNull().default('pending'),
-  dueAt: timestamp('due_at', { withTimezone: true, mode: 'date' }).notNull(),
-  gracePeriodEndsAt: timestamp('grace_period_ends_at', { withTimezone: true, mode: 'date' })
-    .notNull(),
+  dueAt: timestamp('due_at', { withTimezone: true, mode: 'date' }),
+  gracePeriodEndsAt: timestamp('grace_period_ends_at', { withTimezone: true, mode: 'date' }),
+  // Initial cycles only: what the retailer entered, keyed by verification field
+  // (shared/kyc/fields.ts), applied to the store/account/bank on approval.
+  details: jsonb('details').$type<Record<string, unknown>>().notNull().default({}),
+  // Admin's per-field verdict: { [field]: { status: 'ok' | 'needs_change', note? } }.
+  fieldReviews: jsonb('field_reviews')
+    .$type<Record<string, { status: 'ok' | 'needs_change'; note?: string | undefined }>>()
+    .notNull()
+    .default({}),
+  retailerNote: text('retailer_note'),
+  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   submittedAt: timestamp('submitted_at', { withTimezone: true, mode: 'date' }),
   decidedAt: timestamp('decided_at', { withTimezone: true, mode: 'date' }),
   decidedByAccountId: text('decided_by_account_id'),
   decisionReason: text('decision_reason'),
   lastVerifiedAt: timestamp('last_verified_at', { withTimezone: true, mode: 'date' }),
-});
+}, (t) => ({
+  storeIdx: index('kyc_reverifications_store_idx').on(t.storeId, t.kind),
+}));
 
 export const kycReverificationsRelations = relations(kycReverifications, ({ many, one }) => ({
   documents: many(kycDocuments),

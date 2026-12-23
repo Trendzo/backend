@@ -947,7 +947,7 @@ export async function listStorePickupSlots(input: {
  * sensitive and never belong in a consumer response.
  */
 function shapeStore(s: {
-  id: string; legalName: string; address: string; lat: number; lng: number;
+  id: string; legalName: string; address: string | null; lat: number | null; lng: number | null;
   contactPhone: string | null; openingHours: Record<string, { open: string; close: string }[]> | null;
   galleryImageUrls: string[] | null;
 }) {
@@ -1010,7 +1010,8 @@ export async function listNearbyStores(input: { query: z.infer<typeof NearbyStor
   });
 
   const near = rows
-    .map((s) => ({ store: s, distanceKm: haversineKm(lat, lng, s.lat, s.lng) }))
+    // A store without a pinned location cannot be placed on a distance list.
+    .flatMap((s) => (s.lat === null || s.lng === null ? [] : [{ store: s, distanceKm: haversineKm(lat, lng, s.lat, s.lng) }]))
     .filter((r) => r.distanceKm <= radiusKm)
     .sort((a, b) => a.distanceKm - b.distanceKm)
     .slice(0, limit)

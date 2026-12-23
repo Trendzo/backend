@@ -9,11 +9,6 @@ const uploadRoutes: FastifyPluginAsync = async (app) => {
   app.post('/', { preHandler: requireAuth('admin', 'retailer', 'consumer', 'driver') }, async (req) =>
     ctrl.uploadMedia(req),
   );
-  // OTP-verified applicants can upload review photos before their retailer account exists.
-  // The dedicated route keeps their token away from the general upload endpoint.
-  app.post('/onboarding', { preHandler: requireAuth('onboarding') }, async (req) =>
-    ctrl.uploadOnboardingDocument(req),
-  );
 };
 
 export default uploadRoutes;

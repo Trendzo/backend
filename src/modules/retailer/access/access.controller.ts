@@ -12,6 +12,8 @@ import { ok } from '@/shared/http/envelope.js';
 import { generateTempPassword, hashPassword } from '@/shared/auth/password.js';
 import { newId } from '@/shared/ids.js';
 import { recordAudit } from '@/shared/audit.js';
+import { revokeAccountSessions } from '@/shared/sessions/device-session.js';
+import { assertCanAddStaff } from '@/shared/store/staff-policy.js';
 import { effectivePermissions } from '@/shared/permissions.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
@@ -86,6 +88,9 @@ export async function patchStaff(input: {
     ),
   });
   if (!target) throw new AppError(404, ErrorCode.NotFound, 'Staff member not found');
+  if (target.subRole === 'owner') {
+    throw new AppError(409, ErrorCode.InvalidState, "The owner's role cannot be changed. Ask ClosetX support to transfer ownership.");
+  }
   const before = { subRole: target.subRole };
   const [updated] = await db
     .update(retailerAccounts)
@@ -122,10 +127,14 @@ export async function deactivateStaff(input: {
     ),
   });
   if (!target) throw new AppError(404, ErrorCode.NotFound, 'Staff member not found');
+  if (target.subRole === 'owner') {
+    throw new AppError(409, ErrorCode.InvalidState, 'The owner cannot be deactivated.');
+  }
   await db
     .update(retailerAccounts)
     .set({ status: 'terminated' })
     .where(eq(retailerAccounts.id, target.id));
+  await revokeAccountSessions(db, target.id, 'staff_deactivated');
   await recordAudit({
     actor: auth,
     action: 'staff.revoke',
@@ -222,6 +231,7 @@ export async function createStaff(input: {
 }) {
   const { auth, body, requestId } = input;
   const { store } = await loadRetailerWithStore(auth.sub);
+  await assertCanAddStaff(store);
   const { legalName, email, password, subRole } = body;
 
   const existing = await db.query.retailerAccounts.findFirst({
@@ -245,7 +255,6 @@ export async function createStaff(input: {
     passwordHash,
     legalName,
     phone: '',
-    gstin: '',
     subRole,
     status: 'active',
   });
@@ -270,6 +279,7 @@ export async function inviteStaff(input: {
 }) {
   const { auth, body, requestId, log } = input;
   const { retailer, store } = await loadRetailerWithStore(auth.sub);
+  await assertCanAddStaff(store);
   const { email, subRole } = body;
 
   const existing = await db.query.retailerStaffInvites.findFirst({

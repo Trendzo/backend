@@ -5,7 +5,6 @@ import {
   accountAppealMessages,
   bankAccounts,
   changeRequests,
-  kycReverifications,
   policyEnforcementActions,
   retailerAccounts,
   retailerStores,
@@ -14,17 +13,12 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { newId } from '@/shared/ids.js';
 import { notifyAllAdmins } from '@/shared/notify-admins.js';
-import { KYC_REQUIRED_DOC_KINDS } from '@/shared/kyc/doc-kinds.js';
-import { shapeKycCycle } from '@/shared/kyc/serialize.js';
-import { canSubmit, isWritableCycle } from '@/shared/kyc/state.js';
-import { assertCycleAcceptsUploads, upsertKycDocument } from '@/shared/kyc/upload.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import {
   type AccountLifecycleBody,
   type AppealMessageBody,
   BankAccountValueSchema,
   type ChangeRequestBody,
-  type KycUploadBody,
 } from './compliance.validators.js';
 
 type Auth = AccessTokenPayload;
@@ -39,82 +33,6 @@ async function loadStore(retailerId: string) {
   });
   if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
   return store;
-}
-
-export async function getKyc(input: { auth: Auth }) {
-  const store = await loadStore(input.auth.sub);
-  const kyc = await db.query.kycReverifications.findFirst({
-    where: eq(kycReverifications.storeId, store.id),
-    orderBy: desc(kycReverifications.dueAt),
-    with: { documents: true },
-  });
-  if (!kyc) return ok(null);
-  // The shared serializer finally projects `decisionReason` and each document's
-  // `reviewerNote` — without them a rejected retailer could never see WHY they failed.
-  return ok({ ...shapeKycCycle(kyc), retailerId: input.auth.sub });
-}
-
-/** Load the retailer's own cycle (404s if it isn't theirs). */
-async function loadOwnCycle(retailerId: string, cycleId: string) {
-  const store = await loadStore(retailerId);
-  const kyc = await db.query.kycReverifications.findFirst({
-    where: and(eq(kycReverifications.id, cycleId), eq(kycReverifications.storeId, store.id)),
-    with: { documents: true },
-  });
-  if (!kyc) throw new AppError(404, ErrorCode.NotFound, 'KYC reverification not found');
-  return { store, kyc };
-}
-
-/**
- * Submit the cycle for review. Allowed from any state that awaits the retailer —
- * including `rejected`, which is the whole point: a rejection is a request to fix
- * specific documents, not a dead end.
- */
-export async function submitKyc(input: { auth: Auth; id: string }) {
-  const { store, kyc } = await loadOwnCycle(input.auth.sub, input.id);
-  if (!isWritableCycle(kyc.status)) {
-    throw new AppError(
-      409,
-      ErrorCode.InvalidState,
-      kyc.status === 'submitted'
-        ? 'This KYC cycle is already under review'
-        : 'This KYC cycle is closed',
-    );
-  }
-  if (!canSubmit(kyc.documents, KYC_REQUIRED_DOC_KINDS)) {
-    throw new AppError(
-      422,
-      ErrorCode.ValidationError,
-      'Upload every required document — and replace any that were rejected — before submitting',
-    );
-  }
-
-  const [updated] = await db
-    .update(kycReverifications)
-    .set({ status: 'submitted', submittedAt: new Date() })
-    .where(eq(kycReverifications.id, kyc.id))
-    .returning();
-
-  // Nothing alerted the review desk before — a submitted cycle just sat there.
-  await notifyAllAdmins({
-    kind: 'compliance',
-    title: 'KYC documents submitted',
-    body: `${store.legalName} submitted their KYC documents for review.`,
-    deepLink: `/admin/compliance/${kyc.id}`,
-  }).catch(() => undefined);
-
-  return ok(updated);
-}
-
-export async function uploadKycDocument(input: {
-  auth: Auth;
-  id: string;
-  body: z.infer<typeof KycUploadBody>;
-}) {
-  const { kyc } = await loadOwnCycle(input.auth.sub, input.id);
-  assertCycleAcceptsUploads(kyc.status);
-  const doc = await upsertKycDocument(db, kyc.id, input.body.kind, input.body.url);
-  return ok(doc);
 }
 
 export async function listChangeRequests(input: { auth: Auth }) {

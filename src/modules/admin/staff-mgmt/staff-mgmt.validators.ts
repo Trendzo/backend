@@ -12,7 +12,7 @@ export const CreateStaffBody = z.object({
   subRole: z.enum(['manager', 'staff']),
 });
 
-export const ChangeRoleBody = z.object({ subRole: z.enum(['owner', 'manager', 'staff']) });
+export const ChangeRoleBody = z.object({ subRole: z.enum(['manager', 'staff']) });
 
 export const OptionalReasonBody = z.preprocess(
   (v) => (v == null ? {} : v),

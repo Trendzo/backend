@@ -8,12 +8,11 @@ import { pgEnum } from 'drizzle-orm/pg-core';
 // ===== Identity =====
 export const consumerStatus = pgEnum('consumer_status', ['active', 'suspended', 'closed']);
 export const retailerAccountStatus = pgEnum('retailer_account_status', [
-  'pending_approval', // freshly signed up, awaiting admin approval
-  'active',
+  'active', // a real, signed-up retailer. Whether the store may sell is stores.verified_at
   'terminated', // account permanently dead (rejection, admin termination, staff revoke)
   'closed', // owner-requested closure, admin-approved. REVERSIBLE: records kept, store
   // suspended; the owner/manager can submit a reopen request.
-  'guest', // placeholder owner of a guest workspace (try-before-signup); never a real retailer
+  'guest', // owner of a guest workspace (try-before-signup): device credential only, no identity
 ]);
 export const retailerSubRole = pgEnum('retailer_sub_role', [
   'owner',
@@ -77,33 +76,6 @@ export const staffInviteStatus = pgEnum('staff_invite_status', [
 ]);
 export const subRoleScope = pgEnum('sub_role_scope', ['admin', 'retailer']);
 
-// ===== Phase 2: Retailer Onboarding =====
-export const applicationStatus = pgEnum('application_status', [
-  'pending',
-  'docs_requested',
-  'approved',
-  'rejected',
-]);
-export const applicationDocumentKind = pgEnum('application_document_kind', [
-  'storefront_photo',
-  'address_proof',
-  'pan',
-  'gst_certificate',
-  'bank_proof',
-  'other',
-]);
-export const verificationCheckKind = pgEnum('verification_check_kind', [
-  'gstin',
-  'pan',
-  'bank_penny_drop',
-]);
-export const verificationCheckStatus = pgEnum('verification_check_status', [
-  'pending',
-  'in_progress',
-  'verified',
-  'failed',
-]);
-
 // ===== Phase 3: KYC & Compliance =====
 export const kycReverificationStatus = pgEnum('kyc_reverification_status', [
   'pending',
@@ -111,7 +83,10 @@ export const kycReverificationStatus = pgEnum('kyc_reverification_status', [
   'approved',
   'rejected',
   'overdue',
+  'changes_requested', // admin asked for corrections; only the flagged items are editable
 ]);
+// initial = first verification of a store (unlocks selling); renewal = periodic re-check.
+export const kycCycleKind = pgEnum('kyc_cycle_kind', ['initial', 'renewal']);
 export const kycDocumentStatus = pgEnum('kyc_document_status', [
   'missing',
   'pending_review',
@@ -223,7 +198,6 @@ export const retailerStoreStatus = pgEnum('retailer_store_status', [
   'paused',
   'suspended',
   'terminated',
-  'guest', // placeholder store of a guest workspace
 ]);
 export const pauseVisibility = pgEnum('pause_visibility', ['visible', 'hidden']);
 

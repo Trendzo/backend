@@ -918,6 +918,20 @@
       "when": 1794650519000,
       "tag": "0129_finance_invariant_runs",
       "breakpoints": true
+    },
+    {
+      "idx": 131,
+      "version": "7",
+      "when": 1794650525000,
+      "tag": "0130_verification_enum_values",
+      "breakpoints": true
+    },
+    {
+      "idx": 132,
+      "version": "7",
+      "when": 1794650531000,
+      "tag": "0131_onboarding_v2",
+      "breakpoints": true
     }
   ]
 }

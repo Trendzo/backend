@@ -4,7 +4,8 @@
  * The "KYC overdue" critical banner could never fire and the auto-pause that
  * `platform_config.kyc_grace_period_days` documents was never built.
  *
- * Two passes, both idempotent:
+ * Only RENEWAL cycles have deadlines (an initial verification is the retailer's own pace; an
+ * unverified store simply cannot sell yet). Two passes, both idempotent:
  *   1. a cycle still awaiting the RETAILER, past `dueAt`  → `overdue` (+ notify)
  *   2. an `overdue` cycle past `gracePeriodEndsAt`        → auto-pause the store
  *
@@ -16,6 +17,7 @@ import type { db as Db } from '@/db/client.js';
 import { kycReverifications } from '@/db/schema/index.js';
 import { notifyStoreAccounts } from '@/shared/notify-store.js';
 import { pauseStoreForKyc } from './enforcement.js';
+import { AWAITING_RETAILER_STATUSES } from './state.js';
 
 export type KycSweepCounts = { markedOverdue: number; storesPaused: number };
 
@@ -26,7 +28,8 @@ export async function sweepKycDeadlines(database: typeof Db): Promise<KycSweepCo
   // 1. Past due while still awaiting the retailer → overdue.
   const due = await database.query.kycReverifications.findMany({
     where: and(
-      inArray(kycReverifications.status, ['pending', 'rejected']),
+      eq(kycReverifications.kind, 'renewal'),
+      inArray(kycReverifications.status, [...AWAITING_RETAILER_STATUSES]),
       lt(kycReverifications.dueAt, now),
     ),
     columns: { id: true, storeId: true },
@@ -42,7 +45,7 @@ export async function sweepKycDeadlines(database: typeof Db): Promise<KycSweepCo
       kind: 'kyc',
       title: 'KYC re-verification overdue',
       body: 'Your KYC documents are past their due date. Submit them before the grace period ends or your store will be paused.',
-      deepLink: '/retailer/store/kyc',
+      deepLink: '/retailer/verification',
     }).catch(() => undefined);
   }
 
@@ -50,6 +53,7 @@ export async function sweepKycDeadlines(database: typeof Db): Promise<KycSweepCo
   //    still fulfil). pauseStoreForKyc no-ops unless the store is currently active.
   const lapsed = await database.query.kycReverifications.findMany({
     where: and(
+      eq(kycReverifications.kind, 'renewal'),
       eq(kycReverifications.status, 'overdue'),
       lt(kycReverifications.gracePeriodEndsAt, now),
     ),

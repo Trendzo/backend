@@ -15,6 +15,8 @@ export const UploadQuery = z.object({
     .enum([
       'listing-gallery',
       'listing-description',
+      // Verification (KYC) documents: JPEG/PNG/WebP/PDF, sniffed, 10 MB.
+      'kyc-document',
       // Festival-theme assets — tighter caps + format allowlists (see shared/uploads/limits.ts).
       'theme-wordmark',
       'theme-overlay',

@@ -1,7 +1,8 @@
 import { and, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
-import { consumeGuestQuota, withGuestQuota } from '@/shared/guest/quota.js';
-import { assertGuestProductSlot } from '@/shared/guest/limits.js';
+import { allowanceOf } from '@/shared/allowance/principal.js';
+import { consumeAllowance, withAllowance } from '@/shared/allowance/quota.js';
+import { assertProductSlot } from '@/shared/allowance/limits.js';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -225,8 +226,9 @@ const routes: FastifyPluginAsyncZod = async (app) => {
   app.post('/product-chat/sessions', { preHandler: requirePermission('listings.create') }, async (req) => {
     const auth = getAuth(req);
     const retailer = await owner(auth);
-    // A guest at the product cap cannot start another product: stop them before they type.
-    if (req.guest) await assertGuestProductSlot(db, retailer.storeId!);
+    // A store at its tier's product cap cannot start another product: stop them before they type.
+    const who = allowanceOf(req);
+    if (who) await assertProductSlot(db, who);
     const [session] = await db.insert(productChatSessions).values({
       id: newId('pcs'), retailerId: auth.sub, storeId: retailer.storeId!,
       // The first question, so the app has something to show above the photo chips.
@@ -266,11 +268,12 @@ const routes: FastifyPluginAsyncZod = async (app) => {
     const auth = getAuth(req);
     const { session, lease } = await claimTurn(auth, req.params.id);
     try {
-      // Guest: a first draft needs a free product slot (surfaced as a 403, not a chat note),
-      // and a model-backed turn spends one of the guest's free chat turns. Chip taps are free.
-      if (req.guest && !session.listingId) await assertGuestProductSlot(db, req.guest.storeId);
+      // Guest / unverified: a first draft needs a free product slot (surfaced as a 403, not a chat note),
+      // and a model-backed turn spends one of the tier's chat turns. Chip taps are free.
+      const who = allowanceOf(req);
+      if (who && !session.listingId) await assertProductSlot(db, who);
       const costsAi = !req.body.action || !!req.body.text || req.body.imageUrls.length > 0;
-      const refundTurn = costsAi ? await consumeGuestQuota(req.guest, 'chat_turn') : async () => {};
+      const refundTurn = costsAi ? await consumeAllowance(who, 'chat_turn') : async () => {};
       const linked = session.listingId
         ? await db.query.productListings.findFirst({ where: eq(productListings.id, session.listingId), columns: { status: true } })
         : null;
@@ -357,7 +360,7 @@ const routes: FastifyPluginAsyncZod = async (app) => {
     const tooLarge = AppError.validation('That recording is too large. Keep voice messages under a minute.');
     const buffer = await file.toBuffer().catch(() => { throw tooLarge; });
     if (file.file.truncated) throw tooLarge;
-    return ok(await withGuestQuota(req.guest, 'voice', () => transcribeVoiceNote(buffer, file.mimetype, req.log)));
+    return ok(await withAllowance(allowanceOf(req), 'voice', () => transcribeVoiceNote(buffer, file.mimetype, req.log)));
   });
 
   app.post('/product-chat/sessions/:id/mockups', {
@@ -365,8 +368,8 @@ const routes: FastifyPluginAsyncZod = async (app) => {
     schema: { params: SessionParam, body: MockupBody },
   }, async (req) => {
     const auth = getAuth(req);
-    // Guest: one free AI run, taken up front and refunded if the job could not be queued.
-    const refundMockup = await consumeGuestQuota(req.guest, 'mockup');
+    // Guest / unverified: one AI run of the tier's allowance, taken up front and refunded if the job could not be queued.
+    const refundMockup = await consumeAllowance(allowanceOf(req), 'mockup');
     const updated = await db.transaction(async (tx) => {
       await lockSession(tx, req.params.id);
       const session = await ownedSession(auth, req.params.id);

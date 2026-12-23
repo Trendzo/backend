@@ -6,6 +6,7 @@
  * the single point where live-entity state is frozen onto the order.
  */
 
+import { sellerIdentity } from '@/shared/store/seller-identity.js';
 import type {
   addresses,
   consumers,
@@ -32,7 +33,7 @@ export function buildOrderSnapshot(input: {
     Address,
     'line1' | 'line2' | 'city' | 'pincode' | 'stateCode' | 'lat' | 'lng'
   > | null;
-  store: Pick<Store, 'legalName' | 'address' | 'gstin' | 'stateCode' | 'platformFeeBp'>;
+  store: Pick<Store, 'id' | 'legalName' | 'registeredName' | 'pan' | 'address' | 'gstin' | 'stateCode' | 'platformFeeBp'>;
 }): {
   consumerNameSnap: string;
   consumerEmailSnap: string;
@@ -50,6 +51,7 @@ export function buildOrderSnapshot(input: {
   storeStateCodeSnap: string;
   platformFeeBpSnap: number;
 } {
+  const seller = sellerIdentity(input.store);
   return {
     consumerNameSnap: input.consumer.name,
     consumerEmailSnap: input.consumer.email,
@@ -62,9 +64,9 @@ export function buildOrderSnapshot(input: {
     addressLatSnap: input.address?.lat ?? null,
     addressLngSnap: input.address?.lng ?? null,
     storeNameSnap: input.store.legalName,
-    storeAddressSnap: input.store.address,
-    storeGstinSnap: input.store.gstin,
-    storeStateCodeSnap: input.store.stateCode,
+    storeAddressSnap: seller.address,
+    storeGstinSnap: seller.gstin,
+    storeStateCodeSnap: seller.stateCode,
     platformFeeBpSnap: input.store.platformFeeBp,
   };
 }

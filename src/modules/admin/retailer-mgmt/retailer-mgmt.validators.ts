@@ -17,6 +17,7 @@ export const RetailerCreateBody = z.object({
   store: z.object({
     storeName: z.string().trim().min(1).max(200),
     address: z.string().trim().min(1),
+    pincode: z.string().trim().regex(/^\d{6}$/, 'Pincode must be 6 digits'),
     stateCode: z.string().trim().min(2).max(3),
     lat: z.number(),
     lng: z.number(),
@@ -56,8 +57,7 @@ export const RetailerEditBody = z
     legalName: z.string().trim().min(1).max(200).optional(),
     phone: EditPhoneSchema.optional(),
     email: EmailSchema.optional(),
-    subRole: z.enum(['owner', 'manager', 'staff']).optional(),
-    gstin: z.string().trim().min(1).optional(),
+    subRole: z.enum(['manager', 'staff']).optional(),
   })
   .refine((v) => Object.keys(v).length > 0, { message: 'No fields to update' });
 

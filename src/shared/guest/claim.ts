@@ -1,38 +1,31 @@
 /**
- * Move a guest workspace into a real store. ONE function, two triggers: admin approval of a
- * linked application, and login to an existing account. Rows keep their ids so an open
- * wizard or chat survives the move.
+ * Move a guest workspace into an EXISTING store: a guest who logs in to an account they
+ * already had. (Signing up needs no move: the guest account itself becomes the real one,
+ * see upgrade.ts.) Rows keep their ids so an open wizard or chat survives the move.
  */
 import { sql } from 'drizzle-orm';
 import type { db } from '@/db/client.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { revokeAccountSessions } from '@/shared/sessions/device-session.js';
+import { findGuestAccount } from './upgrade.js';
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-export type ClaimResult =
-  | { status: 'claimed'; moved: number }
-  | { status: 'already_claimed' | 'missing'; moved: 0 };
+export type ClaimResult = { status: 'claimed'; moved: number } | { status: 'missing'; moved: 0 };
 
 export async function claimGuestWorkspace(
   tx: Tx,
   input: {
-    guestSessionId: string;
+    guest: { sessionId: string; secret: string };
     target: { accountId: string; storeId: string };
-    via: 'application' | 'login';
   },
 ): Promise<ClaimResult> {
-  const { guestSessionId, target, via } = input;
-
-  const found = await tx.execute(
-    sql`SELECT id, account_id, store_id, claimed_at FROM guest_sessions WHERE id = ${guestSessionId} FOR UPDATE`,
-  );
-  const s = found.rows[0] as
-    | { id: string; account_id: string | null; store_id: string | null; claimed_at: Date | null }
-    | undefined;
-  if (!s || !s.store_id) return { status: 'missing', moved: 0 };
-  if (s.claimed_at) return { status: 'already_claimed', moved: 0 };
-  const guestStore = s.store_id;
-  const guestAccount = s.account_id;
+  const { target } = input;
+  const guest = await findGuestAccount(tx, input.guest);
+  if (!guest) return { status: 'missing', moved: 0 };
+  // Serialise with a concurrent claim of the same workspace.
+  await tx.execute(sql`SELECT id FROM retailer_accounts WHERE id = ${guest.accountId} FOR UPDATE`);
+  const guestStore = guest.storeId;
 
   // A chat turn in flight would write to the draft it is building mid-move.
   const busy = await tx.execute(
@@ -65,12 +58,10 @@ export async function claimGuestWorkspace(
   await tx.execute(sql`UPDATE bulk_mockup_jobs SET store_id = ${target.storeId} WHERE store_id = ${guestStore}`);
   await tx.execute(sql`UPDATE ai_catalog_submissions SET store_id = ${target.storeId} WHERE store_id = ${guestStore}`);
 
-  await tx.execute(sql`
-    UPDATE guest_sessions
-    SET claimed_at = now(), claimed_store_id = ${target.storeId}, claimed_via = ${via},
-        account_id = NULL, store_id = NULL
-    WHERE id = ${guestSessionId}`);
-  if (guestAccount) await tx.execute(sql`DELETE FROM retailer_accounts WHERE id = ${guestAccount}`);
+  // The credential must be revoked BEFORE the account row goes (the FK nulls account_id on delete).
+  await revokeAccountSessions(tx, guest.accountId, 'claimed');
+  await tx.execute(sql`DELETE FROM allowance_counters WHERE scope = ${`store:${guestStore}`}`);
+  await tx.execute(sql`DELETE FROM retailer_accounts WHERE id = ${guest.accountId}`);
   await tx.execute(sql`DELETE FROM retailer_stores WHERE id = ${guestStore}`);
 
   return { status: 'claimed', moved: moved.rows.length };

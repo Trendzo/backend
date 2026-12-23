@@ -28,16 +28,24 @@ export const retailerStores = pgTable(
   {
     id: text('id').primaryKey(),
     legalEntityId: text('legal_entity_id').notNull(),
+    // The store's NAME as customers and retailers see it. Set at signup; the registered legal
+    // entity name (tax documents) is `registeredName`, collected at verification.
     legalName: text('legal_name').notNull(),
-    gstin: text('gstin').notNull(),
+    registeredName: text('registered_name'),
+    // Verification data (shared/store/seller-identity.ts narrows these for finance code). All
+    // null until the owner submits and an admin approves verification; `verifiedAt` is the
+    // single switch for "may sell": activation and go-live both require it.
+    gstin: text('gstin'),
     pan: text('pan'),
-    address: text('address').notNull(),
-    stateCode: text('state_code').notNull(), // for GST place-of-supply
+    address: text('address'),
+    pincode: text('pincode'),
+    stateCode: text('state_code'), // for GST place-of-supply
+    verifiedAt: timestamp('verified_at', { withTimezone: true, mode: 'date' }),
     // GST registration scheme. Regular = charges GST + Tax Invoice; composition = Bill of Supply,
     // no GST charged. Drives POS invoice rendering + tax computation.
     gstScheme: gstScheme('gst_scheme').notNull().default('regular'),
-    lat: doublePrecision('lat').notNull(),
-    lng: doublePrecision('lng').notNull(),
+    lat: doublePrecision('lat'),
+    lng: doublePrecision('lng'),
     openingHours: jsonb('opening_hours').$type<Record<string, { open: string; close: string }[]>>(),
     contactPhone: text('contact_phone'),
     managerName: text('manager_name'),
@@ -123,25 +131,24 @@ export const bankAccounts = pgTable(
  * without needing a circular ESM import (identity.ts can't both import from store.ts and
  * export retailer_accounts that store.ts imports back).
  *
- * MVP: signup happens before store creation, so `storeId` is nullable and gets set when
- * the retailer creates their (single) store. KYC is auto-accepted at signup, so `gstin`
- * is captured in the same call — no separate KYC table for MVP.
+ * Signup creates the account and its store together (shared/store/workspace.ts), so a real
+ * account always has a store. Identity is the phone (OTP login); `email` / `passwordHash` are
+ * only set for accounts that use password login (staff, owners who add one) and are null
+ * for a guest. The first account of a store is its single owner (partial unique index).
  */
 export const retailerAccounts = pgTable(
   'retailer_accounts',
   {
     id: text('id').primaryKey(),
-    // Nullable: account exists before the retailer creates a store. Wired up at store creation.
     storeId: text('store_id').references(() => retailerStores.id),
-    email: text('email').notNull(),
-    passwordHash: text('password_hash').notNull(), // bcrypt
-    legalName: text('legal_name').notNull(), // owner / contact person legal name
-    phone: text('phone').notNull(),
-    gstin: text('gstin').notNull(), // captured at signup (KYC auto-accepted in MVP)
+    email: text('email'),
+    passwordHash: text('password_hash'), // bcrypt
+    legalName: text('legal_name'), // owner / contact person name, collected at verification
+    phone: text('phone').notNull(), // '' = not OTP-capable (guest, staff)
     subRole: retailerSubRole('sub_role').notNull().default('owner'),
-    status: retailerAccountStatus('status').notNull().default('pending_approval'),
+    status: retailerAccountStatus('status').notNull().default('active'),
     // Termination/closure attribution. Account lifecycle is carried entirely by
-    // `status` (pending_approval | active | terminated | closed); these fields record
+    // `status` (guest | active | terminated | closed); these fields record
     // why / when / by whom and are cleared on reinstate/reopen. All transitions flow
     // through shared/lifecycle/transitions.ts.
     suspendReason: text('suspend_reason'),
@@ -158,6 +165,11 @@ export const retailerAccounts = pgTable(
     phoneIdx: uniqueIndex('retailer_accounts_phone_idx')
       .on(t.phone)
       .where(sql`${t.phone} <> ''`),
+    // One owner per store. Owner changes go through the admin transfer endpoint, which demotes
+    // the previous owner in the same transaction.
+    ownerIdx: uniqueIndex('retailer_accounts_one_owner_idx')
+      .on(t.storeId)
+      .where(sql`${t.subRole} = 'owner'`),
   }),
 );
 

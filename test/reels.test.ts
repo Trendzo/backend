@@ -122,6 +122,7 @@ async function giveKeptOrder(cid: string, storeId: string, listingId: string, va
 async function seedCatalogAndPurchases() {
   const storeId = newId(IdPrefix.Store);
   await db.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId,
     legalEntityId: `LE_${storeId}`,
     legalName: 'Reel Test Store',

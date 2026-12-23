@@ -17,6 +17,7 @@ import { processDoorWindowSweep } from './shared/orders/door-visit.js';
 import { runLifecycleSweeps } from './shared/orders/lifecycle-sweeps.js';
 import { processBulkMockupQueue } from './shared/bulk-mockups/worker.js';
 import { sweepGuestWorkspaces } from './shared/guest/sweep.js';
+import { sweepDeviceSessions } from './shared/sessions/device-session.js';
 import { withLeaderLock } from './shared/jobs/leader-lock.js';
 import { sweepUnreconciledDays } from './shared/pos/day-session.js';
 import { sweepExpiredSpinPlays } from './shared/spin/issue-prize.js';
@@ -120,6 +121,9 @@ export function startBackgroundJobs(
     }),
     every('guest-sweep', GUEST_SWEEP_INTERVAL_MS, () => sweepGuestWorkspaces(db), (r) => {
       if (r.workspaces > 0) log.info(r, 'guest-sweep');
+    }),
+    every('device-session-sweep', GUEST_SWEEP_INTERVAL_MS, () => sweepDeviceSessions(), (r) => {
+      if (r.idle + r.revoked > 0) log.info(r, 'device-session-sweep');
     }),
     every('pos-day-sweep', POS_DAY_SWEEP_INTERVAL_MS, () => sweepUnreconciledDays(db, new Date()), (closed) => {
       if (closed > 0) log.info({ closed }, 'pos-day-sweep');

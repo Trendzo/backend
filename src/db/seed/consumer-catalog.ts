@@ -337,6 +337,7 @@ export async function seedConsumerCatalog(database: typeof Db): Promise<void> {
   if (!store) {
     const storeId = newId(IdPrefix.Store);
     await database.insert(retailerStores).values({
+      verifiedAt: new Date(),
       id: storeId,
       legalEntityId: 'LE_KAUSH_001',
       legalName: 'Kaushaly Fashion Studio',

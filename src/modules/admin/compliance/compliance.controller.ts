@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
@@ -12,6 +12,7 @@ import {
   kycReverifications,
   policyEnforcementActions,
   retailerAccounts,
+  retailerDeviceSessions,
   retailerStores,
 } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -20,11 +21,11 @@ import { IdPrefix, newId } from '@/shared/ids.js';
 import { recordAudit } from '@/shared/audit.js';
 import { notifyStoreAccounts } from '@/shared/notify-store.js';
 import { accountTransition, storeTransition } from '@/shared/lifecycle/transitions.js';
-import { loadKycConfig } from '@/shared/kyc/config.js';
-import { KYC_REQUIRED_DOC_KINDS, kycDocLabel } from '@/shared/kyc/doc-kinds.js';
-import { resumeStoreAfterKyc } from '@/shared/kyc/enforcement.js';
+import { loadCycle, openRenewalCycle, saveDetails } from '@/shared/kyc/cycles.js';
+import { approveCycle, rejectCycle, requestChanges } from '@/shared/kyc/decide.js';
+import { loadRequirements } from '@/shared/kyc/requirements.js';
 import { shapeKycCycle } from '@/shared/kyc/serialize.js';
-import { allRequiredVerified, isDecidableCycle } from '@/shared/kyc/state.js';
+import { isDecidableCycle } from '@/shared/kyc/state.js';
 import {
   type AdminChangeRequestBody,
   BankAccountValueSchema,
@@ -33,87 +34,25 @@ import {
   type DataExportProcessBody,
   type DeletionCancelBody,
   type KycDecideBody,
+  type KycDetailsBody,
   type KycDocumentDecideBody,
   type KycStatusQuery,
   type PolicyEnforcementBody,
   type PolicyEnforcementQuery,
   type ReverifyBody,
 } from './compliance.validators.js';
-import type { Auth, RawCycle } from './compliance.types.js';
-
-/**
- * Open a KYC re-verification cycle for `storeId`.
- *
- * A NEW cycle is only started when there is no live one — i.e. the latest is `approved`
- * or absent. Previously a `rejected` cycle also triggered a fresh insert, which orphaned
- * the cycle **and every document the retailer had uploaded**. That was the only escape
- * hatch from a rejection, because rejection was a dead end; now that `rejected` is a
- * working state the retailer just fixes it in place, and a re-trigger on a live cycle
- * simply extends its deadline.
- */
-async function openOrRefreshKycCycle(
-  storeId: string,
-  dueDaysOverride?: number,
-  graceDaysOverride?: number,
-): Promise<string> {
-  const cfg = await loadKycConfig();
-  const dueDays = dueDaysOverride ?? cfg.dueDays;
-  const graceDays = graceDaysOverride ?? cfg.graceDays;
-
-  const now = new Date();
-  const dueAt = new Date(now.getTime() + dueDays * 24 * 60 * 60 * 1000);
-  const graceEndsAt = new Date(dueAt.getTime() + graceDays * 24 * 60 * 60 * 1000);
-
-  const existing = await db.query.kycReverifications.findFirst({
-    where: eq(kycReverifications.storeId, storeId),
-    orderBy: desc(kycReverifications.dueAt),
-  });
-
-  let cycleId: string;
-  let seedDocs = false;
-
-  if (!existing || existing.status === 'approved') {
-    cycleId = newId(IdPrefix.KycReverification);
-    await db.insert(kycReverifications).values({
-      id: cycleId,
-      storeId,
-      status: 'pending',
-      dueAt,
-      gracePeriodEndsAt: graceEndsAt,
-      lastVerifiedAt: existing?.lastVerifiedAt ?? existing?.decidedAt ?? null,
-    });
-    seedDocs = true;
-  } else {
-    // A live cycle (pending / submitted / rejected / overdue): extend the deadline and
-    // hand it back to the retailer. Their uploads and per-document review outcomes stay.
-    cycleId = existing.id;
-    await db
-      .update(kycReverifications)
-      .set({ status: 'pending', dueAt, gracePeriodEndsAt: graceEndsAt })
-      .where(eq(kycReverifications.id, existing.id));
-    const docCount = await db.$count(kycDocuments, eq(kycDocuments.reverificationId, existing.id));
-    if (docCount === 0) seedDocs = true;
-  }
-
-  if (seedDocs) {
-    await db.insert(kycDocuments).values(
-      KYC_REQUIRED_DOC_KINDS.map((kind) => ({
-        id: newId(IdPrefix.KycDocument),
-        reverificationId: cycleId,
-        kind,
-        status: 'missing' as const,
-      })),
-    );
-  }
-
-  return cycleId;
-}
+import type { Auth } from './compliance.types.js';
 
 export async function listKycCycles(input: { query: z.infer<typeof KycStatusQuery> }) {
+  const { status, kind, limit } = input.query;
   const rows = await db.query.kycReverifications.findMany({
-    where: input.query.status ? eq(kycReverifications.status, input.query.status) : undefined,
-    orderBy: asc(kycReverifications.dueAt),
-    limit: input.query.limit,
+    where: and(
+      status ? eq(kycReverifications.status, status) : undefined,
+      kind ? eq(kycReverifications.kind, kind) : undefined,
+    ),
+    // Oldest submission first: the review queue is first-come first-served.
+    orderBy: [asc(kycReverifications.submittedAt), asc(kycReverifications.createdAt)],
+    limit,
     with: { documents: true },
   });
   if (rows.length === 0) return ok([]);
@@ -123,20 +62,17 @@ export async function listKycCycles(input: { query: z.infer<typeof KycStatusQuer
     columns: { id: true, legalName: true },
   });
   const byId = new Map(stores.map((s) => [s.id, s]));
-  return ok(rows.map((r) => shapeKycCycle(r as RawCycle, byId.get(r.storeId) ?? null)));
+  const req = await loadRequirements();
+  return ok(rows.map((r) => shapeKycCycle(r, req, byId.get(r.storeId) ?? null)));
 }
 
 export async function getKycCycle(id: string) {
-  const row = await db.query.kycReverifications.findFirst({
-    where: eq(kycReverifications.id, id),
-    with: { documents: true },
-  });
-  if (!row) throw new AppError(404, ErrorCode.NotFound, 'KYC reverification not found');
+  const row = await loadCycle(db, id);
   const store = await db.query.retailerStores.findFirst({
     where: eq(retailerStores.id, row.storeId),
-    columns: { id: true, legalName: true },
+    columns: { id: true, legalName: true, gstin: true, verifiedAt: true },
   });
-  return ok(shapeKycCycle(row as RawCycle, store ?? null));
+  return ok({ ...shapeKycCycle(row, await loadRequirements(), store ?? null), storeVerified: !!store?.verifiedAt });
 }
 
 /**
@@ -194,6 +130,7 @@ export async function decideKycDocument(input: {
   return ok(updated);
 }
 
+/** The reviewer's verdict on a whole cycle. All three outcomes live in shared/kyc/decide.ts. */
 export async function decideKyc(input: {
   id: string;
   auth: Auth;
@@ -201,90 +138,44 @@ export async function decideKyc(input: {
   requestId: string;
 }) {
   const { id, auth, body, requestId } = input;
-  const kyc = await db.query.kycReverifications.findFirst({
-    where: eq(kycReverifications.id, id),
-    with: { documents: true },
-  });
-  if (!kyc) throw new AppError(404, ErrorCode.NotFound, 'KYC reverification not found');
-  if (!isDecidableCycle(kyc.status)) {
-    throw new AppError(
-      409,
-      ErrorCode.InvalidState,
-      kyc.status === 'approved' || kyc.status === 'rejected'
-        ? 'This KYC cycle has already been decided'
-        : 'This KYC cycle has not been submitted for review yet',
-    );
-  }
-
-  // The decision is DERIVED from the per-document review — it no longer blanket-stamps
-  // the documents (that would stomp the reviewer's individual verify/reject calls).
-  if (body.decision === 'approved' && !allRequiredVerified(kyc.documents, KYC_REQUIRED_DOC_KINDS)) {
-    throw new AppError(
-      422,
-      ErrorCode.ValidationError,
-      'Verify every required document before approving the cycle',
-    );
-  }
-  if (body.decision === 'rejected' && !kyc.documents.some((d) => d.status === 'rejected')) {
-    throw new AppError(
-      422,
-      ErrorCode.ValidationError,
-      'Reject at least one document so the retailer knows what to fix',
-    );
-  }
-
-  const now = new Date();
-  const [updated] = await db
-    .update(kycReverifications)
-    .set({
-      status: body.decision,
-      decidedAt: now,
-      decidedByAccountId: auth.sub,
-      decisionReason: body.reason ?? null,
-      // Only an approval advances lastVerifiedAt. A rejection used to NULL it, wiping
-      // the store's last known-good verification.
-      ...(body.decision === 'approved' && { lastVerifiedAt: now }),
-    })
-    .where(eq(kycReverifications.id, kyc.id))
-    .returning();
-
-  await recordAudit({
-    actor: auth,
-    action: `kyc.${body.decision}`,
-    resourceKind: 'kyc_reverification',
-    resourceId: kyc.id,
-    after: { status: body.decision },
-    requestId,
-  });
-
-  // An approval lifts a KYC auto-pause (and only a KYC auto-pause). Best-effort so a
-  // resume hiccup can't fail the recorded decision — but LOUD, because the retailer
-  // cannot self-resume a kyc_overdue pause and would otherwise be stuck silently.
+  const ctx = { actor: auth, requestId };
   if (body.decision === 'approved') {
-    await resumeStoreAfterKyc(db, kyc.storeId).catch((err: unknown) => {
-      console.error(
-        `[kyc] approved cycle ${kyc.id} but auto-resume of store ${kyc.storeId} FAILED — lift the pause manually: ${(err as Error).message}`,
-      );
-    });
+    return ok(await approveCycle(db, id, { ...ctx, reason: body.reason ?? null }));
   }
+  if (body.decision === 'changes_requested') {
+    return ok(await requestChanges(db, id, { ...ctx, reason: body.reason ?? null, fieldReviews: body.fieldReviews ?? {} }));
+  }
+  if (!body.reason) throw AppError.validation('Give the retailer a reason for declining');
+  return ok(await rejectCycle(db, id, { ...ctx, reason: body.reason }));
+}
 
-  // The KYC path notified nobody, ever. Best-effort, never blocks the decision.
-  const rejectedLabels = kyc.documents
-    .filter((d) => d.status === 'rejected')
-    .map((d) => kycDocLabel(d.kind))
-    .join(', ');
-  await notifyStoreAccounts({
-    storeId: kyc.storeId,
-    kind: 'kyc',
-    title: body.decision === 'approved' ? 'KYC approved' : 'KYC needs changes',
-    body:
-      body.decision === 'approved'
-        ? 'Your KYC re-verification was approved. Nothing further is needed.'
-        : `Re-upload and re-submit: ${rejectedLabels}.${body.reason ? ` Note: ${body.reason}` : ''}`,
-    deepLink: '/retailer/store/kyc',
-  }).catch(() => undefined);
-
-  return ok(updated);
+/** Admin fills in or corrects details on the retailer's behalf, before deciding. Audited. */
+export async function patchKycDetails(input: {
+  id: string;
+  auth: Auth;
+  body: z.infer<typeof KycDetailsBody>;
+  requestId: string;
+}) {
+  const cycle = await loadCycle(db, input.id);
+  if (!['pending', 'submitted', 'changes_requested'].includes(cycle.status)) {
+    throw new AppError(409, ErrorCode.InvalidState, 'This verification is closed');
+  }
+  await db.transaction(async (tx) => {
+    await saveDetails(tx, cycle, input.body, { force: true });
+    await recordAudit(
+      {
+        actor: input.auth,
+        action: 'kyc.details_edited',
+        resourceKind: 'kyc_reverification',
+        resourceId: cycle.id,
+        before: { details: cycle.details },
+        after: { fields: Object.keys(input.body) },
+        requestId: input.requestId,
+      },
+      { tx },
+    );
+  });
+  return getKycCycle(input.id);
 }
 
 export async function listChangeRequests(input: {
@@ -366,8 +257,8 @@ export async function createChangeRequest(input: {
   // Snapshot the current value so the change-request card shows a from→to diff.
   let currentValue: string;
   if (body.field === 'legal_name') currentValue = store.legalName;
-  else if (body.field === 'address') currentValue = store.address;
-  else if (body.field === 'gstin') currentValue = store.gstin;
+  else if (body.field === 'address') currentValue = store.address ?? '';
+  else if (body.field === 'gstin') currentValue = store.gstin ?? '';
   else {
     const bank = await db.query.bankAccounts.findFirst({
       where: and(eq(bankAccounts.storeId, storeId), eq(bankAccounts.isDefault, true)),
@@ -509,11 +400,26 @@ export async function decideChangeRequest(input: {
           .where(
             and(eq(retailerAccounts.storeId, cr.storeId), eq(retailerAccounts.status, 'active')),
           );
+        // A closed account's phones must sign in again (and be told why) rather than renew silently.
+        await tx
+          .update(retailerDeviceSessions)
+          .set({ revokedAt: new Date(), revokedReason: 'closed' })
+          .where(
+            and(
+              isNull(retailerDeviceSessions.revokedAt),
+              inArray(
+                retailerDeviceSessions.accountId,
+                tx.select({ id: retailerAccounts.id }).from(retailerAccounts).where(
+                  and(eq(retailerAccounts.storeId, cr.storeId), eq(retailerAccounts.status, 'closed')),
+                ),
+              ),
+            ),
+          );
       } else if (cr.field === 'account_reopen') {
         // Mirror of closure: unsuspend the store, reopen only the CLOSED accounts.
         const reopeningStore = await tx.query.retailerStores.findFirst({
           where: eq(retailerStores.id, cr.storeId),
-          columns: { status: true },
+          columns: { status: true, verifiedAt: true },
         });
         if (!reopeningStore) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
         // Only lift the closure suspension if it is still in place. An admin may have
@@ -523,7 +429,7 @@ export async function decideChangeRequest(input: {
         if (reopeningStore.status === 'suspended') {
           await tx
             .update(retailerStores)
-            .set(storeTransition(reopeningStore.status, 'unsuspend'))
+            .set(storeTransition(reopeningStore.status, 'unsuspend', { verified: !!reopeningStore.verifiedAt }))
             .where(eq(retailerStores.id, cr.storeId));
         }
         await tx
@@ -688,7 +594,7 @@ export async function createPolicyEnforcement(input: {
     // Lifting a warning-step leaves an already-active store untouched; only a
     // suspension/termination actually needs reversing.
     if (store.status === 'suspended' || store.status === 'terminated') {
-      statusPatch = storeTransition(store.status, 'reinstate');
+      statusPatch = storeTransition(store.status, 'reinstate', { verified: !!store.verifiedAt });
     }
   }
 
@@ -712,7 +618,7 @@ export async function createPolicyEnforcement(input: {
   // If the breach is kyc_overdue and the step isn't 'lifted', open or refresh
   // a KYC re-verification cycle so the retailer sees the banner + page.
   if (body.breachKind === 'kyc_overdue' && body.step !== 'lifted') {
-    await openOrRefreshKycCycle(store.id);
+    await openRenewalCycle(db, store.id);
   }
 
   await recordAudit({
@@ -739,7 +645,10 @@ export async function triggerReverify(input: {
   });
   if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
 
-  const cycleId = await openOrRefreshKycCycle(store.id, body.dueDays, body.graceDays);
+  if (!store.verifiedAt) {
+    throw new AppError(409, ErrorCode.InvalidState, 'This store is not verified yet: its first verification is the one to review.');
+  }
+  const cycleId = await openRenewalCycle(db, store.id, { dueDays: body.dueDays, graceDays: body.graceDays });
 
   await recordAudit({
     actor: auth,
@@ -757,7 +666,7 @@ export async function triggerReverify(input: {
     kind: 'kyc',
     title: 'KYC re-verification requested',
     body: `ClosetX needs your KYC documents re-verified. Reason: ${body.reason}`,
-    deepLink: '/retailer/store/kyc',
+    deepLink: '/retailer/verification',
   }).catch(() => undefined);
 
   return ok({ cycleId, storeId: store.id });

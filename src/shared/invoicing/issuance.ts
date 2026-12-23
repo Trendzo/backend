@@ -7,6 +7,7 @@
  *
  * Invoices are written by `insertInvoice` (number + header + lines + the PDF job, in one transaction).
  */
+import { invoiceParty } from '@/shared/store/seller-identity.js';
 import { documentPdfUrl } from './document-url.js';
 import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/db/client.js';
@@ -125,7 +126,7 @@ export async function issueInvoiceForOrder(input: {
       storeId: store.id,
       source: { orderId: order.id },
       heldItemId: kind === 'supplementary_invoice' ? input.heldItemId! : null,
-      seller: { name: store.legalName, address: store.address, gstin: store.gstin, stateCode: store.stateCode },
+      seller: invoiceParty(store),
       recipient: {
         name: order.consumerNameSnap,
         address: buildBillingAddress(order),

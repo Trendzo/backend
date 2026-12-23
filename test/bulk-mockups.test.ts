@@ -50,6 +50,7 @@ beforeAll(async () => {
   storeId = newId(IdPrefix.Store);
   const retailerId = newId(IdPrefix.Retailer);
   await db.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId,
     legalEntityId: retailerId,
     legalName: 'Bulk Mockup Store',
@@ -68,7 +69,6 @@ beforeAll(async () => {
     passwordHash: 'x'.repeat(20),
     legalName: 'Owner',
     phone: `+9193${Math.floor(10000000 + Math.random() * 89999999)}`,
-    gstin: '27AAFCK1234M1Z5',
     subRole: 'owner',
     status: 'active',
   });

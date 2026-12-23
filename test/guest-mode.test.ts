@@ -1,11 +1,11 @@
 /**
- * Guest mode (retailer app try-before-signup): minting + per-IP cap, deny-by-default
- * allow-list, product cap, publish refusal, AI quotas, device-credential refresh, the login
- * claim (incl. SKU collisions), the claim's busy/blocked guards, and the abandoned sweep.
+ * Guest mode (retailer app try-before-signup): minting + per-IP cap, the guest tier gate,
+ * the product cap, publish refusal, AI allowance, device-session renewal, the login claim
+ * (incl. SKU collisions), the claim's busy/blocked guards, and the abandoned sweep.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-// AI generation is mocked: these tests assert quota / cap / claim behaviour, not image output.
+// AI generation is mocked: these tests assert allowance / cap / claim behaviour, not image output.
 vi.mock('@/shared/ai-catalog/generate-views.js', () => ({
   IMAGE_GEN_CONCURRENCY: 2,
   genAndUpload: vi.fn(),
@@ -19,24 +19,23 @@ vi.mock('@/shared/ai-catalog/product-copy.js', () => ({
 }));
 import { eq, sql } from 'drizzle-orm';
 import { db, pool } from '@/db/client.js';
+import { eq, inArray, sql } from 'drizzle-orm';
+import { db, pool } from '@/db/client.js';
 import {
   aiCatalogSubmissions,
-  guestSessions,
   platformConfig,
   productChatSessions,
   productListings,
   retailerAccounts,
-  retailerApplications,
+  retailerDeviceSessions,
   retailerStores,
   variantGroups,
   variants,
 } from '@/db/schema/index.js';
-import { signAccessToken } from '@/shared/auth/jwt.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { claimGuestWorkspace } from '@/shared/guest/claim.js';
-import { isGuestAllowed } from '@/shared/guest/allow-list.js';
-import { GUEST_CONFIG_KEYS } from '@/shared/guest/config.js';
-import { consumeGuestQuota, readCounter, LIFETIME_DAY } from '@/shared/guest/quota.js';
+import { consumeAllowance, readCounter, storeScope, LIFETIME_DAY } from '@/shared/allowance/quota.js';
+import { minTierFor } from '@/shared/allowance/route-policy.js';
 import { sweepGuestWorkspaces } from '@/shared/guest/sweep.js';
 import { runLifecycleSweeps } from '@/shared/orders/lifecycle-sweeps.js';
 import { generateMockupViews } from '@/shared/ai-catalog/generate-views.js';
@@ -60,41 +59,47 @@ afterAll(async () => {
 });
 afterEach(() => setConfig({}));
 
-/** Override guest knobs for a test (an empty object restores defaults). */
-async function setConfig(over: Partial<Record<keyof typeof GUEST_CONFIG_KEYS, number | boolean>>) {
-  for (const key of Object.values(GUEST_CONFIG_KEYS)) {
-    await db.delete(platformConfig).where(eq(platformConfig.key, key));
-  }
+/** Settings keys a test may override; an empty call restores every default. */
+const KNOBS = {
+  enabled: 'guest_mode_enabled',
+  maxProducts: 'guest_max_products',
+  maxMockupRuns: 'guest_max_mockup_runs',
+  maxChatTurns: 'guest_max_chat_turns',
+  maxVoiceNotes: 'guest_max_voice_notes',
+  maxUploads: 'guest_max_uploads',
+  mintsPerIpPerDay: 'guest_mints_per_ip_per_day',
+  dailyMockupBudget: 'pre_verification_daily_mockup_budget',
+  dailyChatTurnBudget: 'pre_verification_daily_chat_turn_budget',
+  retentionDays: 'guest_retention_days',
+} as const;
+async function setConfig(over: Partial<Record<keyof typeof KNOBS, number | boolean>>) {
+  await db.delete(platformConfig).where(inArray(platformConfig.key, Object.values(KNOBS)));
   for (const [field, value] of Object.entries(over)) {
-    await db.insert(platformConfig).values({
-      key: GUEST_CONFIG_KEYS[field as keyof typeof GUEST_CONFIG_KEYS],
-      value: value as number | boolean,
-    });
+    await db.insert(platformConfig).values({ key: KNOBS[field as keyof typeof KNOBS], value: value as number | boolean });
   }
 }
 
 async function mint() {
   // Fresh per-IP counter each time so unrelated tests never trip the mint cap.
-  await db.execute(sql`DELETE FROM guest_quota_counters WHERE kind = 'mint'`);
+  await db.execute(sql`DELETE FROM allowance_counters WHERE kind = 'mint'`);
   const res = (await app.inject({ method: 'POST', url: '/api/v1/auth/retailer/guest' })) as InjectRes;
   expect(res.statusCode).toBe(200);
-  const d = json(res).data as { guestId: string; secret: string; token: string };
-  return { ...d, h: bearer(d.token) };
+  const d = json(res).data as { token: string; deviceSession: { id: string; secret: string } };
+  const me = json((await app.inject({ method: 'GET', url: '/api/v1/retailer/me', headers: bearer(d.token) })) as InjectRes).data;
+  return { token: d.token, guestId: d.deviceSession.id, secret: d.deviceSession.secret, accountId: me.retailer.id as string, storeId: me.store.id as string, h: bearer(d.token) };
 }
 
 const createListing = (h: Record<string, string>, name = 'Tee') =>
   app.inject({ method: 'POST', url: '/api/v1/retailer/listings', headers: h, payload: { name } }) as Promise<InjectRes>;
 
 describe('minting', () => {
-  it('creates a hidden guest account + store and returns a working token + summary', async () => {
+  it('creates a hidden guest account + store and returns a working token + allowance', async () => {
     const g = await mint();
-    const me = (await app.inject({ method: 'GET', url: '/api/v1/retailer/guest', headers: g.h })) as InjectRes;
+    const me = (await app.inject({ method: 'GET', url: '/api/v1/retailer/me', headers: g.h })) as InjectRes;
     expect(me.statusCode).toBe(200);
-    expect(json(me).data).toMatchObject({ productCount: 0, maxProducts: 5, application: null });
-    const acct = await db.query.retailerAccounts.findFirst({
-      where: sql`${retailerAccounts.email} = ${`guest+${g.guestId}@guest.invalid`}`,
-    });
-    expect(acct?.status).toBe('guest');
+    expect(json(me).data).toMatchObject({ tier: 'guest', allowance: { products: { used: 0, limit: 5 } } });
+    const acct = await db.query.retailerAccounts.findFirst({ where: eq(retailerAccounts.id, g.accountId) });
+    expect(acct).toMatchObject({ status: 'guest', subRole: 'owner' });
   });
 
   it('is refused when guest mode is disabled', async () => {
@@ -108,7 +113,7 @@ describe('minting', () => {
 
   it('caps how many guests one IP can start per day', async () => {
     await setConfig({ mintsPerIpPerDay: 1 });
-    await db.execute(sql`DELETE FROM guest_quota_counters WHERE kind = 'mint'`);
+    await db.execute(sql`DELETE FROM allowance_counters WHERE kind = 'mint'`);
     const first = (await app.inject({ method: 'POST', url: '/api/v1/auth/retailer/guest' })) as InjectRes;
     const second = (await app.inject({ method: 'POST', url: '/api/v1/auth/retailer/guest' })) as InjectRes;
     expect(first.statusCode).toBe(200);
@@ -116,31 +121,29 @@ describe('minting', () => {
   });
 });
 
-describe('allow-list', () => {
+describe('guest tier gate', () => {
   it('denies everything outside the draft-building surface', async () => {
     const g = await mint();
-    for (const url of ['/api/v1/retailer/orders', '/api/v1/retailer/bulk-mockups', '/api/v1/retailer/me']) {
+    for (const url of ['/api/v1/retailer/orders', '/api/v1/retailer/bulk-mockups', '/api/v1/retailer/verification']) {
       const res = (await app.inject({ method: 'GET', url, headers: g.h })) as InjectRes;
       expect(res.statusCode, url).toBe(403);
-      expect(json(res).error.code, url).toBe('guest_signup_required');
+      expect(json(res).error.code, url).toBe('signup_required');
     }
   });
 
-  it('lets a guest list its own listings', async () => {
+  it('lets a guest list its own listings and read its own profile', async () => {
     const g = await mint();
-    const res = (await app.inject({ method: 'GET', url: '/api/v1/retailer/listings', headers: g.h })) as InjectRes;
-    expect(res.statusCode).toBe(200);
+    expect(((await app.inject({ method: 'GET', url: '/api/v1/retailer/listings', headers: g.h })) as InjectRes).statusCode).toBe(200);
+    expect(((await app.inject({ method: 'GET', url: '/api/v1/retailer/me', headers: g.h })) as InjectRes).statusCode).toBe(200);
   });
-});
 
-describe('allow-list: AI photo flow', () => {
-  it('lets a guest generate, poll and decide a submission but never publish it', () => {
-    const base = '/api/v1/retailer/ai-catalog-beta';
-    expect(isGuestAllowed('POST', `${base}/submissions`)).toBe(true);
-    expect(isGuestAllowed('GET', `${base}/submissions/aic_1`)).toBe(true);
-    expect(isGuestAllowed('POST', `${base}/submissions/aic_1/decision`)).toBe(true);
-    expect(isGuestAllowed('POST', `${base}/submissions/aic_1/publish`)).toBe(false);
-    expect(isGuestAllowed('POST', `${base}/tryon`)).toBe(false);
+  it('lets a guest generate, poll and decide a photo submission but never publish it', () => {
+    const base = '/retailer/ai-catalog-beta';
+    expect(minTierFor('POST', `${base}/submissions`)).toBe('guest');
+    expect(minTierFor('GET', `${base}/submissions/aic_1`)).toBe('guest');
+    expect(minTierFor('POST', `${base}/submissions/aic_1/decision`)).toBe('guest');
+    expect(minTierFor('POST', `${base}/submissions/aic_1/publish`)).toBe('verified');
+    expect(minTierFor('POST', `${base}/tryon`)).toBe('verified');
   });
 });
 
@@ -153,7 +156,7 @@ describe('product cap and publish', () => {
     expect([a.statusCode, b.statusCode]).toEqual([200, 200]);
     const c = await createListing(g.h, 'C');
     expect(c.statusCode).toBe(403);
-    expect(json(c).error.code).toBe('guest_limit_reached');
+    expect(json(c).error.code).toBe('allowance_limit_reached');
 
     const del = (await app.inject({
       method: 'DELETE',
@@ -181,60 +184,55 @@ describe('product cap and publish', () => {
       payload: { status: 'active' },
     })) as InjectRes;
     expect(res.statusCode).toBe(403);
-    expect(json(res).error.code).toBe('guest_signup_required');
+    expect(json(res).error.code).toBe('signup_required');
   });
 });
 
-describe('AI quotas', () => {
+describe('AI allowance', () => {
+  const who = (g: { accountId: string; storeId: string }) => ({ accountId: g.accountId, storeId: g.storeId, tier: 'guest' as const });
+
   it('spends, refuses at the limit, and refunds on release', async () => {
     await setConfig({ maxMockupRuns: 1 });
     const g = await mint();
-    const principal = { sessionId: g.guestId, accountId: 'x', storeId: 'y' };
-    const release = await consumeGuestQuota(principal, 'mockup');
-    await expect(consumeGuestQuota(principal, 'mockup')).rejects.toMatchObject({ code: 'guest_ai_limit_reached' });
+    const release = await consumeAllowance(who(g), 'mockup');
+    await expect(consumeAllowance(who(g), 'mockup')).rejects.toMatchObject({ code: 'allowance_ai_limit_reached' });
     await release();
-    await expect(consumeGuestQuota(principal, 'mockup')).resolves.toBeTypeOf('function');
-    expect(await readCounter(`g:${g.guestId}`, LIFETIME_DAY, 'mockup')).toBe(1);
+    await expect(consumeAllowance(who(g), 'mockup')).resolves.toBeTypeOf('function');
+    expect(await readCounter(storeScope(g.storeId), LIFETIME_DAY, 'mockup')).toBe(1);
   });
 
-  it('enforces the platform-wide daily budget and refunds the guest slot when it blocks', async () => {
+  it('enforces the platform-wide daily budget and refunds the store slot when it blocks', async () => {
     await setConfig({ dailyMockupBudget: 0 });
     const g = await mint();
-    const principal = { sessionId: g.guestId, accountId: 'x', storeId: 'y' };
-    await expect(consumeGuestQuota(principal, 'mockup')).rejects.toMatchObject({ code: 'guest_ai_limit_reached' });
-    expect(await readCounter(`g:${g.guestId}`, LIFETIME_DAY, 'mockup')).toBe(0);
+    await expect(consumeAllowance(who(g), 'mockup')).rejects.toMatchObject({ code: 'allowance_ai_limit_reached' });
+    expect(await readCounter(storeScope(g.storeId), LIFETIME_DAY, 'mockup')).toBe(0);
   });
 
-  it('is a no-op for a normal retailer', async () => {
-    await expect(consumeGuestQuota(undefined, 'mockup')).resolves.toBeTypeOf('function');
+  it('is a no-op for a verified retailer', async () => {
+    await expect(consumeAllowance(undefined, 'mockup')).resolves.toBeTypeOf('function');
   });
 });
 
 describe('device credential', () => {
   it('re-mints a token, and treats a wrong secret like an unknown guest', async () => {
     const g = await mint();
-    const ok = (await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/retailer/guest/session',
-      payload: { guestId: g.guestId, secret: g.secret },
+    const okRes = (await app.inject({
+      method: 'POST', url: '/api/v1/auth/retailer/session', payload: { sessionId: g.guestId, secret: g.secret },
     })) as InjectRes;
-    expect(ok.statusCode).toBe(200);
-    expect(json(ok).data.token).toBeTypeOf('string');
+    expect(okRes.statusCode).toBe(200);
+    expect(json(okRes).data.token).toBeTypeOf('string');
 
     const bad = (await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/retailer/guest/session',
-      payload: { guestId: g.guestId, secret: 'z'.repeat(32) },
+      method: 'POST', url: '/api/v1/auth/retailer/session', payload: { sessionId: g.guestId, secret: 'z'.repeat(32) },
     })) as InjectRes;
     expect(bad.statusCode).toBe(404);
-    expect(json(bad).error.code).toBe('guest_not_found');
+    expect(json(bad).error.code).toBe('session_not_found');
   });
 });
 
 describe('claim on login', () => {
   async function seedGuestDrafts() {
     const g = await mint();
-    const s = await db.query.guestSessions.findFirst({ where: eq(guestSessions.id, g.guestId) });
     const listingIds: string[] = [];
     for (const [i, sku] of ['DUP-1', 'UNIQ-2'].entries()) {
       const created = await createListing(g.h, `Draft ${i}`);
@@ -244,7 +242,7 @@ describe('claim on login', () => {
       await db.insert(variants).values({
         id: newId(IdPrefix.Variant),
         listingId: id,
-        storeId: s!.storeId!,
+        storeId: g.storeId,
         groupId: group!.id,
         sku,
         attributes: {},
@@ -254,10 +252,10 @@ describe('claim on login', () => {
     }
     const subId = newId('aic');
     await db.insert(aiCatalogSubmissions).values({
-      id: subId, storeId: s!.storeId!, mode: 'without_model', prompt: '', referenceImageUrls: [], rawPhotos: [],
+      id: subId, storeId: g.storeId, mode: 'without_model', prompt: '', referenceImageUrls: [], rawPhotos: [],
       outputUrls: ['https://cdn.test/a.png'], status: 'ready_for_review',
     } as typeof aiCatalogSubmissions.$inferInsert);
-    return { g, listingIds, subId, guestStoreId: s!.storeId!, guestAccountId: s!.accountId! };
+    return { g, listingIds, subId, guestStoreId: g.storeId, guestAccountId: g.accountId };
   }
 
   it('moves drafts into the real store keeping ids, re-keys a colliding SKU, then 410s the guest', async () => {
@@ -278,7 +276,7 @@ describe('claim on login', () => {
       method: 'POST',
       url: '/api/v1/retailer/guest/claim',
       headers: bearer(owner.token),
-      payload: { guestId: g.guestId, secret: g.secret },
+      payload: { sessionId: g.guestId, secret: g.secret },
     })) as InjectRes;
     expect(res.statusCode).toBe(200);
     expect(json(res).data.moved).toBe(2);
@@ -297,11 +295,12 @@ describe('claim on login', () => {
 
     const again = (await app.inject({
       method: 'POST',
-      url: '/api/v1/auth/retailer/guest/session',
-      payload: { guestId: g.guestId, secret: g.secret },
+      url: '/api/v1/auth/retailer/session',
+      payload: { sessionId: g.guestId, secret: g.secret },
     })) as InjectRes;
     expect(again.statusCode).toBe(410);
-    expect(json(again).error.code).toBe('guest_claimed');
+    expect(json(again).error.code).toBe('session_revoked');
+    expect(json(again).error.details.reason).toBe('claimed');
     // And the guest's old token no longer resolves.
     const old = (await app.inject({ method: 'GET', url: '/api/v1/retailer/listings', headers: g.h })) as InjectRes;
     expect(old.statusCode).toBe(401);
@@ -315,7 +314,7 @@ describe('claim on login', () => {
       method: 'POST',
       url: '/api/v1/retailer/guest/claim',
       headers: bearer(closed.token),
-      payload: { guestId: g.guestId, secret: g.secret },
+      payload: { sessionId: g.guestId, secret: g.secret },
     })) as InjectRes;
     expect(res.statusCode).toBe(409);
     expect(json(res).error.code).toBe('guest_claim_blocked');
@@ -327,12 +326,12 @@ describe('claim on login', () => {
     const owner = await makeAccount(storeId);
     const wrong = (await app.inject({
       method: 'POST', url: '/api/v1/retailer/guest/claim', headers: bearer(owner.token),
-      payload: { guestId: g.guestId, secret: 'q'.repeat(32) },
+      payload: { sessionId: g.guestId, secret: 'q'.repeat(32) },
     })) as InjectRes;
     expect(wrong.statusCode).toBe(404);
     const byGuest = (await app.inject({
       method: 'POST', url: '/api/v1/retailer/guest/claim', headers: g.h,
-      payload: { guestId: g.guestId, secret: g.secret },
+      payload: { sessionId: g.guestId, secret: g.secret },
     })) as InjectRes;
     expect(byGuest.statusCode).toBe(403);
   });
@@ -347,7 +346,7 @@ describe('claim on login', () => {
     const owner = await makeAccount(storeId);
     await expect(
       db.transaction((tx) =>
-        claimGuestWorkspace(tx, { guestSessionId: g.guestId, target: { accountId: owner.id, storeId }, via: 'application' }),
+        claimGuestWorkspace(tx, { guest: { sessionId: g.guestId, secret: g.secret }, target: { accountId: owner.id, storeId } }),
       ),
     ).rejects.toMatchObject({ code: 'guest_busy' });
     expect(await db.query.productListings.findMany({ where: eq(productListings.storeId, guestStoreId) })).toHaveLength(2);
@@ -355,25 +354,27 @@ describe('claim on login', () => {
 });
 
 describe('abandoned-workspace sweep', () => {
-  const age = (guestId: string) =>
-    db.update(guestSessions).set({ lastSeenAt: new Date(Date.now() - 90 * 86_400_000) }).where(eq(guestSessions.id, guestId));
+  const age = (accountId: string) =>
+    db.update(retailerDeviceSessions).set({ lastSeenAt: new Date(Date.now() - 90 * 86_400_000) }).where(eq(retailerDeviceSessions.accountId, accountId));
 
-  it('deletes idle guests but keeps one waiting on a pending application', async () => {
+  it('deletes idle guests but keeps one that was used recently', async () => {
     const idle = await mint();
-    const waiting = await mint();
+    const active = await mint();
     await createListing(idle.h, 'old');
-    await age(idle.guestId);
-    await age(waiting.guestId);
-    const appId = newId('app');
-    await db.insert(retailerApplications).values({
-      id: appId, legalName: 'L', gstin: '27AAFCK1234M1Z5', ownerName: 'O', ownerEmail: `${appId}@t.local`,
-      ownerPhone: `+91${Math.floor(6e9 + Math.random() * 3e9)}`, addressLine: '1 Road', pincode: '400001', stateCode: '27',
-    } as typeof retailerApplications.$inferInsert);
-    await db.update(guestSessions).set({ applicationId: appId }).where(eq(guestSessions.id, waiting.guestId));
+    await age(idle.accountId);
 
     await sweepGuestWorkspaces(db);
-    expect(await db.query.guestSessions.findFirst({ where: eq(guestSessions.id, idle.guestId) })).toBeUndefined();
-    expect(await db.query.guestSessions.findFirst({ where: eq(guestSessions.id, waiting.guestId) })).toBeDefined();
+    expect(await db.query.retailerAccounts.findFirst({ where: eq(retailerAccounts.id, idle.accountId) })).toBeUndefined();
+    expect(await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, idle.storeId) })).toBeUndefined();
+    expect(await db.query.retailerAccounts.findFirst({ where: eq(retailerAccounts.id, active.accountId) })).toBeDefined();
+  });
+
+  it('never touches a signed-up (unverified) account, however idle', async () => {
+    const g = await mint();
+    await db.update(retailerAccounts).set({ status: 'active', phone: `+9197${Math.floor(10000000 + Math.random() * 89999999)}` }).where(eq(retailerAccounts.id, g.accountId));
+    await age(g.accountId);
+    await sweepGuestWorkspaces(db);
+    expect(await db.query.retailerAccounts.findFirst({ where: eq(retailerAccounts.id, g.accountId) })).toBeDefined();
   });
 });
 
@@ -452,7 +453,7 @@ describe('guest workspace deletion safety', () => {
   /** Build a product through the REAL routes: variant + stock, a chat, an AI-photo submission. */
   async function buildWorkspace() {
     const g = await mint();
-    const s = (await db.query.guestSessions.findFirst({ where: eq(guestSessions.id, g.guestId) }))!;
+    const s = { storeId: g.storeId, accountId: g.accountId };
     const a = json(await createListing(g.h, 'Real flow A')).data.id as string;
     const put = (await app.inject({
       method: 'PUT',
@@ -502,7 +503,7 @@ describe('guest workspace deletion safety', () => {
     const owner = await makeAccount(storeId);
     const res = (await app.inject({
       method: 'POST', url: '/api/v1/retailer/guest/claim', headers: bearer(owner.token),
-      payload: { guestId: g.guestId, secret: g.secret },
+      payload: { sessionId: g.guestId, secret: g.secret },
     })) as InjectRes;
     expect(res.statusCode).toBe(200);
     expect(json(res).data.moved).toBe(2);
@@ -518,9 +519,9 @@ describe('guest workspace deletion safety', () => {
 
   it('sweep deletes the same workspace without tripping a foreign key', async () => {
     const { g, s } = await buildWorkspace();
-    await db.update(guestSessions).set({ lastSeenAt: new Date(Date.now() - 90 * 86_400_000) }).where(eq(guestSessions.id, g.guestId));
+    await db.update(retailerDeviceSessions).set({ lastSeenAt: new Date(Date.now() - 90 * 86_400_000) }).where(eq(retailerDeviceSessions.accountId, g.accountId));
     await sweepGuestWorkspaces(db);
-    expect(await db.query.guestSessions.findFirst({ where: eq(guestSessions.id, g.guestId) })).toBeUndefined();
+    expect(await db.query.retailerAccounts.findFirst({ where: eq(retailerAccounts.id, g.accountId) })).toBeUndefined();
     expect(await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, s.storeId!) })).toBeUndefined();
     expect(await db.query.productListings.findMany({ where: eq(productListings.storeId, s.storeId!) })).toHaveLength(0);
   });
@@ -538,7 +539,7 @@ describe('AI-photo submission quota', () => {
   it('spends one run per submission, refunds a failed generation, and stops at the limit', async () => {
     await setConfig({ maxMockupRuns: 2 });
     const g = await mint();
-    const runs = () => readCounter(`g:${g.guestId}`, LIFETIME_DAY, 'mockup');
+    const runs = () => readCounter(storeScope(g.storeId), LIFETIME_DAY, 'mockup');
 
     vi.mocked(generateMockupViews).mockRejectedValueOnce(new Error('model down'));
     expect((await submit(g.h)).statusCode).toBe(502);
@@ -548,7 +549,7 @@ describe('AI-photo submission quota', () => {
     expect((await submit(g.h)).statusCode).toBe(200);
     const third = await submit(g.h);
     expect(third.statusCode).toBe(429);
-    expect(json(third).error.code).toBe('guest_ai_limit_reached');
+    expect(json(third).error.code).toBe('allowance_ai_limit_reached');
     expect(await runs()).toBe(2);
   });
 

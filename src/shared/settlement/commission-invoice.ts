@@ -9,6 +9,7 @@
  * A refund after the payout lowers the commission the order owes (the payout recovery already nets it).
  * `reconcileCommissionCredit` raises the matching credit note against that order's line.
  */
+import { invoiceParty } from '@/shared/store/seller-identity.js';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '@/db/client.js';
 import {
@@ -118,7 +119,7 @@ export async function issueCommissionInvoiceForPayout(input: {
       storeId: store.id,
       source: { payoutId: payout.id },
       seller: { name: platform.name, address: platform.address, gstin: platform.gstin, stateCode: platform.stateCode },
-      recipient: { name: store.legalName, address: store.address, gstin: store.gstin, stateCode: store.stateCode },
+      recipient: invoiceParty(store),
       taxSplitKind: intra ? 'intra_state' : 'inter_state',
       lines,
     });

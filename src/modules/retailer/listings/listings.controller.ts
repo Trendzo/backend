@@ -23,8 +23,9 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { evaluateProductReadiness } from './product-readiness.js';
 import { ok } from '@/shared/http/envelope.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
-import { assertGuestProductSlot } from '@/shared/guest/limits.js';
-import { assertTermsAcceptedForGoLive } from '@/shared/terms.js';
+import { assertProductSlot } from '@/shared/allowance/limits.js';
+import { tierOf } from '@/shared/allowance/tiers.js';
+import { assertCanGoLive } from '@/shared/store/go-live.js';
 import {
   assertOnlineSellingAllowed,
   COMPOSITION_ONLINE_MESSAGE,
@@ -234,42 +235,33 @@ async function skuExistsInStore(
   return rows.some((r) => r.id !== excludeVariantId);
 }
 
-/** Guest workspaces build drafts but can never go live: that needs a real, approved account. */
-function assertNotGuest(retailerStatus: string, storeStatus: string): void {
-  if (retailerStatus === 'guest' || storeStatus === 'guest') {
-    throw new AppError(
-      403,
-      ErrorCode.GuestSignupRequired,
-      'Create an account to publish your products.',
-    );
-  }
-}
+type StoreGate = { status: string; verifiedAt: Date | null };
 
 /**
- * Creating a draft: same gate as going live, except a guest workspace may create drafts
- * (capped at `guest_max_products`; deleting a draft frees a slot).
+ * Drafts can be written by every tier (guest, unverified, verified) while the account is
+ * usable and the store is onboarding or live; the per-tier product cap is enforced on create.
  */
-function assertCanWriteDraft(retailerStatus: string, storeStatus: string): { isGuest: boolean } {
-  if (retailerStatus === 'guest' && storeStatus === 'guest') return { isGuest: true };
-  assertCanPublish(retailerStatus, storeStatus);
-  return { isGuest: false };
-}
-
-function assertCanPublish(retailerStatus: string, storeStatus: string): void {
-  assertNotGuest(retailerStatus, storeStatus);
-  if (retailerStatus !== 'active') {
-    throw new AppError(
-      403,
-      ErrorCode.RetailerNotApproved,
-      'Your retailer account is not approved yet — wait for admin approval',
-    );
+function assertCanWriteDraft(retailerStatus: string, store: StoreGate): void {
+  if (retailerStatus !== 'active' && retailerStatus !== 'guest') {
+    throw new AppError(403, ErrorCode.RetailerNotApproved, `Your retailer account is ${retailerStatus}`);
   }
-  if (storeStatus !== 'active' && storeStatus !== 'onboarding') {
+  if (store.status !== 'active' && store.status !== 'onboarding') {
     throw new AppError(
       403,
       ErrorCode.StoreNotActive,
-      `Your store is ${storeStatus}, must be active or onboarding to manage products`,
+      `Your store is ${store.status}, must be active or onboarding to manage products`,
     );
+  }
+}
+
+/** Publishing needs a signed-up account AND a verified store, on top of the draft rules. */
+function assertCanPublish(retailerStatus: string, store: StoreGate): void {
+  if (retailerStatus === 'guest') {
+    throw new AppError(403, ErrorCode.SignupRequired, 'Create an account to publish your products.');
+  }
+  assertCanWriteDraft(retailerStatus, store);
+  if (!store.verifiedAt) {
+    throw new AppError(403, ErrorCode.VerificationRequired, 'Get your store verified to publish your products.');
   }
 }
 
@@ -341,14 +333,20 @@ export async function getListingReadiness(input: { auth: Auth; id: string }) {
           : 'Your account or store must be active before publishing',
     });
     readiness.canPublish = false;
+  } else if (!store.verifiedAt) {
+    readiness.publishIssues.push({
+      code: 'verification_required', field: 'store',
+      message: 'Get your store verified to publish your products',
+    });
+    readiness.canPublish = false;
   }
   if (!isOnlineSellingAllowed(store)) {
     readiness.publishIssues.push({ code: 'composition_store', field: 'store', message: COMPOSITION_ONLINE_MESSAGE });
     readiness.canPublish = false;
   }
-  if (store.status === 'onboarding') {
+  if (store.status === 'onboarding' && store.verifiedAt) {
     try {
-      await assertTermsAcceptedForGoLive(db, store.id);
+      await assertCanGoLive(db, store);
     } catch (error) {
       if (!(error instanceof AppError)) throw error;
       readiness.publishIssues.push({
@@ -448,7 +446,8 @@ export async function createListing(input: {
 }) {
   const retailer = await loadRetailer(input.auth.sub);
   const store = await loadOwnedStore(retailer.storeId);
-  const { isGuest } = assertCanWriteDraft(retailer.status, store.status);
+  assertCanWriteDraft(retailer.status, store);
+  const tier = tierOf(retailer, store);
 
   const body = input.body;
   const [brand, category] = await Promise.all([
@@ -486,8 +485,8 @@ export async function createListing(input: {
 
   const id = newId(IdPrefix.Listing);
   const created = await db.transaction(async (tx) => {
-    // Guest cap: serialised per guest (row lock) so concurrent creates can't both take the last slot.
-    if (isGuest) await assertGuestProductSlot(tx, store.id);
+    // Tier cap (guest / unverified): serialised per store (row lock) so concurrent creates can't both take the last slot.
+    if (tier !== 'verified') await assertProductSlot(tx, { accountId: retailer.id, storeId: store.id, tier });
     const [row] = await tx
       .insert(productListings)
       .values({
@@ -696,7 +695,7 @@ export async function patchListing(input: {
   }
 
   if (body.status === 'active' || (existing.status === 'active' && body.status === undefined)) {
-    assertCanPublish(retailer.status, store.status);
+    assertCanPublish(retailer.status, store);
 
     // Validate against the listing as it WILL be after this patch (fields in the
     // same request may complete the requirements).
@@ -776,7 +775,7 @@ export async function patchListing(input: {
       assertOnlineSellingAllowed(store);
       if (store.status === 'onboarding') {
         // Legal gate — a store cannot go live until the Retailer Terms are accepted.
-        await assertTermsAcceptedForGoLive(db, store.id);
+        await assertCanGoLive(db, store);
         await tx
           .update(retailerStores)
           .set({ status: 'active' })
@@ -1316,7 +1315,7 @@ export async function patchVariant(input: {
 export async function publishVariant(input: { auth: Auth; listingId: string; vid: string }) {
   const retailer = await loadRetailer(input.auth.sub);
   const store = await loadOwnedStore(retailer.storeId);
-  assertCanPublish(retailer.status, store.status);
+  assertCanPublish(retailer.status, store);
 
   const existing = await db.query.variants.findFirst({
     where: eq(variants.id, input.vid),
@@ -1379,7 +1378,7 @@ export async function publishVariant(input: { auth: Auth; listingId: string; vid
       assertOnlineSellingAllowed(store);
       if (store.status === 'onboarding') {
         // Legal gate — a store cannot go live until the Retailer Terms are accepted.
-        await assertTermsAcceptedForGoLive(db, store.id);
+        await assertCanGoLive(db, store);
         await tx
           .update(retailerStores)
           .set({ status: 'active' })
@@ -1469,7 +1468,7 @@ export async function deleteVariant(input: { auth: Auth; id: string }) {
 export async function bulkStatus(input: { auth: Auth; body: z.infer<typeof BulkStatusBody> }) {
   const retailer = await loadRetailer(input.auth.sub);
   const store = await loadOwnedStore(retailer.storeId);
-  assertCanPublish(retailer.status, store.status);
+  assertCanPublish(retailer.status, store);
 
   let updated = 0;
   let skipped = 0;
@@ -1517,7 +1516,7 @@ export async function bulkStatus(input: { auth: Auth; body: z.infer<typeof BulkS
     if (input.body.status === 'active' && updated > 0) assertOnlineSellingAllowed(store);
     if (input.body.status === 'active' && updated > 0 && store.status === 'onboarding') {
       // Legal gate — a store cannot go live until the Retailer Terms are accepted.
-      await assertTermsAcceptedForGoLive(db, store.id);
+      await assertCanGoLive(db, store);
       await tx
         .update(retailerStores)
         .set({ status: 'active' })
