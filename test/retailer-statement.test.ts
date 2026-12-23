@@ -12,7 +12,7 @@ import { buildRetailerStatement, reconcileBalance } from '@/shared/settlement/re
 import { runCycle } from '@/shared/settlement/run-cycle.js';
 import { runMonthlyClose } from '@/shared/settlement/statement.js';
 import { retryPayout, transitionPayout } from '@/shared/settlement/transition-payout.js';
-import { createMoneyWorld, makeClosedOrder, retireOutboxBacklog, type MoneyWorld } from './helpers/money-kit.js';
+import { backdateStore, createMoneyWorld, makeClosedOrder, retireOutboxBacklog, type MoneyWorld } from './helpers/money-kit.js';
 
 let app: ReturnType<typeof buildApp>;
 beforeAll(async () => {
@@ -106,7 +106,11 @@ describe('seller statement over HTTP', () => {
   it('closes the month, serves the snapshot and a private PDF, and states TCS and TDS', async () => {
     const world = await createMoneyWorld(app);
     await makeClosedOrder(world);
-    await runMonthlyClose({ period: period(), actor: { kind: 'admin', sub: world.adminId } });
+    const actorToken = { kind: 'admin' as const, sub: world.adminId };
+    await expect(runMonthlyClose({ period: period(), actor: actorToken })).rejects.toThrow(/has not ended/);
+    await backdateStore(world.storeId, 40);
+    const closed = new Date(Date.now() - 40 * 86_400_000 + 5.5 * 3_600_000).toISOString().slice(0, 7);
+    await runMonthlyClose({ period: closed, actor: actorToken });
     const get = async (url: string) => {
       const res = await app.inject({ method: 'GET', url: `/api/v1/retailer${url}`, headers: { authorization: `Bearer ${world.retailerToken}` } });
       expect(res.statusCode, res.body).toBe(200);
@@ -114,8 +118,8 @@ describe('seller statement over HTTP', () => {
     };
 
     const [listed] = await get('/statements');
-    expect(listed.period).toBe(period());
-    const one = await get(`/statements/${period()}`);
+    expect(listed.period).toBe(closed);
+    const one = await get(`/statements/${closed}`);
     expect(one.closed).toBe(true);
     expect(one.statement.closingPaise).toBe(listed.closingPaise);
     const pdf = await get(`/billing-statements/${listed.id}/pdf`);
@@ -124,7 +128,7 @@ describe('seller statement over HTTP', () => {
     expect(row!.pdfKey).toBeTruthy();
     expect(row!.pdfUrl).toBeNull();
 
-    expect((await get(`/tax-statements/tcs?period=${period()}`)).withheldPaise).toBe(one.statement.totals.tcsPaise);
+    expect((await get(`/tax-statements/tcs?period=${closed}`)).withheldPaise).toBe(one.statement.totals.tcsPaise);
     expect((await get('/tax-statements/tds?period=2026-Q3')).tdsPaise).toBe(0);
   });
 });

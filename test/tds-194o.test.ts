@@ -12,7 +12,9 @@ import { computeCycleAggregate } from '@/shared/settlement/payout-math.js';
 import { loadSettlementOrders, readSettlementRules } from '@/shared/settlement/load.js';
 import { computeOrderSettlement } from '@/shared/settlement/order-settlement.js';
 import { runCycle } from '@/shared/settlement/run-cycle.js';
-import { createMoneyWorld, makeClosedOrder, retireOutboxBacklog, type MoneyWorld } from './helpers/money-kit.js';
+import { tdsDeductions } from '@/shared/settlement/tds-report.js';
+import { parseReturnPeriod } from '@/shared/time/ist.js';
+import { auth, createMoneyWorld, makeClosedOrder, retireOutboxBacklog, type MoneyWorld } from './helpers/money-kit.js';
 
 let app: ReturnType<typeof buildApp>;
 beforeAll(async () => {
@@ -78,6 +80,30 @@ describe('TDS 194-O', () => {
     await makeClosedOrder(world);
     const second = await preview(world);
     expect(second.tdsPaise).toBeGreaterThan(0n);
+  });
+
+  it('counts and reports a 31 March cut-off in the old year, whenever it is run', async () => {
+    const world = await createMoneyWorld(app);
+    await setPan(world, 'AAFCK1234M');
+    await rule({ rateBp: 100, base: 'taxable', effectiveFrom: new Date('2020-01-01T00:00:00Z') });
+    await makeClosedOrder(world);
+    const run = await pay(world);
+    await db.update(payouts)
+      .set({ cycleStart: new Date('2025-03-01T00:00:00Z'), cycleEnd: new Date('2025-03-31T18:00:00Z') })
+      .where(eq(payouts.id, run.payoutId));
+    const [old] = await tdsDeductions({ ...parseReturnPeriod('2024-Q4'), storeId: world.storeId });
+    const [line] = await db.select().from(payoutOrders).where(eq(payoutOrders.payoutId, run.payoutId));
+    expect(old?.tdsPaise).toBe(Number(line!.tdsPaise));
+    expect(old?.salesPaise).toBe(Number(line!.tdsBasePaise));
+    expect(await tdsDeductions({ ...parseReturnPeriod('2025-Q1'), storeId: world.storeId })).toEqual([]);
+
+    const csv = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/tds-register.csv?period=2024-Q4&format=csv',
+      headers: auth(world.adminToken),
+    });
+    expect(csv.statusCode, csv.body).toBe(200);
+    expect(csv.body).toContain('AAFCK1234M,100,1,');
   });
 
   it('snapshots the rule on the payout line, so a later rule does not change a paid order', async () => {

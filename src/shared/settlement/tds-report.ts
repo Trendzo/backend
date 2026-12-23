@@ -4,7 +4,7 @@
  */
 import { and, eq, gte, lt, gt, sql } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import { payoutOrders, retailerStores } from '@/db/schema/index.js';
+import { payoutOrders, payouts, retailerStores } from '@/db/schema/index.js';
 import { csvText } from '@/shared/invoicing/gstr1.js';
 
 export type TdsDeduction = {
@@ -18,9 +18,6 @@ export type TdsDeduction = {
 };
 
 export async function tdsDeductions(input: { start: Date; end: Date; storeId?: string }): Promise<TdsDeduction[]> {
-  const sales = sql`CASE ${payoutOrders.tdsBaseSnap}
-    WHEN 'gross' THEN ${payoutOrders.grossPaise} - ${payoutOrders.feesWithheldPaise} - ${payoutOrders.returnedItemsPaise} + ${payoutOrders.reimbursementPaise}
-    ELSE ${payoutOrders.tdsPaise} * 10000 / ${payoutOrders.tdsRateBpSnap} END`;
   const rows = await db
     .select({
       storeId: payoutOrders.storeId,
@@ -28,15 +25,16 @@ export async function tdsDeductions(input: { start: Date; end: Date; storeId?: s
       pan: retailerStores.pan,
       rateBp: payoutOrders.tdsRateBpSnap,
       orderCount: sql<string>`count(*)`,
-      salesPaise: sql<string>`coalesce(sum(${sales}), 0)`,
+      salesPaise: sql<string>`sum(${payoutOrders.tdsBasePaise})`,
       tdsPaise: sql<string>`sum(${payoutOrders.tdsPaise})`,
     })
     .from(payoutOrders)
+    .innerJoin(payouts, eq(payouts.id, payoutOrders.payoutId))
     .innerJoin(retailerStores, eq(retailerStores.id, payoutOrders.storeId))
     .where(
       and(
-        gte(payoutOrders.createdAt, input.start),
-        lt(payoutOrders.createdAt, input.end),
+        gte(payouts.cycleEnd, input.start),
+        lt(payouts.cycleEnd, input.end),
         gt(payoutOrders.tdsPaise, 0n),
         input.storeId ? eq(payoutOrders.storeId, input.storeId) : undefined,
       ),

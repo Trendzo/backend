@@ -25,6 +25,8 @@ ALTER TABLE "payout_orders" ADD COLUMN "tds_rate_bp_snap" integer DEFAULT 0 NOT 
 --> statement-breakpoint
 ALTER TABLE "payout_orders" ADD COLUMN "tds_base_snap" text;
 --> statement-breakpoint
+ALTER TABLE "payout_orders" ADD COLUMN "tds_base_paise" bigint DEFAULT 0 NOT NULL;
+--> statement-breakpoint
 ALTER TABLE "payout_orders" ADD CONSTRAINT "payout_orders_tds_snapshot" CHECK ("tds_paise" = 0 OR ("tds_rate_bp_snap" > 0 AND "tds_base_snap" IN ('taxable', 'gross')));
 --> statement-breakpoint
 ALTER TABLE "payouts" ADD COLUMN "tds_paise" bigint DEFAULT 0 NOT NULL;

@@ -555,6 +555,8 @@ export const payoutOrders = pgTable(
     tdsPaise: bigint('tds_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     tdsRateBpSnap: integer('tds_rate_bp_snap').notNull().default(0),
     tdsBaseSnap: text('tds_base_snap', { enum: ['taxable', 'gross'] }),
+    /** The amount the TDS was taken on (0 when none was). */
+    tdsBasePaise: bigint('tds_base_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     refundsPaise: bigint('refunds_paise', { mode: 'bigint' }).notNull().default(sql`0`),
     netPaise: bigint('net_paise', { mode: 'bigint' }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),

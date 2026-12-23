@@ -240,6 +240,7 @@ export async function runCycle(input: RunCycleInput): Promise<RunCycleResult> {
           tdsPaise: BigInt(s.tdsPaise),
           tdsRateBpSnap: s.tdsRateBpSnap,
           tdsBaseSnap: tdsBase,
+          tdsBasePaise: BigInt(s.tdsBasePaise),
           refundsPaise: BigInt(s.refundsPaise),
           netPaise: BigInt(s.netPaise),
         })),

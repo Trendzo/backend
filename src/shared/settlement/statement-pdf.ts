@@ -52,7 +52,7 @@ export function renderStatementPdf(input: {
     row('TDS deducted under 194-O', rupees(-s.totals.tdsPaise));
     row('Cash you already collected', rupees(-s.totals.storeCashHeldPaise));
     row('Other refunds', rupees(-s.totals.refundsPaise));
-    if (s.underReviewPaise !== 0) row('Older sales still under review (not included above)', rupees(s.underReviewPaise));
+    if (s.underReviewPaise !== 0) row('Older unpaid sales from before settlement started (not included above)', rupees(s.underReviewPaise));
     doc.end();
   });
 }

@@ -91,6 +91,8 @@ export type OrderSettlement = {
   tcsRateBpSnap: number;
   tdsPaise: number;
   tdsRateBpSnap: number;
+  /** What the TDS was taken on; 0 when there is none. */
+  tdsBasePaise: number;
   /** The kept sales, before and after GST: what TCS and TDS are measured on. */
   salesTaxablePaise: number;
   salesGrossPaise: number;
@@ -168,7 +170,8 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
   const gross = order.grandTotalPaise;
   const salesGross = Math.max(0, gross - feesWithheld - returnedItems + reimbursement);
   const tdsRateBp = order.tds?.rateBp ?? 0;
-  const tds = computeTcs(order.tds?.base === 'gross' ? salesGross : tcsBase, tdsRateBp);
+  const tdsBase = tdsRateBp === 0 ? 0 : order.tds?.base === 'gross' ? salesGross : tcsBase;
+  const tds = computeTcs(tdsBase, tdsRateBp);
   const net =
     gross -
     feesWithheld -
@@ -193,6 +196,7 @@ export function computeOrderSettlement(order: SettlementOrder, rules: Settlement
     tcsRateBpSnap: order.tcsRateBpSnap,
     tdsPaise: tds,
     tdsRateBpSnap: tdsRateBp,
+    tdsBasePaise: tdsBase,
     salesTaxablePaise: tcsBase,
     salesGrossPaise: salesGross,
     refundsPaise: order.nonReturnRefundsPaise,
@@ -212,6 +216,7 @@ export const ZERO_SETTLEMENT: OrderSettlement = {
   tcsRateBpSnap: 0,
   tdsPaise: 0,
   tdsRateBpSnap: 0,
+  tdsBasePaise: 0,
   salesTaxablePaise: 0,
   salesGrossPaise: 0,
   refundsPaise: 0,

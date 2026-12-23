@@ -4,7 +4,7 @@
  * Provisional until the CA confirms the base, the threshold and the crossing-order treatment.
  */
 import { and, desc, eq, gte, lt, lte, sql } from 'drizzle-orm';
-import { payoutOrders, retailerStores, tdsRates } from '@/db/schema/index.js';
+import { payoutOrders, payouts, retailerStores, tdsRates } from '@/db/schema/index.js';
 import type { Executor } from '@/shared/db/executor.js';
 import { istFiscalYearRange } from '@/shared/time/ist.js';
 import type { TdsSnapshot } from './order-settlement.js';
@@ -52,13 +52,9 @@ export async function loadTdsDecider(
         - ${payoutOrders.returnedItemsPaise} + ${payoutOrders.reimbursementPaise})), 0)`,
     })
     .from(payoutOrders)
-    .where(
-      and(
-        eq(payoutOrders.storeId, input.storeId),
-        gte(payoutOrders.createdAt, year.start),
-        lt(payoutOrders.createdAt, year.end),
-      ),
-    );
+    // The year a payout belongs to is its cut-off's, the date the rule above was also chosen by.
+    .innerJoin(payouts, eq(payouts.id, payoutOrders.payoutId))
+    .where(and(eq(payoutOrders.storeId, input.storeId), gte(payouts.cycleEnd, year.start), lt(payouts.cycleEnd, year.end)));
   let total = Number(paid?.total ?? 0);
   return (salesGrossPaise) => {
     total += salesGrossPaise;

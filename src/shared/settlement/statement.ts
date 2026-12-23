@@ -14,6 +14,7 @@ import { newId } from '@/shared/ids.js';
 import { getPlatformEntity } from '@/shared/platform-entity.js';
 import { getSignedReadUrl, isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
 import { buildRetailerStatement, type RetailerStatement } from './retailer-statement.js';
+import { lockStorePayouts } from './run-cycle.js';
 import { renderStatementPdf } from './statement-pdf.js';
 
 export type CloseResult = {
@@ -45,61 +46,32 @@ export function istMonthBounds(period: string): { start: Date; end: Date } {
 const DEAD_PAYOUT_STATUSES = ['failed', 'superseded', 'cancelled'] as const;
 
 /**
- * Close a month: one immutable statement per store, summed from that month's live payouts
- * (which are themselves sums of `payout_orders`). A statement that is already closed is
- * returned untouched; correcting one is a deliberate, audited act, not a re-run.
+ * Close a finished month: one immutable statement per store with the netted account (`retailer-statement.ts`)
+ * and the month's payout roll-ups. A statement that is already closed is returned untouched; correcting one
+ * is a deliberate, audited act, not a re-run.
  */
 export async function runMonthlyClose(input: {
   period: string;
   actor: Pick<AccessTokenPayload, 'kind' | 'sub'>;
 }): Promise<CloseResult> {
   const { start: periodStart, end: periodEnd } = istMonthBounds(input.period);
-
-  const payoutRows = await db
-    .select()
-    .from(payouts)
-    .where(
-      and(
-        gte(payouts.cycleEnd, periodStart),
-        lt(payouts.cycleEnd, periodEnd),
-        notInArray(payouts.status, [...DEAD_PAYOUT_STATUSES]),
-      ),
-    );
-
-  const byStore = new Map<string, typeof payoutRows>();
-  for (const p of payoutRows) {
-    const arr = byStore.get(p.storeId) ?? [];
-    arr.push(p);
-    byStore.set(p.storeId, arr);
+  // A month closed early would lose the rest of its movements into next month's "earlier changes".
+  if (periodEnd.getTime() > Date.now()) {
+    throw new AppError(409, ErrorCode.InvalidState, `${input.period} has not ended yet, so it cannot be closed`);
   }
 
-  const statements: CloseResult['statements'] = [];
   // A store with sales but no payout this month still has an account balance to state.
   const sellers = await db.selectDistinct({ id: orders.storeId }).from(orders).where(eq(orders.status, 'closed'));
-  const anyPayout = await db.selectDistinct({ id: payouts.storeId }).from(payouts);
-  const storeIds = new Set([...byStore.keys(), ...sellers.map((r) => r.id), ...anyPayout.map((r) => r.id)]);
+  const paid = await db.selectDistinct({ id: payouts.storeId }).from(payouts);
+  const statements: CloseResult['statements'] = [];
 
-  for (const storeId of storeIds) {
-    const cyclePayouts = byStore.get(storeId) ?? [];
+  for (const storeId of new Set([...sellers, ...paid].map((r) => r.id))) {
     const store = await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, storeId) });
     if (!store) continue;
 
-    const sum = (pick: (p: (typeof cyclePayouts)[number]) => bigint) =>
-      cyclePayouts.reduce((a, p) => a + pick(p), 0n);
-    const figures = {
-      commissionPaise: sum((p) => p.commissionPaise),
-      commissionTaxPaise: sum((p) => p.commissionTaxPaise),
-      addOnFeesPaise: sum((p) => p.feesWithheldPaise),
-      tcsPaise: sum((p) => p.tcsPaise),
-      disputeLiabilitiesPaise: sum((p) => p.disputeLiabilitiesPaise),
-      adjustmentsPaise: sum((p) => p.adjustmentsPaise),
-      netPayoutPaise: sum((p) => p.netPaise),
-    };
-    const statement = await buildRetailerStatement(db, { storeId, period: input.period });
-    const quiet = statement.lines.length === 0 && statement.openingPaise === 0 && statement.closingPaise === 0;
-    if (quiet && cyclePayouts.length === 0) continue;
-
     const result = await db.transaction(async (tx) => {
+      // The statement is several reads; no payout run may move an order between them.
+      await lockStorePayouts(tx, storeId);
       const [existing] = await tx
         .select()
         .from(billingStatements)
@@ -108,6 +80,31 @@ export async function runMonthlyClose(input: {
       // Closed statements are immutable.
       if (existing?.status === 'closed') return { id: existing.id, alreadyExisted: true, net: existing.netPayoutPaise };
 
+      const cyclePayouts = await tx
+        .select()
+        .from(payouts)
+        .where(
+          and(
+            eq(payouts.storeId, storeId),
+            gte(payouts.cycleEnd, periodStart),
+            lt(payouts.cycleEnd, periodEnd),
+            notInArray(payouts.status, [...DEAD_PAYOUT_STATUSES]),
+          ),
+        );
+      const statement = await buildRetailerStatement(tx, { storeId, period: input.period });
+      const quiet = statement.lines.length === 0 && statement.openingPaise === 0 && statement.closingPaise === 0;
+      if (quiet && cyclePayouts.length === 0) return null;
+
+      const sum = (pick: (p: (typeof cyclePayouts)[number]) => bigint) => cyclePayouts.reduce((a, p) => a + pick(p), 0n);
+      const figures = {
+        commissionPaise: sum((p) => p.commissionPaise),
+        commissionTaxPaise: sum((p) => p.commissionTaxPaise),
+        addOnFeesPaise: sum((p) => p.feesWithheldPaise),
+        tcsPaise: sum((p) => p.tcsPaise),
+        disputeLiabilitiesPaise: sum((p) => p.disputeLiabilitiesPaise),
+        adjustmentsPaise: sum((p) => p.adjustmentsPaise),
+        netPayoutPaise: sum((p) => p.netPaise),
+      };
       const values = {
         ...figures,
         statement,
@@ -137,7 +134,9 @@ export async function runMonthlyClose(input: {
       );
       return { id, alreadyExisted: false, net: figures.netPayoutPaise };
     });
-    statements.push({ storeId, statementId: result.id, alreadyExisted: result.alreadyExisted, netPayoutPaise: result.net });
+    if (result) {
+      statements.push({ storeId, statementId: result.id, alreadyExisted: result.alreadyExisted, netPayoutPaise: result.net });
+    }
   }
 
   return { period: input.period, statements };
