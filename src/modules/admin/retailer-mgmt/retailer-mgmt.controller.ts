@@ -138,11 +138,15 @@ export async function getRetailer(input: { id: string }) {
   // request, so the admin retailer-detail page can render the toggle without a second call.
   let posBillingEnabled = false;
   let posActivationPending = false;
+  let storeVerifiedAt: Date | null = null;
+  let storeGstin: string | null = null;
   if (retailer.storeId) {
     const store = await db.query.retailerStores.findFirst({
       where: eq(retailerStores.id, retailer.storeId),
     });
     posBillingEnabled = store?.posBillingEnabled ?? false;
+    storeVerifiedAt = store?.verifiedAt ?? null;
+    storeGstin = store?.gstin ?? null;
     const pending = await db.query.changeRequests.findFirst({
       where: and(
         eq(changeRequests.storeId, retailer.storeId),
@@ -153,7 +157,7 @@ export async function getRetailer(input: { id: string }) {
     posActivationPending = Boolean(pending);
   }
 
-  return ok({ ...safe, posBillingEnabled, posActivationPending });
+  return ok({ ...safe, posBillingEnabled, posActivationPending, storeVerifiedAt, storeGstin });
 }
 
 /**

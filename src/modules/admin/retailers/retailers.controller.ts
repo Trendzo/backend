@@ -61,6 +61,8 @@ export async function listRetailers(input: { query: z.infer<typeof ListQuery> })
       storeStatus: retailerStores.status,
       storeId: retailerStores.id,
       storeName: retailerStores.legalName,
+      storeVerifiedAt: retailerStores.verifiedAt,
+      storeGstin: retailerStores.gstin,
     })
     .from(retailerAccounts)
     .leftJoin(retailerStores, eq(retailerStores.id, retailerAccounts.storeId))
@@ -70,7 +72,13 @@ export async function listRetailers(input: { query: z.infer<typeof ListQuery> })
 
   const safe = rows.map((r) => {
     const { passwordHash: _ph, ...rest } = r.account;
-    return { ...rest, storeStatus: r.storeStatus, storeName: r.storeName };
+    return {
+      ...rest,
+      storeStatus: r.storeStatus,
+      storeName: r.storeName,
+      storeVerifiedAt: r.storeVerifiedAt,
+      storeGstin: r.storeGstin,
+    };
   });
   return ok(safe);
 }
