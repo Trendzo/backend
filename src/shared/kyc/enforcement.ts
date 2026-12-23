@@ -59,7 +59,7 @@ export async function pauseStoreForKyc(database: typeof Db, storeId: string): Pr
     kind: 'kyc',
     title: 'Store paused — KYC overdue',
     body: 'Your KYC re-verification is past its grace period, so your store has been paused. You can still fulfil existing orders, but you will not receive new ones until KYC is approved.',
-    deepLink: '/retailer/store/kyc',
+    deepLink: '/retailer/verification',
   }).catch(() => undefined);
 
   return true;

@@ -52,7 +52,7 @@ type AccountRow = typeof retailerAccounts.$inferSelect;
 function isPushEligible(a: AccountRow): boolean {
   return (
     a.status !== 'terminated' &&
-    a.status !== 'pending_approval' &&
+    a.status !== 'guest' &&
     a.suspendReason !== 'account_deleted_by_user'
   );
 }

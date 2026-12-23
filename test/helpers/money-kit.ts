@@ -96,6 +96,7 @@ export async function createMoneyWorld(
 
   const storeId = newId(IdPrefix.Store);
   await db.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId,
     legalEntityId: `LE_${storeId}`,
     legalName: 'Money Kit Store',
@@ -116,7 +117,6 @@ export async function createMoneyWorld(
     passwordHash: 'x'.repeat(20),
     legalName: 'Kit Owner',
     phone: uniquePhone(),
-    gstin: '27AAFCK1234M1Z5',
     subRole: 'owner',
     status: 'active',
   });

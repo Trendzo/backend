@@ -11,6 +11,7 @@
  *   createPosReturn  — return/exchange against a prior sale (restock + refund + credit note).
  *   quotePosSale     — server-authoritative totals preview (no writes).
  */
+import { sellerIdentity, sellerStateCode } from '@/shared/store/seller-identity.js';
 import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import { setStockContext } from '@/shared/inventory/stock-context.js';
 import type { db as Db } from '@/db/client.js';
@@ -328,7 +329,7 @@ export async function completePosSale(
       variants: pricing,
       lines,
       gstScheme: store.gstScheme,
-      taxSplitKind: posTaxSplitFor(store.stateCode, customer.snap.gstin),
+      taxSplitKind: posTaxSplitFor(sellerStateCode(store), customer.snap.gstin),
       ...(input.billDiscountPaise !== undefined && { billDiscountPaise: input.billDiscountPaise }),
       ...(input.pricingMode !== undefined && { pricingMode: input.pricingMode }),
     });
@@ -371,9 +372,9 @@ export async function completePosSale(
       customerGstinSnap: customer.snap.gstin,
       customerAddressSnap: customer.snap.address,
       storeLegalNameSnap: store.legalName,
-      storeGstinSnap: store.gstin,
-      storeStateCodeSnap: store.stateCode,
-      storeAddressSnap: store.address,
+      storeGstinSnap: sellerIdentity(store).gstin,
+      storeStateCodeSnap: sellerStateCode(store),
+      storeAddressSnap: sellerIdentity(store).address,
       taxSplitKind: priced.taxSplitKind,
       pricingMode: input.pricingMode ?? ('tax_inclusive' as const),
       itemsGrossPaise: priced.itemsGrossPaise,
@@ -458,7 +459,7 @@ export async function holdPosSale(
       variants: pricing,
       lines,
       gstScheme: store.gstScheme,
-      taxSplitKind: posTaxSplitFor(store.stateCode, customer.snap.gstin),
+      taxSplitKind: posTaxSplitFor(sellerStateCode(store), customer.snap.gstin),
       ...(input.billDiscountPaise !== undefined && { billDiscountPaise: input.billDiscountPaise }),
       ...(input.pricingMode !== undefined && { pricingMode: input.pricingMode }),
     });
@@ -476,9 +477,9 @@ export async function holdPosSale(
       customerGstinSnap: customer.snap.gstin,
       customerAddressSnap: customer.snap.address,
       storeLegalNameSnap: store.legalName,
-      storeGstinSnap: store.gstin,
-      storeStateCodeSnap: store.stateCode,
-      storeAddressSnap: store.address,
+      storeGstinSnap: sellerIdentity(store).gstin,
+      storeStateCodeSnap: sellerStateCode(store),
+      storeAddressSnap: sellerIdentity(store).address,
       taxSplitKind: priced.taxSplitKind,
       pricingMode: input.pricingMode ?? 'tax_inclusive',
       itemsGrossPaise: priced.itemsGrossPaise,
@@ -1158,9 +1159,9 @@ export async function createPosExchange(
       customerGstinSnap: original.customerGstinSnap,
       customerAddressSnap: original.customerAddressSnap,
       storeLegalNameSnap: store.legalName,
-      storeGstinSnap: store.gstin,
-      storeStateCodeSnap: store.stateCode,
-      storeAddressSnap: store.address,
+      storeGstinSnap: sellerIdentity(store).gstin,
+      storeStateCodeSnap: sellerStateCode(store),
+      storeAddressSnap: sellerIdentity(store).address,
       taxSplitKind: original.taxSplitKind,
       pricingMode: input.pricingMode ?? 'tax_inclusive',
       // Net ledger — returned value nets down the new sale so the day reconciles on one row.

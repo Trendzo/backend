@@ -28,9 +28,7 @@ export async function listRetailers(input: { query: z.infer<typeof ListQuery> })
   // Guest workspaces are hidden placeholders, never real retailers.
   const conditions: SQL[] = [ne(retailerAccounts.status, 'guest')];
 
-  if (status === 'pending_approval') {
-    conditions.push(eq(retailerAccounts.status, 'pending_approval'));
-  } else if (status === 'terminated') {
+  if (status === 'terminated') {
     conditions.push(eq(retailerAccounts.status, 'terminated'));
   } else if (status === 'closed') {
     conditions.push(eq(retailerAccounts.status, 'closed'));
@@ -63,6 +61,8 @@ export async function listRetailers(input: { query: z.infer<typeof ListQuery> })
       storeStatus: retailerStores.status,
       storeId: retailerStores.id,
       storeName: retailerStores.legalName,
+      storeVerifiedAt: retailerStores.verifiedAt,
+      storeGstin: retailerStores.gstin,
     })
     .from(retailerAccounts)
     .leftJoin(retailerStores, eq(retailerStores.id, retailerAccounts.storeId))
@@ -72,29 +72,14 @@ export async function listRetailers(input: { query: z.infer<typeof ListQuery> })
 
   const safe = rows.map((r) => {
     const { passwordHash: _ph, ...rest } = r.account;
-    return { ...rest, storeStatus: r.storeStatus, storeName: r.storeName };
+    return {
+      ...rest,
+      storeStatus: r.storeStatus,
+      storeName: r.storeName,
+      storeVerifiedAt: r.storeVerifiedAt,
+      storeGstin: r.storeGstin,
+    };
   });
-  return ok(safe);
-}
-
-export async function approveRetailer(input: { id: string }) {
-  const retailer = await db.query.retailerAccounts.findFirst({
-    where: eq(retailerAccounts.id, input.id),
-  });
-  if (!retailer) throw new AppError(404, ErrorCode.NotFound, 'Retailer not found');
-  if (retailer.status !== 'pending_approval') {
-    throw new AppError(
-      409,
-      ErrorCode.InvalidState,
-      `Retailer is in '${retailer.status}', can only approve from 'pending_approval'`,
-    );
-  }
-  const [updated] = await db
-    .update(retailerAccounts)
-    .set({ status: 'active' })
-    .where(eq(retailerAccounts.id, retailer.id))
-    .returning();
-  const { passwordHash: _ph, ...safe } = updated!;
   return ok(safe);
 }
 
@@ -171,7 +156,7 @@ export async function unsuspendRetailer(input: {
     where: eq(retailerStores.id, retailer.storeId),
   });
   if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
-  const patch = storeTransition(store.status, 'unsuspend');
+  const patch = storeTransition(store.status, 'unsuspend', { verified: !!store.verifiedAt });
   const [updatedStore] = await db
     .update(retailerStores)
     .set(patch)

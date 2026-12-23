@@ -72,6 +72,7 @@ export async function seedDemoRetailer(database: typeof Db): Promise<void> {
   // 2. Store (must exist before account FK)
   const storeId = newId(IdPrefix.Store);
   await database.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId,
     legalEntityId: `LE_KAUSH_001`,
     legalName: 'Kaushaly Fashion Studio',
@@ -101,7 +102,6 @@ export async function seedDemoRetailer(database: typeof Db): Promise<void> {
     passwordHash,
     legalName: 'Kaushalya Harath',
     phone: DEMO_PHONE,
-    gstin: '27AAFCK1234M1Z5',
     subRole: 'owner',
     status: 'active',
   });

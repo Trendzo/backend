@@ -10,6 +10,8 @@ import { ok } from '@/shared/http/envelope.js';
 import { generateTempPassword, hashPassword } from '@/shared/auth/password.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { recordAudit } from '@/shared/audit.js';
+import { revokeAccountSessions } from '@/shared/sessions/device-session.js';
+import { transferOwnership } from '@/shared/store/ownership.js';
 import { notify } from '@/shared/notify.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import type {
@@ -64,7 +66,6 @@ export async function createStaff(input: {
     passwordHash,
     legalName: input.body.legalName,
     phone: input.body.phone,
-    gstin: retailer.gstin,
     subRole: input.body.subRole,
     status: 'active',
   });
@@ -102,6 +103,9 @@ export async function changeRole(input: {
     ),
   });
   if (!target) throw new AppError(404, ErrorCode.NotFound, 'Staff account not found');
+  if (target.subRole === 'owner') {
+    throw new AppError(409, ErrorCode.InvalidState, 'Use transfer ownership to change the owner.');
+  }
   const before = { subRole: target.subRole };
   const [updated] = await db
     .update(retailerAccounts)
@@ -129,6 +133,38 @@ export async function changeRole(input: {
   return ok(safe);
 }
 
+/** Make an existing active account the store's owner; the previous owner becomes a manager. */
+export async function makeOwner(input: { auth: Auth; retailerId: string; accountId: string; requestId: string }) {
+  const retailer = await loadRetailerOr404(input.retailerId);
+  if (!retailer.storeId) throw new AppError(409, ErrorCode.InvalidState, 'Retailer has no store yet');
+  const storeId = retailer.storeId;
+  const result = await db.transaction(async (tx) => {
+    const r = await transferOwnership(tx, storeId, input.accountId);
+    await recordAudit(
+      {
+        actor: input.auth,
+        action: 'staff.transfer_ownership',
+        resourceKind: 'retailer_store',
+        resourceId: storeId,
+        before: { ownerId: r.previousOwnerId },
+        after: { ownerId: r.newOwnerId },
+        impersonatedStoreId: storeId,
+        requestId: input.requestId,
+      },
+      { tx },
+    );
+    return r;
+  });
+  await notify({
+    recipientKind: 'retailer',
+    recipientId: result.newOwnerId,
+    kind: 'system',
+    title: 'You are now the store owner',
+    body: 'ClosetX made you the owner of this store.',
+  });
+  return ok(result);
+}
+
 export async function deactivateStaff(input: {
   auth: Auth;
   retailerId: string;
@@ -147,10 +183,14 @@ export async function deactivateStaff(input: {
   if (target.status === 'terminated') {
     throw new AppError(409, ErrorCode.InvalidState, 'Staff is already terminated');
   }
+  if (target.subRole === 'owner') {
+    throw new AppError(409, ErrorCode.InvalidState, 'Transfer ownership before deactivating the owner.');
+  }
   await db
     .update(retailerAccounts)
     .set({ status: 'terminated' })
     .where(eq(retailerAccounts.id, target.id));
+  await revokeAccountSessions(db, target.id, 'staff_deactivated');
   const body = input.body as { reason?: string };
   await recordAudit({
     actor: input.auth,

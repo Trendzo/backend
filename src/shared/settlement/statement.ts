@@ -5,6 +5,7 @@
  * beside the month's payout roll-ups. Idempotent on (storeId, period) via the unique index.
  */
 import { and, eq, gte, lt, notInArray } from 'drizzle-orm';
+import { sellerIdentity } from '@/shared/store/seller-identity.js';
 import { db } from '@/db/client.js';
 import { billingStatements, orders, payouts, retailerStores } from '@/db/schema/index.js';
 import { recordAudit } from '@/shared/audit.js';
@@ -155,10 +156,11 @@ export async function statementPdfUrl(row: typeof billingStatements.$inferSelect
   }
   const store = await db.query.retailerStores.findFirst({ where: eq(retailerStores.id, row.storeId) });
   if (!store) throw new AppError(404, ErrorCode.NotFound, 'Store not found');
+  const seller = sellerIdentity(store);
   const buffer = await renderStatementPdf({
     statement: row.statement as RetailerStatement,
     platform: getPlatformEntity(),
-    seller: store,
+    seller: { legalName: seller.registeredName, gstin: seller.gstin, address: seller.address },
   });
   const up = await uploadObject(buffer, {
     folder: `billing-statements/${row.storeId}`,

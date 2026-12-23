@@ -1,56 +1,71 @@
 /**
- * The KYC cycle state machine, in one place so no guard can drift from another.
+ * The verification cycle state machine, in one place so no guard can drift from another.
  *
- *   pending ──submit──▶ submitted ──per-doc review──▶ approved   (terminal)
- *      │                    │                    └──▶ rejected
- *      │                    └────────────────────────────┘
- *      │        retailer re-uploads the rejected docs, re-submits (same cycle)
- *      │
- *      └──dueAt passes──▶ overdue ──submit──▶ submitted
- *                            └── gracePeriodEndsAt passes ──▶ store auto-paused
+ *   pending ──submit──▶ submitted ──admin──▶ approved            (terminal; initial: store verified)
+ *      ▲                    │   └─────────▶ rejected             (terminal; initial cycles only)
+ *      │                    └─changes────▶ changes_requested ──retailer fixes the flagged
+ *      │                                        items, submits again──▶ submitted
+ *      └──(renewal) dueAt passes──▶ overdue ──submit──▶ submitted
+ *                       └── gracePeriodEndsAt passes ──▶ store auto-paused
  *
- * The load-bearing rule: `rejected` is a WORKING state, not a dead end. Previously
- * upload + submit both required `pending`, so a rejected retailer was 409'd on both
- * and the only escape was an admin re-trigger that discarded all their documents.
+ * `changes_requested` is a WORKING state, not a dead end: only what the admin flagged (fields
+ * with a "needs change" review, documents that were rejected) is editable, everything else
+ * stays as approved. `pending` is the retailer filling the cycle in (a draft).
  */
-export type KycCycleStatus = 'pending' | 'submitted' | 'approved' | 'rejected' | 'overdue';
+export type KycCycleStatus =
+  | 'pending'
+  | 'submitted'
+  | 'approved'
+  | 'rejected'
+  | 'overdue'
+  | 'changes_requested';
 export type KycDocStatus = 'missing' | 'pending_review' | 'verified' | 'rejected';
 
-/** Cycle states in which the retailer may upload documents and submit. */
-const WRITABLE: ReadonlySet<string> = new Set<KycCycleStatus>(['pending', 'rejected', 'overdue']);
+/** Cycle states in which the retailer may edit and submit. */
+const WRITABLE: ReadonlySet<string> = new Set<KycCycleStatus>(['pending', 'changes_requested', 'overdue']);
+
+/** Cycle states in which the retailer may edit ANYTHING (not just what was flagged). */
+const OPEN_EDIT: ReadonlySet<string> = new Set<KycCycleStatus>(['pending', 'overdue']);
 
 /** Cycle states an admin may review/decide. Review only happens after submission. */
 const DECIDABLE: ReadonlySet<string> = new Set<KycCycleStatus>(['submitted']);
 
-/** Cycle states that still await the RETAILER — these are what can go overdue. */
-const AWAITING_RETAILER: ReadonlySet<string> = new Set<KycCycleStatus>([
-  'pending',
-  'rejected',
-  'overdue',
-]);
+/** Cycle states that still await the RETAILER (can go overdue, if a renewal). */
+export const AWAITING_RETAILER_STATUSES = ['pending', 'changes_requested'] as const;
 
-export function isWritableCycle(status: string): boolean {
-  return WRITABLE.has(status);
+/** A cycle that has not reached a final decision. */
+export const OPEN_CYCLE_STATUSES = ['pending', 'submitted', 'changes_requested', 'overdue'] as const;
+
+/** May the retailer change this field now? Anything while drafting; only flagged fields after a review. */
+export function isFieldEditable(
+  cycle: { status: string; fieldReviews: Record<string, { status: string }> },
+  field: string,
+): boolean {
+  if (OPEN_EDIT.has(cycle.status)) return true;
+  return cycle.status === 'changes_requested' && cycle.fieldReviews[field]?.status === 'needs_change';
 }
 
-export function isDecidableCycle(status: string): boolean {
-  return DECIDABLE.has(status);
+/** May the retailer replace this document now? Anything while drafting; only missing/rejected ones after a review. */
+export function isDocumentEditable(cycleStatus: string, doc: { status: string } | undefined): boolean {
+  if (OPEN_EDIT.has(cycleStatus)) return true;
+  return cycleStatus === 'changes_requested' && (!doc || doc.status === 'rejected' || doc.status === 'missing');
 }
 
-export function awaitsRetailer(status: string): boolean {
-  return AWAITING_RETAILER.has(status);
-}
+export const isWritableCycle = (status: string) => WRITABLE.has(status);
+export const isFreelyEditableCycle = (status: string) => OPEN_EDIT.has(status);
+export const isDecidableCycle = (status: string) => DECIDABLE.has(status);
 
 /**
  * A cycle may be submitted once every required document is uploaded and none is
- * still rejected. `verified` documents survive a resubmission — the retailer only
+ * still rejected. `verified` documents survive a resubmission: the retailer only
  * has to replace what actually failed.
  */
 export function canSubmit(docs: { kind: string; status: string }[], requiredKinds: readonly string[]): boolean {
-  return requiredKinds.every((kind) => {
+  const required = requiredKinds.every((kind) => {
     const doc = docs.find((d) => d.kind === kind);
     return !!doc && (doc.status === 'pending_review' || doc.status === 'verified');
   });
+  return required && !docs.some((d) => d.status === 'rejected');
 }
 
 /** An approval requires every required document to be individually verified. */

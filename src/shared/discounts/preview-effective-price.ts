@@ -105,8 +105,9 @@ export async function previewListingEffectivePricing(
     };
     const cart: Cart = {
       consumerId: 'pricing-preview',
-      consumerStateCode: store.stateCode,
-      storeStateCode: store.stateCode,
+      // A preview prices one line in the seller's own state; an unverified store has none yet.
+      consumerStateCode: store.stateCode ?? '',
+      storeStateCode: store.stateCode ?? '',
       deliveryMethod: 'standard',
       paymentMethod: 'upi',
       lines: [line],

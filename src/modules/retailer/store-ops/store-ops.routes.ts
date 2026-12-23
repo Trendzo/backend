@@ -14,7 +14,6 @@ import {
   PickupSlotPatchBody,
   StoreHoursBody,
   StorePauseBody,
-  UploadDocBody,
 } from './store-ops.validators.js';
 
 const retailerStoreOpsRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -39,26 +38,6 @@ const retailerStoreOpsRoutes: FastifyPluginAsyncZod = async (app) => {
     '/store/bank',
     { preHandler: requirePermission('store.view_profile') },
     async (req) => ctrl.getBank({ auth: getAuth(req) }),
-  );
-
-  app.get(
-    '/store/documents',
-    { preHandler: requirePermission('store.view_profile') },
-    async (req) => ctrl.getDocuments({ auth: getAuth(req) }),
-  );
-
-  app.post(
-    '/store/documents/:id/upload',
-    {
-      preHandler: requirePermission('kyc.respond'),
-      schema: { params: IdParam, body: UploadDocBody },
-    },
-    async (req) =>
-      ctrl.uploadDocument({
-        auth: getAuth(req),
-        id: req.params.id,
-        body: req.body,
-      }),
   );
 
   app.get(

@@ -21,8 +21,6 @@ export const ErrorCode = {
   InternalError: 'internal_error',
 
   // Onboarding
-  ApplicationPending: 'application_pending',
-  ApplicationRejected: 'application_rejected',
   KycInvalid: 'kyc_invalid',
   RetailerNotApproved: 'retailer_not_approved',
   StoreNotActive: 'store_not_active',
@@ -31,15 +29,19 @@ export const ErrorCode = {
   InvalidState: 'invalid_state',
   SkuTaken: 'sku_taken',
 
-  // Guest mode (try before signup)
-  GuestSignupRequired: 'guest_signup_required',
-  GuestLimitReached: 'guest_limit_reached',
-  GuestAiLimitReached: 'guest_ai_limit_reached',
+  // Retailer tiers: guest -> unverified -> verified. The app opens its upgrade sheet on these.
+  SignupRequired: 'signup_required', //                 a guest touched something that needs an account
+  VerificationRequired: 'verification_required', //     an unverified store touched something that needs KYC approval
+  AllowanceLimitReached: 'allowance_limit_reached', //  product cap of the caller's tier
+  AllowanceAiLimitReached: 'allowance_ai_limit_reached',
   GuestModeDisabled: 'guest_mode_disabled',
-  GuestClaimed: 'guest_claimed',
-  GuestNotFound: 'guest_not_found',
+  SignupDisabled: 'signup_disabled',
   GuestBusy: 'guest_busy',
   GuestClaimBlocked: 'guest_claim_blocked',
+  SessionRevoked: 'session_revoked', //                 device session ended (details.reason)
+  SessionNotFound: 'session_not_found',
+  VerificationLocked: 'verification_locked', //         cycle is not editable in its current state
+  VerificationIncomplete: 'verification_incomplete', // submit with required items missing
 
   // Catalog publish gates
   CannotPublishIncomplete: 'cannot_publish_incomplete',

@@ -21,12 +21,6 @@ const adminRetailersRoutes: FastifyPluginAsyncZod = async (app) => {
   );
 
   app.post(
-    '/:id/approve',
-    { schema: { params: IdParam } },
-    async (req) => ctrl.approveRetailer({ id: req.params.id }),
-  );
-
-  app.post(
     '/:id/reject',
     { schema: { params: IdParam, body: RejectBody } },
     async (req) =>

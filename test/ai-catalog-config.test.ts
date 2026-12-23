@@ -17,13 +17,13 @@ beforeAll(async () => {
   const storeId = newId(IdPrefix.Store);
   const retailerId = newId(IdPrefix.Retailer);
   await db.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId, legalEntityId: retailerId, legalName: 'Config Store', gstin: '27AAFCK1234M1Z5',
     address: '1 Rd, Mumbai, MH', stateCode: 'MH', lat: 19.06, lng: 72.83, status: 'active', platformFeeBp: 200,
   });
   await db.insert(retailerAccounts).values({
     id: retailerId, storeId, email: `cfg+${retailerId}@test.local`, passwordHash: 'x'.repeat(20),
     legalName: 'Owner', phone: `+9193${Math.floor(10000000 + Math.random() * 89999999)}`,
-    gstin: '27AAFCK1234M1Z5', subRole: 'owner', status: 'active',
   });
   token = signAccessToken({ sub: retailerId, kind: 'retailer', subRole: 'owner' as const });
 });

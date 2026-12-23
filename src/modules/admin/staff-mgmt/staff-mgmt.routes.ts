@@ -55,6 +55,21 @@ const adminStaffMgmtRoutes: FastifyPluginAsyncZod = async (app) => {
   );
 
   app.post(
+    '/:retailerId/staff/:accountId/make-owner',
+    {
+      preHandler: requirePermission('store_management.edit'),
+      schema: { params: StaffParam },
+    },
+    async (req) =>
+      ctrl.makeOwner({
+        auth: getAuth(req),
+        retailerId: req.params.retailerId,
+        accountId: req.params.accountId,
+        requestId: req.id,
+      }),
+  );
+
+  app.post(
     '/:retailerId/staff/:accountId/deactivate',
     {
       preHandler: requirePermission('store_management.edit'),

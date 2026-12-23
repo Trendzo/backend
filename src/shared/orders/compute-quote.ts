@@ -14,6 +14,7 @@
  * (a snapshot read); the authoritative guard is the atomic reserve inside the
  * placement transaction.
  */
+import { sellerStateCode } from '@/shared/store/seller-identity.js';
 import { assertOnlineSellingAllowed } from '@/shared/stores/online-selling.js';
 import { readTcsRateBp } from '@/shared/money/tcs.js';
 import { and, eq, inArray, sql } from 'drizzle-orm';
@@ -486,8 +487,8 @@ export async function computeQuote(database: typeof Db, input: QuoteInput) {
 
   const cart: Cart = {
     consumerId: consumer?.id ?? 'guest',
-    consumerStateCode: address?.stateCode ?? store.stateCode,
-    storeStateCode: store.stateCode,
+    consumerStateCode: address?.stateCode ?? sellerStateCode(store),
+    storeStateCode: sellerStateCode(store),
     deliveryMethod: input.deliveryMethod,
     paymentMethod: input.paymentMethod,
     lines: cartLines,

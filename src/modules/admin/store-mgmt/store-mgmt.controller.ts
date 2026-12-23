@@ -213,7 +213,7 @@ async function applyStoreAction(
       'This store is suspended because the owner closed the account. Approve their reopen request instead of unsuspending the store.',
     );
   }
-  const patch = storeTransition(store.status, action, opts);
+  const patch = storeTransition(store.status, action, { ...opts, verified: !!store.verifiedAt });
   const [updated] = await db
     .update(retailerStores)
     .set(patch)
@@ -482,7 +482,7 @@ export async function restoreStore(input: {
   if (storeLift) {
     await db
       .update(retailerStores)
-      .set(storeTransition(current.status, storeLift.action))
+      .set(storeTransition(current.status, storeLift.action, { verified: !!current.verifiedAt }))
       .where(eq(retailerStores.id, store.id));
     actions.push(storeLift.mode);
   }

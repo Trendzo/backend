@@ -476,7 +476,7 @@ function shapeOrderItem(it: {
 function shapeOrderDetail(
   o: OrderRow & {
     items: Parameters<typeof shapeOrderItem>[0][];
-    store?: { lat: number; lng: number; contactPhone: string | null } | null;
+    store?: { lat: number | null; lng: number | null; contactPhone: string | null } | null;
     refunds?: {
       id: string;
       totalRefundPaise: number;

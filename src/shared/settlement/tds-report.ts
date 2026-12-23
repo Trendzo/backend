@@ -21,7 +21,7 @@ export async function tdsDeductions(input: { start: Date; end: Date; storeId?: s
   const rows = await db
     .select({
       storeId: payoutOrders.storeId,
-      legalName: retailerStores.legalName,
+      legalName: sql<string>`coalesce(${retailerStores.registeredName}, ${retailerStores.legalName})`,
       pan: retailerStores.pan,
       rateBp: payoutOrders.tdsRateBpSnap,
       orderCount: sql<string>`count(*)`,
@@ -39,7 +39,7 @@ export async function tdsDeductions(input: { start: Date; end: Date; storeId?: s
         input.storeId ? eq(payoutOrders.storeId, input.storeId) : undefined,
       ),
     )
-    .groupBy(payoutOrders.storeId, retailerStores.legalName, retailerStores.pan, payoutOrders.tdsRateBpSnap)
+    .groupBy(payoutOrders.storeId, retailerStores.registeredName, retailerStores.legalName, retailerStores.pan, payoutOrders.tdsRateBpSnap)
     .orderBy(retailerStores.legalName, payoutOrders.tdsRateBpSnap);
   return rows.map((r) => ({
     ...r,

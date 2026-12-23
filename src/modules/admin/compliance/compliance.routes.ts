@@ -10,6 +10,7 @@ import {
   DeletionCancelBody,
   IdParam,
   KycDecideBody,
+  KycDetailsBody,
   KycDocIdParam,
   KycDocumentDecideBody,
   KycStatusQuery,
@@ -70,6 +71,16 @@ const adminComplianceRoutes: FastifyPluginAsyncZod = async (app) => {
         body: req.body,
         requestId: req.id,
       }),
+  );
+
+  app.patch(
+    '/compliance/kyc/:id/details',
+    {
+      preHandler: requirePermission('kyc.decide'),
+      schema: { params: IdParam, body: KycDetailsBody },
+    },
+    async (req) =>
+      ctrl.patchKycDetails({ id: req.params.id, auth: getAuth(req), body: req.body, requestId: req.id }),
   );
 
   app.get(

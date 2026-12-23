@@ -1,11 +1,12 @@
 import { eq } from 'drizzle-orm';
 import type { FastifyReply, FastifyRequest, preHandlerAsyncHookHandler } from 'fastify';
 import { db } from '@/db/client.js';
-import { consumers, deliveryAgents, retailerAccounts } from '@/db/schema/index.js';
+import { consumers, deliveryAgents } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { verifyAccessToken, type AccessTokenPayload, type TokenKind } from './jwt.js';
-import { isGuestAllowed } from '@/shared/guest/allow-list.js';
-import { resolveGuestPrincipal } from '@/shared/guest/principal.js';
+import { resolvePrincipal } from '@/shared/allowance/principal.js';
+import { minTierFor } from '@/shared/allowance/route-policy.js';
+import { atLeast } from '@/shared/allowance/tiers.js';
 
 /** HTTP methods that never mutate state — allowed for terminated retailers. */
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -83,31 +84,25 @@ export function requireAuth(...allowedKinds: TokenKind[]): preHandlerAsyncHookHa
       // retrieve their records (orders, invoices, statements) after the store
       // is shut down. Any mutating verb is rejected here, centrally, so no
       // individual controller needs its own terminated-check.
-      const row = await db.query.retailerAccounts.findFirst({
-        where: eq(retailerAccounts.id, payload.sub),
-        columns: { status: true, suspendReason: true },
-      });
-      if (!row) {
+      const principal = await resolvePrincipal(payload.sub);
+      if (!principal) {
         throw AppError.unauthorized('Account not found');
       }
-      if (row.suspendReason === 'account_deleted_by_user') {
+      if (principal.suspendReason === 'account_deleted_by_user') {
         throw AppError.unauthorized('This account has been deleted');
       }
       // `status` is the single source of truth — 'terminated' is the only locked state
       // ('closed' keeps full access so the owner can file a reopen request).
-      const locked = row.status === 'terminated';
-      // Guest workspace (try-before-signup): deny by default, only the draft-building
-      // surface is reachable. Going live is refused separately in assertCanPublish.
-      if (row.status === 'guest') {
-        if (!isGuestAllowed(req.method, req.url)) {
-          throw new AppError(
-            403,
-            ErrorCode.GuestSignupRequired,
-            'Create an account to use this feature.',
-          );
-        }
-        req.guest = await resolveGuestPrincipal(payload.sub);
+      const locked = principal.status === 'terminated';
+      // Tier gate (guest < unverified < verified), deny by default: a route needs a verified
+      // store unless shared/allowance/route-policy.ts opens it to a lower tier. Admin
+      // impersonation is the admin acting, not the retailer, so it is not tier-gated.
+      if (!payload.impersonator && !atLeast(principal.tier, minTierFor(req.method, req.url))) {
+        throw principal.tier === 'guest'
+          ? new AppError(403, ErrorCode.SignupRequired, 'Create an account to use this feature.')
+          : new AppError(403, ErrorCode.VerificationRequired, 'Get your store verified to use this feature.');
       }
+      req.principal = principal;
       // A terminated/locked retailer may still POST to their appeal thread — that's
       // their only in-band channel to contest the action. Everything else stays read-only.
       const path = req.url.split('?')[0] ?? '';

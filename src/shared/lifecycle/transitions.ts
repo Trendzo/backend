@@ -25,7 +25,7 @@
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 
 export type StoreStatus = 'onboarding' | 'active' | 'paused' | 'suspended' | 'terminated';
-export type AccountStatus = 'pending_approval' | 'active' | 'terminated' | 'closed';
+export type AccountStatus = 'active' | 'terminated' | 'closed';
 
 export type StoreAction =
   | 'activate' //  onboarding → active               (go-live)
@@ -37,7 +37,7 @@ export type StoreAction =
   | 'reinstate'; // terminated|suspended → active
 
 export type AccountAction =
-  | 'terminate' // pending_approval|active|closed → terminated
+  | 'terminate' // active|closed → terminated
   | 'reinstate' // terminated → active
   | 'close' //     active → closed                   (owner-requested, reversible)
   | 'reopen'; //   closed → active
@@ -53,7 +53,7 @@ const STORE_SOURCES: Record<StoreAction, readonly StoreStatus[]> = {
 };
 
 const ACCOUNT_SOURCES: Record<AccountAction, readonly AccountStatus[]> = {
-  terminate: ['pending_approval', 'active', 'closed'],
+  terminate: ['active', 'closed'],
   reinstate: ['terminated'],
   close: ['active'],
   reopen: ['closed'],
@@ -96,7 +96,16 @@ const CLEAR_PAUSE = {
   pauseUntil: null as Date | null,
 };
 
-export type SuspendOpts = { reason?: string | null; actorId?: string | null };
+export type SuspendOpts = {
+  reason?: string | null;
+  actorId?: string | null;
+  /**
+   * Is the store's KYC approved (`verified_at` set)? Lifting a suspension or termination
+   * only returns a store to `active` if it is; an unverified one goes back to `onboarding`,
+   * so no lifecycle path can make an unverified store sell. Unset = not verified (fail closed).
+   */
+  verified?: boolean;
+};
 export type PauseOpts = {
   reason?: string | null;
   visibility?: 'visible' | 'hidden';
@@ -116,7 +125,8 @@ export function storeTransition(
   if (!STORE_SOURCES[action].includes(current as StoreStatus)) {
     illegal('store', action, current);
   }
-  const status = STORE_TARGETS[action];
+  const status =
+    (action === 'unsuspend' || action === 'reinstate') && !opts.verified ? 'onboarding' : STORE_TARGETS[action];
   switch (action) {
     case 'pause':
       return {

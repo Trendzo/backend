@@ -3,12 +3,9 @@ import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
   bankAccounts,
-  kycDocuments,
-  kycReverifications,
   notificationPreferences,
   notifications,
   retailerAccounts,
-  retailerApplications,
   retailerStores,
   storeHolidayClosures,
   storePickupSlots,
@@ -16,7 +13,6 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { recordAudit } from '@/shared/audit.js';
-import { assertCycleAcceptsUploads, upsertKycDocument } from '@/shared/kyc/upload.js';
 import { storeTransition } from '@/shared/lifecycle/transitions.js';
 import { isAcceptingOrders, nextStoreOpenAt } from '@/shared/store/order-acceptance.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
@@ -30,7 +26,6 @@ import type {
   PickupSlotPatchBody,
   StoreHoursBody,
   StorePauseBody,
-  UploadDocBody,
 } from './store-ops.validators.js';
 
 type Auth = AccessTokenPayload;
@@ -112,66 +107,6 @@ export async function getBank(input: { auth: Auth }) {
     pennyDropStatus: bank.verifiedAt ? 'matched' : 'not_attempted',
     pennyDropAt: bank.verifiedAt ? bank.verifiedAt.toISOString() : null,
   });
-}
-
-export async function getDocuments(input: { auth: Auth }) {
-  const store = await loadStore(input.auth.sub);
-  const rev = await db.query.kycReverifications.findFirst({
-    where: eq(kycReverifications.storeId, store.id),
-    orderBy: desc(kycReverifications.dueAt),
-    with: { documents: true },
-  });
-  if (rev) {
-    return ok(
-      rev.documents.map((d) => ({
-        id: d.id,
-        kind: d.kind,
-        label: d.kind.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()),
-        status: d.status,
-        uploadedAt: d.uploadedAt ? d.uploadedAt.toISOString() : null,
-        fileUrl: d.url ?? null,
-      })),
-    );
-  }
-  // Fall back to original application documents
-  const application = await db.query.retailerApplications.findFirst({
-    where: eq(retailerApplications.provisionedRetailerAccountId, input.auth.sub),
-    with: { documents: true },
-  });
-  if (!application) return ok([]);
-  return ok(
-    application.documents.map((d) => ({
-      id: d.id,
-      kind: d.kind,
-      label: d.kind.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()),
-      status: 'verified' as const,
-      uploadedAt: d.uploadedAt ? d.uploadedAt.toISOString() : null,
-      fileUrl: d.url,
-    })),
-  );
-}
-
-export async function uploadDocument(input: {
-  auth: Auth;
-  id: string;
-  body: z.infer<typeof UploadDocBody>;
-}) {
-  const store = await loadStore(input.auth.sub);
-  const rev = await db.query.kycReverifications.findFirst({
-    where: eq(kycReverifications.storeId, store.id),
-    orderBy: desc(kycReverifications.dueAt),
-    with: { documents: { where: eq(kycDocuments.id, input.id) } },
-  });
-  if (!rev || rev.documents.length === 0) {
-    throw new AppError(404, ErrorCode.NotFound, 'Document not found');
-  }
-  // This path had NO cycle-status guard: a retailer could overwrite a document on an
-  // approved/submitted cycle and silently flip a `verified` doc back to pending_review.
-  // Same guard as /retailer/kyc/:id/documents — sourced from one place so it can't drift.
-  assertCycleAcceptsUploads(rev.status);
-  const doc = rev.documents[0]!;
-  const updated = await upsertKycDocument(db, rev.id, doc.kind, input.body.url);
-  return ok(updated);
 }
 
 export async function listHolidayClosures(input: { auth: Auth }) {

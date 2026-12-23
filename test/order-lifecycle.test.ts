@@ -220,6 +220,7 @@ beforeAll(async () => {
   storeId = newId(IdPrefix.Store);
   const retailerId = newId(IdPrefix.Retailer);
   await db.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId,
     legalEntityId: `LE_${storeId}`,
     legalName: 'Lifecycle Test Store',
@@ -238,7 +239,6 @@ beforeAll(async () => {
     passwordHash: 'x'.repeat(20),
     legalName: 'Owner',
     phone: '+919000000001',
-    gstin: '27AAFCK1234M1Z5',
     subRole: 'owner',
     status: 'active',
   });
@@ -1459,6 +1459,7 @@ describe('group checkout — one cart, N stores, one group', () => {
   it('setup: a second store with its own catalog', async () => {
     store2Id = newId(IdPrefix.Store);
     await db.insert(retailerStores).values({
+      verifiedAt: new Date(),
       id: store2Id,
       legalEntityId: `LE_${store2Id}`,
       legalName: 'Second Test Store',

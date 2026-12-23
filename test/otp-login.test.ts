@@ -104,6 +104,7 @@ describe('retailer', () => {
     const storeId = newId(IdPrefix.Store);
     const retailerId = newId(IdPrefix.Retailer);
     await db.insert(retailerStores).values({
+      verifiedAt: new Date(),
       id: storeId,
       legalEntityId: retailerId,
       legalName: 'OTP Login Store',
@@ -122,7 +123,6 @@ describe('retailer', () => {
       passwordHash: 'x'.repeat(20),
       legalName: 'Owner',
       phone,
-      gstin: '27AAFCK1234M1Z5',
       subRole: 'owner',
       status: 'active',
     });

@@ -21,9 +21,12 @@ export type SubRole = 'owner' | 'manager' | 'staff' | 'delivery_agent';
 
 export const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
 
-export async function makeStore(opts: { posBillingEnabled?: boolean } = {}): Promise<string> {
+/** `verified: false` makes a signed-up-but-unverified store (onboarding, no KYC approval yet). */
+export async function makeStore(opts: { posBillingEnabled?: boolean; verified?: boolean } = {}): Promise<string> {
   const storeId = newId(IdPrefix.Store);
+  const verified = opts.verified ?? true;
   await db.insert(retailerStores).values({
+    verifiedAt: verified ? new Date() : null,
     id: storeId,
     legalEntityId: `LE_${storeId}`,
     legalName: 'Fixture Store',
@@ -32,7 +35,7 @@ export async function makeStore(opts: { posBillingEnabled?: boolean } = {}): Pro
     stateCode: 'MH',
     lat: 19.06,
     lng: 72.83,
-    status: 'active',
+    status: verified ? 'active' : 'onboarding',
     platformFeeBp: 200,
     posBillingEnabled: opts.posBillingEnabled ?? false,
   });
@@ -42,7 +45,7 @@ export async function makeStore(opts: { posBillingEnabled?: boolean } = {}): Pro
 export async function makeAccount(
   storeId: string,
   subRole: SubRole = 'owner',
-  status: 'active' | 'terminated' | 'closed' | 'pending_approval' = 'active',
+  status: 'active' | 'terminated' | 'closed' | 'guest' = 'active',
 ): Promise<{ id: string; token: string }> {
   const id = newId(IdPrefix.Retailer);
   await db.insert(retailerAccounts).values({
@@ -52,7 +55,6 @@ export async function makeAccount(
     passwordHash: 'x'.repeat(20),
     legalName: `${subRole} ${id.slice(-4)}`,
     phone: subRole === 'owner' ? `+9190${Math.floor(10000000 + Math.random() * 89999999)}` : '',
-    gstin: '27AAFCK1234M1Z5',
     subRole,
     status,
   });

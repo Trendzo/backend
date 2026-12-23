@@ -58,8 +58,7 @@ import retailerReturnsRoutes from '@/modules/retailer/returns/returns.routes.js'
 import authPhase1Routes from '@/modules/auth/access/access.routes.js';
 import adminPhase1Routes from '@/modules/admin/access/access.routes.js';
 import retailerPhase1Routes from '@/modules/retailer/access/access.routes.js';
-import adminOnboardingRoutes from '@/modules/admin/onboarding/onboarding.routes.js';
-import retailerOnboardingRoutes from '@/modules/retailer/onboarding/onboarding.routes.js';
+import retailerVerificationRoutes from '@/modules/retailer/verification/verification.routes.js';
 import adminComplianceRoutes from '@/modules/admin/compliance/compliance.routes.js';
 import retailerComplianceRoutes from '@/modules/retailer/compliance/compliance.routes.js';
 import retailerStoreOpsRoutes from '@/modules/retailer/store-ops/store-ops.routes.js';
@@ -323,9 +322,8 @@ export function buildApp() {
       await api.register(authPhase1Routes, { prefix: '/auth' });
       await api.register(adminPhase1Routes, { prefix: '/admin' });
       await api.register(retailerPhase1Routes, { prefix: '/retailer' });
-      // §2 Retailer Onboarding
-      await api.register(adminOnboardingRoutes, { prefix: '/admin' });
-      await api.register(retailerOnboardingRoutes, { prefix: '' });
+      // §2 Retailer verification (KYC): the admin side lives in admin/compliance.
+      await api.register(retailerVerificationRoutes, { prefix: '/retailer/verification' });
       // Public read-only legal content (latest published T&C / privacy) — no auth.
       await api.register(publicLegalApiRoutes, { prefix: '/legal' });
       // Website Contact / Store-partner forms: public submit, admin queue.
