@@ -7,6 +7,7 @@ import { buildApp } from '@/app.js';
 import { db, pool } from '@/db/client.js';
 import { exportRuns, invoiceLines, invoices, productListings, retailerStores, variants } from '@/db/schema/index.js';
 import { memoryObjects } from '@/shared/storage/drivers/memory.driver.js';
+import { newId } from '@/shared/ids.js';
 import { bearer, makeAccount, makeStore } from './helpers/retailer-fixtures.js';
 import { validGstin } from './helpers/pos-kit.js';
 import { auth, createMoneyWorld, data, driveToDelivered, placeOrder, retireOutboxBacklog } from './helpers/money-kit.js';
@@ -107,5 +108,26 @@ describe('the retailer export pack', () => {
     const res = await app.inject({ method: 'POST', url, headers: auth(world.adminToken), payload: { period: '2031-04' } });
     expect(res.statusCode, res.body).toBe(200);
     expect(data(await app.inject({ method: 'GET', url, headers: auth(world.adminToken) })).length).toBeGreaterThan(0);
+  });
+});
+
+describe('a business buyer in the app', () => {
+  it('gets a B2B invoice from the group checkout the app uses, and it files as B2B', async () => {
+    const world = await createMoneyWorld(app);
+    await giveHsn(world.variantId);
+    const buyerGstin = validGstin('27');
+    const res = await app.inject({
+      method: 'POST', url: '/api/v1/consumer/checkout/group', headers: auth(world.consumerToken),
+      payload: { items: [{ variantId: world.variantId, qty: 1 }], deliveryMethod: 'standard', paymentMethod: 'cod', addressId: world.addressId, buyerGstin, idempotencyKey: newId('idem') },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const orderId = (data(res) as { orders: { orderId: string }[] }).orders[0]!.orderId;
+    await driveToDelivered(world, orderId);
+    const [invoice] = await db.select().from(invoices).where(eq(invoices.orderId, orderId));
+    expect(invoice!.consumerGstinSnap).toBe(buyerGstin);
+    const run = data(await generate(world.retailerToken, month())) as { id: string };
+    const [row] = await db.select().from(exportRuns).where(eq(exportRuns.id, run.id));
+    const json = JSON.parse(memoryObjects.get(row!.files[0]!.key)!.body.toString('utf8'));
+    expect(json.b2b[0].ctin).toBe(buyerGstin);
   });
 });
