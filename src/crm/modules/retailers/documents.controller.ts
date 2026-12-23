@@ -8,6 +8,7 @@ import {
   assertCanSeeRetailer,
   CrmIdPrefix,
   crmId,
+  forkLead,
   getRetailerOr404,
   logActivity,
   nowIso,
@@ -45,9 +46,17 @@ export async function uploadDocument(input: {
   id: string;
   req: FastifyRequest;
 }) {
-  const { actor, id, req } = input;
-  const retailer = await getRetailerOr404(id);
+  const { actor, req } = input;
+  let retailer = await getRetailerOr404(input.id);
   await assertCanSeeRetailer(actor, retailer);
+  if (retailer.pool) {
+    // Documents belong to a rep's own record, never to the shared row.
+    if (actor.kind !== 'sales') {
+      throw new AppError(400, ErrorCode.ValidationError, 'Assign this shared lead to a salesperson first');
+    }
+    retailer = await forkLead(retailer, actor.id, actor);
+  }
+  const id = retailer._id;
 
   const file = await req.file();
   if (!file) {

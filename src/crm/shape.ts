@@ -4,6 +4,7 @@ import type {
   CrmDocument,
   CrmFollowup,
   CrmNote,
+  CrmPhone,
   CrmRetailer,
   CrmUser,
   CrmVisit,
@@ -19,6 +20,33 @@ import type {
  *
  * These DTOs are the CRM module's public contract; nothing outside it depends on them.
  */
+
+/** Map / research fields shared by the list and detail DTOs. */
+export function shapeMapFields(r: CrmRetailer) {
+  return {
+    lat: r.lat ?? null,
+    lng: r.lng ?? null,
+    location_basis: r.locationBasis ?? null,
+    instagram: r.instagram ?? null,
+    maps_url: r.mapsUrl ?? null,
+    google_address: r.googleAddress ?? null,
+    rating: r.rating ?? null,
+    followers: r.followers ?? null,
+    posts: r.posts ?? null,
+    for_who: r.forWho ?? null,
+    group: r.group ?? null,
+    segment: r.segment ?? null,
+    what_sells: r.whatSells ?? null,
+    posting_status: r.postingStatus ?? null,
+    source: r.source ?? null,
+    pool: r.pool === true,
+    phones: (r.phones ?? []).map(shapePhone),
+  };
+}
+
+export function shapePhone(p: CrmPhone) {
+  return { number: p.number, label: p.label, source: p.source, at: p.at };
+}
 
 export type RetailerListDto = {
   id: string;
@@ -38,7 +66,9 @@ export type RetailerListDto = {
   last_visit: string | null;
   next_fu_date: string | null;
   next_fu_time: string | null;
-};
+  last_outcome: string | null;
+  visit_open: boolean;
+} & ReturnType<typeof shapeMapFields>;
 
 export function shapeRetailerListItem(
   r: CrmRetailer,
@@ -47,6 +77,8 @@ export function shapeRetailerListItem(
     execName: string | null;
     lastVisit: string | null;
     nextFollowup: { date: string; time: string | null } | null;
+    lastOutcome?: string | null;
+    visitOpen?: boolean;
   },
 ): RetailerListDto {
   return {
@@ -67,6 +99,9 @@ export function shapeRetailerListItem(
     last_visit: extra.lastVisit,
     next_fu_date: extra.nextFollowup?.date ?? null,
     next_fu_time: extra.nextFollowup?.time ?? null,
+    last_outcome: extra.lastOutcome ?? null,
+    visit_open: extra.visitOpen ?? false,
+    ...shapeMapFields(r),
   };
 }
 
@@ -95,6 +130,7 @@ export function shapeRetailerDetail(
     updated_at: r.updatedAt,
     category: extra.category,
     exec_name: extra.execName,
+    ...shapeMapFields(r),
   };
 }
 

@@ -58,6 +58,18 @@ export type CrmCategory = {
   createdAt: string;
 };
 
+/** A phone number collected for a lead — from a listing, in person, or on a later call. */
+export type CrmPhone = {
+  number: string;
+  /** Free label: contact person, "Owner", "Counter", "Google listing"... */
+  label: string | null;
+  source: 'google' | 'visit' | 'call' | 'manual';
+  at: string;
+};
+
+/** How trustworthy `lat`/`lng` are. Only `exact` is a surveyed point; the rest are centroids. */
+export type CrmLocationBasis = 'exact' | 'address' | 'area' | 'name';
+
 /**
  * A CRM lead. NOT the platform's onboarded retailer — no link, no shared id, no sync.
  * `status` is derived (never hand-set) from checklist progress + pending follow-ups.
@@ -81,6 +93,35 @@ export type CrmRetailer = {
   createdBy: string | null;
   createdAt: string;
   updatedAt: string;
+  // ── Map / research fields. All optional: leads created before the map shipped lack them,
+  //    and a hand-typed lead has no coordinates until someone pins it.
+  lat?: number | null;
+  lng?: number | null;
+  locationBasis?: CrmLocationBasis | null;
+  /** Instagram handle without the leading @. */
+  instagram?: string | null;
+  /** Google Maps link — a `?cid=` link is the exact listing, a search link is a guess. */
+  mapsUrl?: string | null;
+  googleAddress?: string | null;
+  rating?: number | null;
+  followers?: number | null;
+  posts?: number | null;
+  /** Who the store sells to: Women / Men / Kids / Men & women / Not stated... */
+  forWho?: string | null;
+  /** Source tab the lead came from (Sarees, Women, Men, Men & women, Kids, Gender unclear). */
+  group?: string | null;
+  segment?: string | null;
+  whatSells?: string | null;
+  postingStatus?: string | null;
+  source?: 'sheet' | 'manual' | null;
+  phones?: CrmPhone[];
+  /**
+   * Shared pool lead: visible to every sales user, owned by nobody (`assignedTo` null). Nobody works
+   * the pool row itself. The first time a rep logs anything on it they get their own private copy
+   * (`sharedFrom` = the pool row), so visits, status, numbers and notes never mix between reps.
+   */
+  pool?: boolean;
+  sharedFrom?: string | null;
 };
 
 export type CrmAssignment = {

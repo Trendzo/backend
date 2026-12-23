@@ -9,11 +9,12 @@ import {
   assertCanSeeRetailer,
   CrmIdPrefix,
   crmId,
+  forkLead,
   getRetailerOr404,
+  leadVisibilityClause,
   logActivity,
   nowIso,
   recalcStatus,
-  scopeFilter,
   userNames,
   visibleUserIds,
   type CrmActor,
@@ -75,9 +76,8 @@ export async function listRetailers(input: {
 }) {
   const { actor, query } = input;
   const retailers = await crm.retailers();
-  const visible = await visibleUserIds(actor);
-
-  const filter: Filter<CrmRetailer> = { ...scopeFilter(visible, 'assignedTo') };
+  // Visibility is an $and clause because the text search below owns the top-level $or.
+  const filter: Filter<CrmRetailer> = { $and: [await leadVisibilityClause(actor)] };
   if (query.status) filter.status = query.status as CrmRetailer['status'];
   if (query.area) filter.area = query.area;
   if (query.city) filter.city = query.city;
@@ -118,7 +118,7 @@ export async function listRetailers(input: {
     .limit(query.limit)
     .toArray();
 
-  const decorated = await decorateRetailers(rows);
+  const decorated = await decorateRetailers(rows, actor);
   return ok({ retailers: decorated, total: decorated.length, limit: query.limit });
 }
 
@@ -126,9 +126,12 @@ export async function listRetailers(input: {
  * Attach the derived columns the list view shows — category name, assignee name, last visit,
  * next pending follow-up — in three batched queries rather than per row.
  */
-async function decorateRetailers(rows: CrmRetailer[]) {
+async function decorateRetailers(rows: CrmRetailer[], actor: CrmActor) {
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r._id);
+  // "Open visit" means MY unclosed check-in. Managers and admins see other people's leads, and
+  // must not have a colleague's check-in reopen on their own map.
+  const me = actor.kind === 'sales' ? actor.id : null;
 
   const [categories, visits, followups] = await Promise.all([
     crm.categories(),
@@ -141,9 +144,37 @@ async function decorateRetailers(rows: CrmRetailer[]) {
       .find({ _id: { $in: [...new Set(rows.map((r) => r.categoryId).filter(Boolean))] as string[] } })
       .toArray(),
     visits
-      .aggregate<{ _id: string; lastVisit: string | null }>([
+      .aggregate<{
+        _id: string;
+        lastVisit: string | null;
+        lastOutcome: string | null;
+        open: number;
+      }>([
         { $match: { retailerId: { $in: ids } } },
-        { $group: { _id: '$retailerId', lastVisit: { $max: '$checkInAt' } } },
+        // Newest first so `$first` on outcome is the latest visit's, while $max/$sum are order-free.
+        { $sort: { createdAt: -1 } },
+        {
+          $group: {
+            _id: '$retailerId',
+            lastVisit: { $max: '$checkInAt' },
+            lastOutcome: { $first: '$outcome' },
+            open: {
+              $max: {
+                $cond: [
+                  {
+                    $and: [
+                      { $ne: ['$checkInAt', null] },
+                      { $eq: ['$checkOutAt', null] },
+                      { $eq: ['$userId', me] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
       ])
       .toArray(),
     followups
@@ -157,6 +188,7 @@ async function decorateRetailers(rows: CrmRetailer[]) {
 
   const catName = new Map(catRows.map((c) => [c._id, c.name]));
   const lastVisit = new Map(lastVisits.map((v) => [v._id, v.lastVisit]));
+  const visitMeta = new Map(lastVisits.map((v) => [v._id, v]));
   // Sorted ascending, so the first entry seen per lead is the soonest one.
   const nextFu = new Map<string, { date: string; time: string | null }>();
   for (const f of nextFollowups) {
@@ -169,6 +201,8 @@ async function decorateRetailers(rows: CrmRetailer[]) {
       execName: r.assignedTo ? (names.get(r.assignedTo) ?? null) : null,
       lastVisit: lastVisit.get(r._id) ?? null,
       nextFollowup: nextFu.get(r._id) ?? null,
+      lastOutcome: visitMeta.get(r._id)?.lastOutcome ?? null,
+      visitOpen: (visitMeta.get(r._id)?.open ?? 0) > 0,
     }),
   );
 }
@@ -198,7 +232,10 @@ export async function createRetailer(input: {
       const visible = await visibleUserIds(actor);
       const names = await userNames(duplicates.map((d) => d.assignedTo));
       const payload = duplicates.slice(0, 5).map((d) => {
-        const mine = visible === null || (d.assignedTo !== null && visible.includes(d.assignedTo));
+        const mine =
+          d.pool === true ||
+          visible === null ||
+          (d.assignedTo !== null && visible.includes(d.assignedTo));
         return {
           id: mine ? d._id : null,
           store_name: d.storeName,
@@ -235,6 +272,12 @@ export async function createRetailer(input: {
     pincode: body.pincode ?? null,
     categoryId: body.category_id ?? null,
     notes: body.notes ?? null,
+    instagram: body.instagram ?? null,
+    lat: body.lat ?? null,
+    lng: body.lng ?? null,
+    locationBasis: body.lat != null && body.lng != null ? 'exact' : null,
+    source: 'manual',
+    phones: [],
     status: 'new',
     notInterested: false,
     notInterestedReason: null,
@@ -430,6 +473,7 @@ const FIELD_MAP = {
   pincode: 'pincode',
   category_id: 'categoryId',
   notes: 'notes',
+  instagram: 'instagram',
 } as const;
 
 export async function updateRetailer(input: {
@@ -437,13 +481,33 @@ export async function updateRetailer(input: {
   id: string;
   body: z.infer<typeof UpdateRetailerBody>;
 }) {
-  const { actor, id, body } = input;
-  const retailer = await getRetailerOr404(id);
+  const { actor, body } = input;
+  let id = input.id;
+  let retailer = await getRetailerOr404(id);
   await assertCanSeeRetailer(actor, retailer);
+
+  // Editing a shared pool lead: a location pin is a fact about the store, so it is written to the
+  // shared row. Anything else is that rep's own record, so they get their copy first.
+  const pinOnly = Object.keys(body).every((k) => k === 'lat' || k === 'lng');
+  if (retailer.pool && actor.kind === 'sales' && !pinOnly) {
+    retailer = await forkLead(retailer, actor.id, actor);
+    id = retailer._id;
+  }
 
   const set: Record<string, unknown> = {};
   for (const [wire, field] of Object.entries(FIELD_MAP)) {
     if (wire in body) set[field] = (body as Record<string, unknown>)[wire] ?? null;
+  }
+  // Pinning: a hand-set point is a surveyed one, so it outranks any geocoded centroid.
+  if ('lat' in body || 'lng' in body) {
+    const lat = body.lat ?? null;
+    const lng = body.lng ?? null;
+    if ((lat === null) !== (lng === null)) {
+      throw new AppError(400, ErrorCode.ValidationError, 'Send both lat and lng, or neither');
+    }
+    set.lat = lat;
+    set.lng = lng;
+    set.locationBasis = lat === null ? null : 'exact';
   }
   if (Object.keys(set).length === 0) {
     throw new AppError(400, ErrorCode.ValidationError, 'Nothing to update');
@@ -452,6 +516,17 @@ export async function updateRetailer(input: {
 
   const retailers = await crm.retailers();
   await retailers.updateOne({ _id: id }, { $set: set });
+  if ('lat' in set) {
+    const lat = body.lat ?? null;
+    const lng = body.lng ?? null;
+    const pin = { lat, lng, locationBasis: lat === null ? null : ('exact' as const) };
+    // A pin set on a copy improves the shared row for the next rep; a pin set on the shared row
+    // reaches this rep's own copy.
+    if (retailer.sharedFrom) await retailers.updateOne({ _id: retailer.sharedFrom }, { $set: pin });
+    if (retailer.pool && actor.kind === 'sales') {
+      await retailers.updateMany({ sharedFrom: retailer._id, assignedTo: actor.id }, { $set: pin });
+    }
+  }
   await logActivity({
     retailerId: id,
     actor,
@@ -461,5 +536,5 @@ export async function updateRetailer(input: {
   // Category/name edits can't move the pipeline, but recalc is cheap and keeps the
   // invariant "status is always the derived value" unconditionally true.
   const status = await recalcStatus(id, actor);
-  return ok({ ok: true, status });
+  return ok({ ok: true, status, id });
 }
