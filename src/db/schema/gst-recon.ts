@@ -31,6 +31,24 @@ export const gstr2bImports = pgTable(
   }),
 );
 
+/** A month whose 3B has been filed: what it took, so later months take only what is left. */
+export const itcFiledMonths = pgTable(
+  'itc_filed_months',
+  {
+    storeId: text('store_id')
+      .notNull()
+      .references(() => retailerStores.id),
+    period: text('period').notNull(),
+    claims: jsonb('claims').$type<Record<string, Record<string, number>>>().notNull(),
+    worksheet: jsonb('worksheet').$type<Record<string, unknown>>().notNull(),
+    filedBy: text('filed_by').notNull(),
+    filedAt: timestamp('filed_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.storeId, t.period] }),
+  }),
+);
+
 /** Keyed by what the document is, not by the upload it arrived in, so a re-upload keeps every decision. */
 export const itcDecisions = pgTable(
   'itc_decisions',

@@ -57,7 +57,7 @@ describe('the retailer export pack', () => {
 
     const book = new ExcelJS.Workbook();
     await book.xlsx.load(memoryObjects.get(row!.files[1]!.key)!.body as unknown as ArrayBuffer);
-    expect(book.worksheets.map((s) => s.name)).toEqual(['Sales', 'Credit notes', 'B2B', 'B2CL', 'B2CS', 'CDNR', 'CDNUR', 'HSN B2B', 'HSN B2C', 'Documents', 'Marketplace', 'Purchases', 'Purchase returns', 'Expenses', 'Outstanding']);
+    expect(book.worksheets.map((s) => s.name)).toEqual(['Sales', 'Credit notes', 'B2B', 'B2CL', 'B2CS', 'CDNR', 'CDNUR', 'HSN B2B', 'HSN B2C', 'Documents', 'Marketplace', 'Purchases', 'Purchase returns', 'ClosetX commission', 'Expenses', 'Outstanding']);
     expect(String(book.getWorksheet('Sales')!.getRow(1).getCell(1).value)).toContain('prepared for review');
     expect(book.getWorksheet('Sales')!.rowCount).toBe(3);
 

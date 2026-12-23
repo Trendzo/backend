@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs';
 import { describe, expect, it } from 'vitest';
 import { paiseOf, parseGstr2bJson, parseGstr2bXlsx } from '@/shared/gst-portal/gstr2b.js';
+import { claimOf, claimsFor } from './worksheet.js';
 import { lineKey, reconcile, type BookDoc, type PortalLine } from './match.js';
 
 const GSTIN = '29AABCU9603R1ZX';
@@ -38,12 +39,12 @@ describe('reading a GSTR-2B', () => {
     const ws = wb.addWorksheet('B2B');
     ws.addRow(['Goods and Services Tax']);
     ws.addRow(['GSTIN of supplier', 'Trade/Legal name', 'Invoice details', '', 'Taxable Value (₹)', 'Tax Amount']);
-    ws.addRow(['', '', 'Invoice number', 'Invoice Date', '', 'Integrated Tax(₹)', 'Central Tax(₹)', 'State/UT Tax(₹)', 'Cess(₹)']);
-    ws.addRow([GSTIN, 'Mill', 'A-1', '10-04-2026', 600, 30, 0, 0, 0]);
-    ws.addRow([GSTIN, 'Mill', 'A-1', '10-04-2026', 400, 20, 0, 0, 0]);
+    ws.addRow(['', '', 'Invoice number', 'Invoice Date', '', 'Integrated Tax(₹)', 'Central Tax(₹)', 'State/UT Tax(₹)', 'Cess(₹)', 'ITC Availability']);
+    ws.addRow([GSTIN, 'Mill', 'A-1', '10-04-2026', 600, 30.150000000000002, 0, 0, 0, 'Yes']);
+    ws.addRow([GSTIN, 'Mill', 'A-1', '10-04-2026', 400, 20, 0, 0, 0, 'Yes']);
     const file = await parseGstr2bXlsx(Buffer.from(await wb.xlsx.writeBuffer()));
     expect(file.lines).toHaveLength(1);
-    expect(file.lines[0]).toMatchObject({ docNoNorm: 'A1', taxablePaise: 1000_00, igstPaise: 50_00 });
+    expect(file.lines[0]).toMatchObject({ docNoNorm: 'A1', taxablePaise: 1000_00, igstPaise: 50_15 });
   });
 });
 
@@ -73,6 +74,32 @@ describe('matching', () => {
     const linked = reconcile(lines, docs, [{ lineKey: lines[0]!.key, linkKind: 'purchase_bill', linkId: 'INV-10O', claim: null, note: null }]);
     expect(linked).toHaveLength(1);
     expect(linked[0]!.bucket).toBe('matched');
+  });
+
+  it('takes a supplier credit note back in full unless decided otherwise', () => {
+    const lines = portal({ cdnr: [{ ctin: GSTIN, nt: [{ ntnum: 'CN1', typ: 'C', dt: '10-04-2026', itcavl: 'Y', items: [{ txval: 100, igst: 5 }] }] }] });
+    const [unentered] = reconcile(lines, [], []);
+    expect(claimOf(unentered!).claimed.igstPaise).toBe(5_00);
+    const smaller = book('CN1', { creditNote: true, taxablePaise: 100_00, igstPaise: 3_00, claimable: { ...AMOUNTS, taxablePaise: 100_00, igstPaise: 3_00 } });
+    expect(claimOf(reconcile(lines, [smaller], [])[0]!).claimed.igstPaise).toBe(5_00);
+  });
+
+  it('takes late credit in the month being prepared, once, and an amendment as its difference', () => {
+    const lines = portal(b2b(inv('A1')));
+    // April is filed with nothing entered: nothing was claimed.
+    const april = claimsFor('2026-04', reconcile(lines, [], []), []);
+    expect(april).toEqual({});
+    // The bill is entered later: May takes it, June does not take it again.
+    const entered = reconcile(lines, [book('A1')], []);
+    const may = claimsFor('2026-05', entered, [april]);
+    expect(may[lines[0]!.key]!.igstPaise).toBe(50_00);
+    expect(claimsFor('2026-06', entered, [april, may])).toEqual({});
+    // The supplier amends it down after it was claimed: only the difference comes back.
+    const amended = portal({ b2ba: [{ ctin: GSTIN, inv: [inv('A-1x', { oinum: 'A1', items: [{ txval: 900, igst: 45 }] })] }] }, '2026-06');
+    const june = claimsFor('2026-06', reconcile([...lines, ...amended], [book('A1x', { claimable: { ...AMOUNTS, igstPaise: 45_00, taxablePaise: 900_00 }, igstPaise: 45_00, taxablePaise: 900_00 })], []), [april, may]);
+    expect(june[amended[0]!.key]!.igstPaise).toBe(-5_00);
+    // Past 30 November after the year nothing more can be claimed.
+    expect(claimsFor('2027-11', entered, [])).toEqual({});
   });
 
   it('lets an amendment replace the original, even from an earlier period, keeping the decision', () => {

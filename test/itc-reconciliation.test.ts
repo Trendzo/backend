@@ -90,6 +90,13 @@ describe('GSTR-2B reconciliation', () => {
     expect(view.imports).toHaveLength(1);
   });
 
+  it('files months in order and will not replace a filed statement', async () => {
+    const lastMonth = new Date(Date.UTC(Number(period.slice(0, 4)), Number(period.slice(5)) - 2, 15)).toISOString().slice(0, 7);
+    // The only statement is this month's, and a month that is not over cannot be filed.
+    expect((await call('PUT', '/itc/filed', { period, filed: true })).status).toBe(422);
+    expect((await call('PUT', '/itc/filed', { period: lastMonth, filed: true })).status).toBe(409);
+  });
+
   it('links a document to one line only', async () => {
     const view = await ok('GET', `/itc?period=${period}`);
     const [a, b] = view.rows.filter((r: { line: unknown }) => r.line);

@@ -1,8 +1,8 @@
 /** Imports, the reconciliation of one month, and the retailer's decisions. */
 import { createHash } from 'node:crypto';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '@/db/client.js';
-import { gstr2bImports, itcDecisions } from '@/db/schema/index.js';
+import { gstr2bImports, itcDecisions, itcFiledMonths } from '@/db/schema/index.js';
 import { recordAudit, type AuditParams } from '@/shared/audit.js';
 import { violatesConstraint } from '@/shared/db/errors.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -16,7 +16,7 @@ import { isStorageConfigured, uploadObject } from '@/shared/storage/index.js';
 import { istDate, istMonthRange } from '@/shared/time/ist.js';
 import { loadBookDocs } from './books.js';
 import { lineKey, reconcile, type Claim, type BookKind, type PortalLine, type ReconRow } from './match.js';
-import { addHeads, buildWorksheet, claimOf, zeroHeads } from './worksheet.js';
+import { addHeads, buildWorksheet, claimOf, claimsFor, lastClaimPeriod, zeroHeads, type Claims } from './worksheet.js';
 
 /** A composition dealer claims no input credit, so there is nothing to reconcile it for. */
 async function creditStore(storeId: string) {
@@ -35,11 +35,16 @@ export async function importGstr2b(input: {
   source: 'json' | 'xlsx';
   /** Needed when the file does not say its month. */
   period: string | undefined;
+  /** The retailer says a file that names no GSTIN is this store's. */
+  confirmedOwn: boolean;
 }) {
   const store = await creditStore(input.storeId);
   const parsed = input.source === 'json' ? parseGstr2bJson(input.file.toString('utf8')) : await parseGstr2bXlsx(input.file);
   if (parsed.gstin && parsed.gstin !== store.gstin.toUpperCase()) {
     throw AppError.validation(`This statement is for GSTIN ${parsed.gstin}, not the store's`);
+  }
+  if (!parsed.gstin && !input.confirmedOwn) {
+    throw AppError.validation(`The file does not say whose it is: confirm that it is the statement of ${store.gstin}`);
   }
   if (parsed.period && input.period && parsed.period !== input.period) {
     throw AppError.validation(`This statement is for ${parsed.period}, not ${input.period}`);
@@ -47,6 +52,10 @@ export async function importGstr2b(input: {
   const period = parsed.period ?? input.period;
   if (!period) throw AppError.validation('Choose the month this statement is for');
   if (period > istDate(new Date()).slice(0, 7)) throw AppError.validation('That month has not happened yet');
+
+  if (await filedMonth(input.storeId, period)) {
+    throw new AppError(409, ErrorCode.InvalidState, `${period} is marked as filed, so its statement cannot be replaced`);
+  }
 
   const sha256 = createHash('sha256').update(input.file).digest('hex');
   const current = () =>
@@ -91,6 +100,14 @@ async function current(storeId: string) {
   const lines: PortalLine[] = imports.flatMap((i) => i.lines.map((l) => ({ ...l, period: i.period, key: lineKey(l) })));
   return { imports, lines };
 }
+
+const filedMonth = (storeId: string, period: string) =>
+  db.query.itcFiledMonths.findFirst({ where: and(eq(itcFiledMonths.storeId, storeId), eq(itcFiledMonths.period, period)) });
+
+const filedMonths = (storeId: string) =>
+  db.query.itcFiledMonths.findMany({ where: eq(itcFiledMonths.storeId, storeId), orderBy: asc(itcFiledMonths.period) });
+
+const nextPeriod = (period: string) => istDate(istMonthRange(period).end).slice(0, 7);
 
 /** The last day to claim credit for a document of a financial year (section 16(4)): 30 November after it. */
 export const claimBy = (fiscalYear: string) => `${Number(fiscalYear.slice(0, 4)) + 1}-11-30`;
@@ -144,7 +161,8 @@ export async function reconciliation(storeId: string, period: string) {
   const carried = all.rows.filter((r) => {
     if (r.line) {
       const part = claimOf(r);
-      return r.line.period < period && Object.values(addHeads(addHeads(zeroHeads(), part.pending), part.deferred)).some((v) => v !== 0);
+      if (r.line.period >= period || period > lastClaimPeriod(r.line.fiscalYear)) return false;
+      return Object.values(addHeads(addHeads(zeroHeads(), part.pending), part.deferred)).some((v) => v !== 0);
     }
     return r.doc!.docDate < from && claimBy(r.doc!.fiscalYear) >= from;
   });
@@ -157,6 +175,17 @@ export async function reconciliation(storeId: string, period: string) {
     else addHeads(outward, { ...f, cessPaise: 0 });
   }
   const [tcs, tds] = await Promise.all([tcsByGstin(period), tdsDeductions({ start, end, storeId })]);
+  const filed = await filedMonths(storeId);
+  const thisMonth = filed.find((f) => f.period === period);
+  const earlier = filed.filter((f) => f.period < period).map((f) => f.claims as unknown as Claims);
+  const claims = thisMonth ? (thisMonth.claims as unknown as Claims) : claimsFor(period, all.rows, earlier);
+  const worksheet = thisMonth
+    ? (thisMonth.worksheet as unknown as ReturnType<typeof buildWorksheet>)
+    : buildWorksheet({ outward, nilRatedPaise, reverseCharge: await reverseCharge(storeId, from, to), rows: month, claims });
+  // Months are filed one after another, from the first one a statement was uploaded for.
+  const first = [...all.imports.map((i) => i.period), ...filed.map((f) => f.period)].sort()[0];
+  const last = filed.at(-1)?.period;
+  const due = last ? nextPeriod(last) : first;
   const withClaimBy = (r: ReconRow) => ({ ...r, claimBy: claimBy((r.line ?? r.doc!).fiscalYear) });
   return {
     period,
@@ -165,7 +194,11 @@ export async function reconciliation(storeId: string, period: string) {
       .map((i) => ({ id: i.id, source: i.source, createdAt: i.createdAt.toISOString(), documents: i.lines.length, skipped: i.skipped })),
     rows: month.map(withClaimBy),
     carried: carried.map(withClaimBy),
-    worksheet: buildWorksheet({ outward, nilRatedPaise, reverseCharge: await reverseCharge(storeId, from, to), rows: month }),
+    worksheet,
+    claims,
+    filed: thisMonth ? { at: thisMonth.filedAt.toISOString() } : null,
+    /** The month that can be marked as filed next. */
+    nextToFile: due ?? null,
     /** Credited to the cash ledger, not claimed in 3B. */
     cashLedgerCredits: {
       tcsPaise: tcs.filter((t) => t.gstin === store.gstin).reduce((n, t) => n + t.tcsPaise, 0),
@@ -213,6 +246,37 @@ export async function decide(input: {
       }
       throw err;
     });
+}
+
+/**
+ * Freeze a month once its 3B is filed: later months take only what it did not. In order, so a late document can
+ * never be counted twice; reopening is allowed for the latest filed month only.
+ */
+export async function setFiled(input: { storeId: string; actor: AuditParams['actor']; period: string; filed: boolean }) {
+  await creditStore(input.storeId);
+  const view = input.filed ? await reconciliation(input.storeId, input.period) : null;
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`itc-filing:${input.storeId}`}))`);
+    const months = await tx.query.itcFiledMonths.findMany({ where: eq(itcFiledMonths.storeId, input.storeId), orderBy: asc(itcFiledMonths.period) });
+    const last = months.at(-1)?.period;
+    if (view) {
+      if (view.filed) return;
+      if (input.period >= istDate(new Date()).slice(0, 7)) throw AppError.validation('That month is not over yet');
+      if (input.period !== view.nextToFile || (last && input.period !== nextPeriod(last))) {
+        throw new AppError(409, ErrorCode.InvalidState, `Mark the months as filed in order; next is ${view.nextToFile ?? 'the first uploaded month'}`);
+      }
+      await tx.insert(itcFiledMonths).values({
+        storeId: input.storeId, period: input.period, claims: view.claims, worksheet: view.worksheet, filedBy: input.actor.sub,
+      });
+    } else {
+      if (input.period !== last) throw new AppError(409, ErrorCode.InvalidState, 'Only the latest filed month can be reopened');
+      await tx.delete(itcFiledMonths).where(and(eq(itcFiledMonths.storeId, input.storeId), eq(itcFiledMonths.period, input.period)));
+    }
+    await recordAudit(
+      { actor: input.actor, action: input.filed ? 'itc.filed' : 'itc.reopened', resourceKind: 'itc_month', resourceId: `${input.storeId}:${input.period}` },
+      { tx },
+    );
+  });
 }
 
 /** The portal line a draft bill is to be made from. */

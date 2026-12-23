@@ -32,3 +32,13 @@ CREATE TABLE "itc_decisions" (
 CREATE UNIQUE INDEX "itc_decisions_link_uq" ON "itc_decisions" ("store_id", "link_kind", "link_id") WHERE "link_id" IS NOT NULL;
 --> statement-breakpoint
 CREATE INDEX "itc_decisions_store_idx" ON "itc_decisions" ("store_id");
+--> statement-breakpoint
+CREATE TABLE "itc_filed_months" (
+  "store_id" text NOT NULL REFERENCES "retailer_stores"("id"),
+  "period" text NOT NULL,
+  "claims" jsonb NOT NULL,
+  "worksheet" jsonb NOT NULL,
+  "filed_by" text NOT NULL,
+  "filed_at" timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT "itc_filed_months_store_id_period_pk" PRIMARY KEY ("store_id", "period")
+);

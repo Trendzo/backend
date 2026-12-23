@@ -84,6 +84,7 @@ function buyEntries(bill: BillRow['bill'], rows: Array<{ line: BillRow['line']; 
 
 export function purchaseVouchers(register: PurchaseRegister): Voucher[] {
   return [
+    ...register.commission.map(commissionVoucher),
     ...groupBy(register.bills, (r) => r.bill.id).map((rows): Voucher => {
       const bill = rows[0]!.bill;
       return {
@@ -105,6 +106,21 @@ export function purchaseVouchers(register: PurchaseRegister): Voucher[] {
       };
     }),
   ];
+}
+
+function commissionVoucher(d: PurchaseRegister['commission'][number]): Voucher {
+  const sign = d.creditNote ? -1 : 1;
+  return {
+    type: d.creditNote ? 'Debit Note' : 'Purchase',
+    number: d.docNo,
+    date: d.docDate,
+    narration: 'Platform commission, netted from payouts',
+    entries: balanced([
+      { ledger: 'ClosetX', group: 'Sundry Creditors', paise: -sign * (d.taxablePaise + d.cgstPaise + d.sgstPaise + d.igstPaise) },
+      { ledger: 'ClosetX Commission', group: 'Indirect Expenses', paise: sign * d.taxablePaise },
+      ...taxEntries('Input', d, sign),
+    ]),
+  };
 }
 
 const escape = (text: string) =>

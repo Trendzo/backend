@@ -6,7 +6,7 @@ import { db } from '@/db/client.js';
 import { suppliers } from '@/db/schema/index.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { AppError } from '@/shared/errors/app-error.js';
-import { decide, importGstr2b, portalLine, reconciliation } from '@/shared/gst-recon/service.js';
+import { decide, importGstr2b, portalLine, reconciliation, setFiled } from '@/shared/gst-recon/service.js';
 import { ok } from '@/shared/http/envelope.js';
 import { storeIdOf } from '@/shared/retailer/store-scope.js';
 import { assertNotTruncated } from '@/shared/uploads/limits.js';
@@ -15,7 +15,8 @@ import { createSupplier } from './suppliers.controller.js';
 
 type Auth = AccessTokenPayload;
 const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Use a month, YYYY-MM');
-export const ImportQuery = z.object({ period: month.optional() });
+export const ImportQuery = z.object({ period: month.optional(), own: z.literal('true').optional() });
+export const FiledBody = z.object({ period: month, filed: z.boolean() }).strict();
 export const PeriodQuery = z.object({ period: month });
 const kind = z.enum(['purchase_bill', 'purchase_return', 'commission_invoice', 'commission_note']);
 export const DecisionBody = z
@@ -38,7 +39,8 @@ export async function upload(input: { auth: Auth; req: FastifyRequest; query: z.
   assertNotTruncated(part.file.truncated);
   // By content, not by name: a spreadsheet is a zip, anything else is read as JSON.
   const source = file.subarray(0, 2).toString('latin1') === 'PK' ? 'xlsx' : 'json';
-  return ok(await importGstr2b({ storeId, actor: input.auth, file, source, period: input.query.period }));
+  const confirmedOwn = input.query.own === 'true';
+  return ok(await importGstr2b({ storeId, actor: input.auth, file, source, period: input.query.period, confirmedOwn }));
 }
 
 export async function read(input: { auth: Auth; query: z.infer<typeof PeriodQuery> }) {
@@ -48,6 +50,11 @@ export async function read(input: { auth: Auth; query: z.infer<typeof PeriodQuer
 export async function saveDecision(input: { auth: Auth; body: z.infer<typeof DecisionBody> }) {
   await decide({ storeId: await storeIdOf(input.auth.sub), actor: input.auth, ...input.body });
   return ok({ lineKey: input.body.lineKey });
+}
+
+export async function markFiled(input: { auth: Auth; body: z.infer<typeof FiledBody> }) {
+  await setFiled({ storeId: await storeIdOf(input.auth.sub), actor: input.auth, ...input.body });
+  return ok(input.body);
 }
 
 const rupees = (paise: number) => (paise / 100).toFixed(2);

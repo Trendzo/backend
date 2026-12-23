@@ -32,7 +32,7 @@ export async function loadBookDocs(storeId: string): Promise<BookDoc[]> {
     SELECT 'purchase_bill' AS kind, b.id, b.supplier_gstin AS ctin, b.supplier_name AS name, b.supplier_bill_no AS doc_no,
            b.bill_date AS doc_date, false AS credit_note, bool_or(l.itc_status = 'deferred') AS deferred, ${lineSums}
     FROM purchase_bills b JOIN purchase_bill_lines l ON l.bill_id = b.id JOIN purchase_bill_lines a ON a.id = l.id
-    WHERE b.store_id = ${storeId} AND b.status IN ('posted', 'reversed') AND b.supplier_gstin IS NOT NULL AND NOT b.reverse_charge
+    WHERE b.store_id = ${storeId} AND b.status IN ('posted', 'reversed') AND b.supplier_gstin IS NOT NULL
     GROUP BY b.id`);
   const returns = await db.execute(sql`
     SELECT 'purchase_return' AS kind, r.id, b.supplier_gstin AS ctin, b.supplier_name AS name,
@@ -43,7 +43,7 @@ export async function loadBookDocs(storeId: string): Promise<BookDoc[]> {
     JOIN purchase_bills b ON b.id = r.bill_id
     JOIN purchase_return_lines a ON a.return_id = r.id
     JOIN purchase_bill_lines l ON l.id = a.bill_line_id
-    WHERE r.store_id = ${storeId} AND b.supplier_gstin IS NOT NULL AND NOT b.reverse_charge
+    WHERE r.store_id = ${storeId} AND b.supplier_gstin IS NOT NULL
     GROUP BY r.id, b.id`);
   const commission = await db.execute(sql`
     SELECT 'commission_invoice' AS kind, i.id, i.store_gstin_snap AS ctin, i.store_legal_name_snap AS name, i.invoice_number AS doc_no,

@@ -107,6 +107,9 @@ const retailerFinanceRoutes: FastifyPluginAsyncZod = async (app) => {
   app.put('/itc/decisions', { ...manage, schema: { body: itc.DecisionBody } }, async (req) =>
     itc.saveDecision({ auth: getAuth(req), body: req.body }),
   );
+  app.put('/itc/filed', { ...manage, schema: { body: itc.FiledBody } }, async (req) =>
+    itc.markFiled({ auth: getAuth(req), body: req.body }),
+  );
   app.post('/itc/drafts', { ...manage, schema: { body: itc.DraftBody } }, async (req) =>
     itc.draftFromLine({ auth: getAuth(req), body: req.body }),
   );

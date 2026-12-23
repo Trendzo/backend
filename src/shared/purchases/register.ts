@@ -1,6 +1,7 @@
 /** The buy side of one period, line by line: what the accountant's sheets and the Tally file are both built from. */
 import { and, asc, between, eq, inArray } from 'drizzle-orm';
 import { db } from '@/db/client.js';
+import { loadBookDocs } from '@/shared/gst-recon/books.js';
 import { purchaseBillLines, purchaseBills, purchaseReturnLines, purchaseReturns } from '@/db/schema/index.js';
 
 export async function purchaseRegister(storeId: string, from: string, to: string) {
@@ -18,7 +19,11 @@ export async function purchaseRegister(storeId: string, from: string, to: string
     .innerJoin(purchaseBills, eq(purchaseBills.id, purchaseReturns.billId))
     .where(and(eq(purchaseReturns.storeId, storeId), between(purchaseReturns.returnDate, from, to)))
     .orderBy(asc(purchaseReturns.returnDate), asc(purchaseReturns.id), asc(purchaseBillLines.position));
-  return { bills, returns };
+  // ClosetX's commission paper is bought too, but it is netted from payouts: here for the books, never a payable.
+  const commission = (await loadBookDocs(storeId))
+    .filter((d) => (d.kind === 'commission_invoice' || d.kind === 'commission_note') && d.docDate >= from && d.docDate <= to)
+    .sort((a, b) => a.docDate.localeCompare(b.docDate) || a.docNo.localeCompare(b.docNo));
+  return { bills, returns, commission };
 }
 
 export type PurchaseRegister = Awaited<ReturnType<typeof purchaseRegister>>;

@@ -24,7 +24,12 @@ export type BookDoc = Heads & {
   deferred: boolean;
 };
 
-export type PortalLine = TwoBLine & { period: string; key: string };
+export type PortalLine = TwoBLine & {
+  period: string;
+  key: string;
+  /** Keys of the documents this one amends away: credit already taken under them counts towards it. */
+  replaces?: string[];
+};
 /** `portal`: take the portal's figure. `books`: take the store's, never more than the portal's. */
 export type Claim = 'portal' | 'books' | 'ineligible' | 'deferred';
 export type Decision = { lineKey: string; linkKind: BookKind | null; linkId: string | null; claim: Claim | null; note: string | null };
@@ -39,6 +44,8 @@ export type ReconRow = {
   suggestion: { kind: BookKind; id: string; docNo: string; why: 'number' | 'gstin' } | null;
   claim: Claim | null;
   note: string | null;
+  /** The pairing is the retailer's own, so it can be undone. */
+  linked: boolean;
 };
 
 /** Rounding between two billing programs; per tax head. */
@@ -69,9 +76,17 @@ export function withoutAmended(lines: PortalLine[]): PortalLine[] {
     ),
   );
   const latest = new Map<string, PortalLine>();
+  const gone = new Map<string, string[]>();
   for (const l of [...lines].sort((a, b) => a.period.localeCompare(b.period) || Number(a.section.endsWith('a')) - Number(b.section.endsWith('a')))) {
-    if (!l.section.endsWith('a') && replaced.has(l.key)) continue;
-    latest.set(l.key, l);
+    if (!l.section.endsWith('a')) {
+      if (!replaced.has(l.key)) latest.set(l.key, l);
+      continue;
+    }
+    const original = exactKey(l.ctin, l.docType === 'credit_note', l.originalDocNoNorm ?? l.docNoNorm, l.fiscalYear);
+    const replaces = [...new Set([...(gone.get(original) ?? []), ...(original === l.key ? [] : [original])])];
+    gone.set(l.key, replaces);
+    latest.delete(original);
+    latest.set(l.key, { ...l, replaces });
   }
   return [...latest.values()];
 }
@@ -96,12 +111,16 @@ export function reconcile(allLines: PortalLine[], docs: BookDoc[], decisions: De
     return doc;
   };
   const paired = new Map<string, BookDoc>();
+  const manual = new Set<string>();
   // The retailer's own links come first, so an automatic match can never take a linked document.
   for (const l of lines) {
     const d = decisionOf.get(l.key);
     if (d?.linkKind && d.linkId) {
       const doc = take(d.linkKind, d.linkId);
-      if (doc) paired.set(l.key, doc);
+      if (doc) {
+        paired.set(l.key, doc);
+        manual.add(l.key);
+      }
     }
   }
   const byKey = new Map<string, BookDoc>();
@@ -140,10 +159,11 @@ export function reconcile(allLines: PortalLine[], docs: BookDoc[], decisions: De
       suggestion,
       claim: d?.claim ?? null,
       note: d?.note ?? null,
+      linked: manual.has(l.key),
     };
   });
   for (const doc of free.values()) {
-    rows.push({ bucket: 'missing_in_portal', line: null, doc, differences: {}, suggestion: null, claim: null, note: null });
+    rows.push({ bucket: 'missing_in_portal', line: null, doc, differences: {}, suggestion: null, claim: null, note: null, linked: false });
   }
   return rows;
 }

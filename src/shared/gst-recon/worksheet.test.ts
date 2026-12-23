@@ -11,6 +11,10 @@ describe('input credit set-off', () => {
     expect(setOff(heads(0, 0, 100), heads(0, 100, 0))).toMatchObject({ cash: heads(0, 0, 100), carried: heads(0, 100, 0) });
   });
 
+  it('adds credit taken back to the tax owed', () => {
+    expect(setOff(heads(0, 100, 100), heads(-10, 40, 40)).cash).toEqual(heads(10, 60, 60));
+  });
+
   it('pays integrated tax from central then state credit, and cess only from cess', () => {
     const { cash, used } = setOff(heads(150, 0, 0, 10), heads(0, 100, 100, 0));
     expect(used.cgst.igst).toBe(100);

@@ -191,7 +191,7 @@ const HEADERS: Record<Field, string[]> = {
   reason: ['reason'],
   originalDocNo: ['originalinvoicenumber', 'originalnotenumber'],
 };
-const REQUIRED: Field[] = ['ctin', 'docNo', 'docDate', 'taxable', 'igst', 'cgst', 'sgst'];
+const REQUIRED: Field[] = ['ctin', 'docNo', 'docDate', 'taxable', 'igst', 'cgst', 'sgst', 'itc'];
 
 const cellText = (v: ExcelJS.CellValue): string => {
   if (v && typeof v === 'object' && !(v instanceof Date)) {
@@ -211,7 +211,7 @@ function locate(sheet: ExcelJS.Worksheet, section: TwoBSection) {
   }
   if (!headerAt) throw bad(`sheet "${sheet.name}" has no "GSTIN of supplier" header`);
   const amend = section.endsWith('a');
-  const columns = new Map<Field, number>();
+  const found = new Map<Field, Set<number>>();
   let dataFrom = headerAt + 1;
   for (const r of [headerAt, headerAt + 1]) {
     sheet.getRow(r).eachCell((cell, col) => {
@@ -219,14 +219,18 @@ function locate(sheet: ExcelJS.Worksheet, section: TwoBSection) {
       for (const [field, prefixes] of Object.entries(HEADERS) as Array<[Field, string[]]>) {
         // In an amendment sheet the plain headers are the revised figures; the "original" ones are separate.
         if (amend && field !== 'originalDocNo' && name.startsWith('original')) continue;
-        if (!columns.has(field) && prefixes.some((p) => name.startsWith(p))) {
-          columns.set(field, col);
+        if (prefixes.some((p) => name.startsWith(p))) {
+          found.set(field, (found.get(field) ?? new Set()).add(col));
           if (r > headerAt) dataFrom = r + 1;
         }
       }
     });
   }
-  const missing = REQUIRED.filter((f) => !columns.has(f));
+  // Two columns for one figure means the layout is not the one understood here: guessing would read wrong data.
+  const twice = [...found].filter(([, cols]) => cols.size > 1).map(([field]) => field);
+  if (twice.length) throw bad(`sheet "${sheet.name}" has more than one column for: ${twice.join(', ')}`);
+  const columns = new Map([...found].map(([field, cols]) => [field, [...cols][0]!]));
+  const missing = [...REQUIRED, ...(amend ? (['originalDocNo'] as const) : [])].filter((f) => !columns.has(f));
   if (missing.length) throw bad(`sheet "${sheet.name}" lacks the columns for: ${missing.join(', ')}`);
   return { columns, dataFrom };
 }
@@ -254,6 +258,12 @@ export async function parseGstr2bXlsx(file: Buffer): Promise<TwoBFile> {
       const row = sheet.getRow(r);
       const raw = (f: Field) => (columns.has(f) ? row.getCell(columns.get(f)!).value : '');
       const str = (f: Field) => cellText(raw(f));
+      // A number stays a number: as text its binary tail would read as extra decimals.
+      const amount = (f: Field) => {
+        const v = raw(f);
+        const n = v && typeof v === 'object' && 'result' in v ? v.result : v;
+        return typeof n === 'number' ? n : str(f);
+      };
       if (!str('ctin') || !str('docNo')) continue;
       const dated = raw('docDate');
       const next = line({
@@ -264,16 +274,16 @@ export async function parseGstr2bXlsx(file: Buffer): Promise<TwoBFile> {
         docNo: str('docNo'),
         originalDocNo: str('originalDocNo'),
         docDate: dateOf(dated instanceof Date ? dated : str('docDate')),
-        valuePaise: paiseOf(str('value'), 'value'),
+        valuePaise: paiseOf(amount('value'), 'value'),
         placeOfSupply: str('pos'),
         reverseCharge: squash(str('rev')).startsWith('y'),
         itcAvailable: !squash(str('itc')).startsWith('n'),
         reason: str('reason'),
-        taxablePaise: paiseOf(str('taxable'), 'taxable value'),
-        igstPaise: paiseOf(str('igst'), 'integrated tax'),
-        cgstPaise: paiseOf(str('cgst'), 'central tax'),
-        sgstPaise: paiseOf(str('sgst'), 'state tax'),
-        cessPaise: paiseOf(str('cess'), 'cess'),
+        taxablePaise: paiseOf(amount('taxable'), 'taxable value'),
+        igstPaise: paiseOf(amount('igst'), 'integrated tax'),
+        cgstPaise: paiseOf(amount('cgst'), 'central tax'),
+        sgstPaise: paiseOf(amount('sgst'), 'state tax'),
+        cessPaise: paiseOf(amount('cess'), 'cess'),
       });
       const key = `${next.ctin}|${next.docNoNorm}|${next.fiscalYear}`;
       const seen = documents.get(key);
@@ -283,5 +293,14 @@ export async function parseGstr2bXlsx(file: Buffer): Promise<TwoBFile> {
     lines.push(...documents.values());
   }
   if (!found) throw bad('it has none of the B2B or B2B-CDNR sheets');
-  return { gstin: null, period: null, lines, skipped: {} };
+  // Say which other sheets held something, so nothing is dropped without a word.
+  const skipped: Record<string, number> = {};
+  const summaries = ['readme', 'itcavailable', 'itcnotavailable', 'itcreversal', 'itcrejected'];
+  for (const sheet of book.worksheets) {
+    const name = squash(sheet.name);
+    if (Object.values(SHEETS).includes(name) || summaries.includes(name)) continue;
+    // Six rows of titles and headers come before any data on the portal's sheets.
+    if (sheet.actualRowCount > 6) skipped[sheet.name] = sheet.actualRowCount - 6;
+  }
+  return { gstin: null, period: null, lines, skipped };
 }

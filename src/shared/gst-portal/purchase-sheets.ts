@@ -27,6 +27,12 @@ export function purchaseTables(register: PurchaseRegister, outstanding: Awaited<
         line.description, a.qty, ...amounts(a),
       ]),
     },
+    {
+      title: 'ClosetX commission (netted from payouts)',
+      sheet: 'ClosetX commission',
+      header: ['Date', 'Document', 'Number', ...amountHeader],
+      rows: register.commission.map((d) => [d.docDate, d.creditNote ? 'Credit note' : 'Invoice', d.docNo, ...amounts(d)]),
+    },
     { title: 'Expenses', sheet: 'Expenses', header: lineHeader, rows: register.bills.filter((r) => r.line.expenseCategory).map(lineRow) },
     {
       title: `Supplier outstanding as on ${asOf}`,
