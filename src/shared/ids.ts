@@ -11,6 +11,7 @@ export function newId(prefix: string): string {
 export const IdPrefix = {
   Admin: 'adm',
   Retailer: 'ret',
+  DeviceSession: 'dvs',
   Consumer: 'cns',
   Driver: 'drv',
   DriverEarning: 'dern',

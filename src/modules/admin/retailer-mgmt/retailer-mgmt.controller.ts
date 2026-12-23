@@ -5,7 +5,6 @@ import { and, eq, ne } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
-  bankAccounts,
   changeRequests,
   retailerAccounts,
   retailerStores,
@@ -13,7 +12,8 @@ import {
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { hashPassword } from '@/shared/auth/password.js';
-import { IdPrefix, newId } from '@/shared/ids.js';
+import { applyVerificationDetails } from '@/shared/kyc/decide.js';
+import { createRetailerWorkspace } from '@/shared/store/workspace.js';
 import { compact } from '@/shared/object.js';
 import { recordAudit } from '@/shared/audit.js';
 import {
@@ -55,52 +55,54 @@ export async function createRetailer(input: {
     throw new AppError(409, ErrorCode.InvalidState, 'An account with this email already exists');
   }
 
-  const retailerId = newId(IdPrefix.Retailer);
-  const storeId = newId(IdPrefix.Store);
   const passwordHash = await hashPassword(body.password);
 
-  await db.transaction(async (tx) => {
-    await tx.insert(retailerStores).values({
-      id: storeId,
-      legalEntityId: retailerId,
-      legalName: body.store.storeName,
-      gstin: body.gstin,
-      pan: body.pan ?? null,
-      address: body.store.address,
-      stateCode: body.store.stateCode,
-      lat: body.store.lat,
-      lng: body.store.lng,
-      openingHours: body.store.openingHours ?? null,
-      // Seed the store's own contact from the single onboarding contact so it's an
-      // independent, separately-editable copy (not left NULL / coupled to the owner).
-      contactPhone: body.ownerPhone,
+  // Admin provisioning hands over a COMPLETE, already-checked identity, so the store is created
+  // through the same workspace path as a signup and then verified in the same transaction:
+  // the admin's entry stands in for the retailer's submission and the reviewer's approval.
+  const { accountId: retailerId, storeId } = await db.transaction(async (tx) => {
+    const created = await createRetailerWorkspace(tx, {
       status: 'active',
-      platformFeeBp: body.store.platformFeeBp,
-      payoutCadenceDays: body.store.payoutCadenceDays,
-    });
-
-    await tx.insert(retailerAccounts).values({
-      id: retailerId,
-      storeId,
+      storeName: body.store.storeName,
+      phone: body.ownerPhone,
       email: body.ownerEmail,
       passwordHash,
-      legalName: body.legalName,
-      phone: body.ownerPhone,
-      gstin: body.gstin,
-      subRole: 'owner',
-      status: 'active',
+      ownerName: body.legalName,
+      platformFeeBp: body.store.platformFeeBp,
     });
-
-    if (body.bank) {
-      await tx.insert(bankAccounts).values({
-        id: newId(IdPrefix.BankAccount),
-        storeId,
-        accountNumber: body.bank.accountNumber,
-        ifsc: body.bank.ifsc,
-        legalName: body.bank.legalName,
-        isDefault: true,
-      });
-    }
+    await tx
+      .update(retailerStores)
+      .set({
+        openingHours: body.store.openingHours ?? null,
+        // Seed the store's own contact so it is an independent, separately-editable copy.
+        contactPhone: body.ownerPhone,
+        payoutCadenceDays: body.store.payoutCadenceDays,
+        status: 'active',
+      })
+      .where(eq(retailerStores.id, created.storeId));
+    await applyVerificationDetails(
+      tx,
+      created.storeId,
+      {
+        registered_name: body.legalName,
+        owner_name: body.legalName,
+        email: body.ownerEmail,
+        gstin: body.gstin,
+        ...(body.pan ? { pan: body.pan } : {}),
+        address: {
+          line: body.store.address,
+          pincode: body.store.pincode,
+          stateCode: body.store.stateCode,
+          lat: body.store.lat,
+          lng: body.store.lng,
+        },
+        ...(body.bank
+          ? { bank: { accountHolder: body.bank.legalName, accountNumber: body.bank.accountNumber, ifsc: body.bank.ifsc } }
+          : {}),
+      },
+      { verify: true },
+    );
+    return created;
   });
 
   await recordAudit({
@@ -136,11 +138,15 @@ export async function getRetailer(input: { id: string }) {
   // request, so the admin retailer-detail page can render the toggle without a second call.
   let posBillingEnabled = false;
   let posActivationPending = false;
+  let storeVerifiedAt: Date | null = null;
+  let storeGstin: string | null = null;
   if (retailer.storeId) {
     const store = await db.query.retailerStores.findFirst({
       where: eq(retailerStores.id, retailer.storeId),
     });
     posBillingEnabled = store?.posBillingEnabled ?? false;
+    storeVerifiedAt = store?.verifiedAt ?? null;
+    storeGstin = store?.gstin ?? null;
     const pending = await db.query.changeRequests.findFirst({
       where: and(
         eq(changeRequests.storeId, retailer.storeId),
@@ -151,7 +157,7 @@ export async function getRetailer(input: { id: string }) {
     posActivationPending = Boolean(pending);
   }
 
-  return ok({ ...safe, posBillingEnabled, posActivationPending });
+  return ok({ ...safe, posBillingEnabled, posActivationPending, storeVerifiedAt, storeGstin });
 }
 
 /**
@@ -257,7 +263,6 @@ export async function editRetailer(input: {
     phone: retailer.phone,
     email: retailer.email,
     subRole: retailer.subRole,
-    gstin: retailer.gstin,
   };
   const [updated] = await db
     .update(retailerAccounts)

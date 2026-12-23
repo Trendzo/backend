@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { VerificationDetailsPatchSchema } from '@/shared/kyc/fields.js';
 
 export const IdParam = z.object({ id: z.string() });
 export const StoreIdParam = z.object({ storeId: z.string() });
@@ -10,9 +11,22 @@ export const BankAccountValueSchema = z.object({
   legalName: z.string().trim().min(1).max(200),
 });
 
+/**
+ * approved           the store is verified (initial) / the renewal is accepted
+ * changes_requested  send it back: flagged details + rejected documents become editable
+ * rejected           decline an initial verification (needs a reason); the retailer can start again
+ */
 export const KycDecideBody = z.object({
-  decision: z.enum(['approved', 'rejected']),
+  decision: z.enum(['approved', 'changes_requested', 'rejected']),
   reason: z.string().trim().max(500).optional(),
+  fieldReviews: z
+    .record(z.object({ status: z.enum(['ok', 'needs_change']), note: z.string().trim().max(300).optional() }))
+    .optional(),
+});
+
+/** Admin edits details on the retailer's behalf. */
+export const KycDetailsBody = VerificationDetailsPatchSchema.refine((b) => Object.keys(b).length > 0, {
+  message: 'Nothing to update',
 });
 
 /** Review a single document. The note is shown to the retailer, so they know what to fix. */
@@ -26,7 +40,8 @@ export const KycDocIdParam = z.object({ id: z.string(), docId: z.string() });
 /** Mirrors ChangeRequestStatusQuery — the KYC list took no arguments at all before,
  *  returning every cycle that ever existed, unbounded. */
 export const KycStatusQuery = z.object({
-  status: z.enum(['pending', 'submitted', 'approved', 'rejected', 'overdue']).optional(),
+  status: z.enum(['pending', 'submitted', 'approved', 'rejected', 'overdue', 'changes_requested']).optional(),
+  kind: z.enum(['initial', 'renewal']).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(100),
 });
 

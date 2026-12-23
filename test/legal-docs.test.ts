@@ -33,6 +33,7 @@ async function makeStore() {
   const storeId = newId(IdPrefix.Store);
   const retailerId = newId(IdPrefix.Retailer);
   await db.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId,
     legalEntityId: retailerId,
     legalName: `Legal Docs Store ${storeId.slice(-6)}`,
@@ -51,7 +52,6 @@ async function makeStore() {
     passwordHash: 'x'.repeat(20),
     legalName: 'Owner',
     phone: `+9191${Math.floor(10000000 + Math.random() * 89999999)}`,
-    gstin: '27AAFCK1234M1Z5',
     subRole: 'owner',
     status: 'active',
   });
@@ -161,39 +161,25 @@ describe('privacy policy pipeline (mirror of the T&C)', () => {
     expect(fresh.statusCode).toBe(200);
   });
 
-  it('signup-form consent seeds both acceptances on approval — no post-login gate', async () => {
+  it('signup consent seeds both acceptances — no post-login gate', async () => {
     const n = Math.floor(10000000 + Math.random() * 89999999);
-    const submit = await app.inject({
+    const phone = `+9198${n}`;
+    // An unknown phone logs in with a signup token; the signup records consent in the same call.
+    const login = await app.inject({
       method: 'POST',
-      url: '/api/v1/applications',
-      payload: {
-        legalName: 'Consent Test Store',
-        gstin: '27AAFCK1234M1Z5',
-        ownerName: 'Consent Owner',
-        ownerEmail: `consent+${n}@test.local`,
-        ownerPhone: `+9198${n}`,
-        addressLine: '12 Consent Rd, Mumbai',
-        pincode: '400001',
-        stateCode: '27',
-        password: 'consent-pass-123',
-        acceptLegal: true,
-      },
+      url: '/api/v1/auth/retailer/otp/login',
+      payload: { accessToken: `fake:${phone}:${'x'.repeat(24)}` },
     });
-    expect(submit.statusCode).toBe(200);
-
-    const approve = await app.inject({
+    expect(login.statusCode).toBe(401);
+    const signupToken = JSON.parse(login.body).error.details.signupToken as string;
+    const signup = await app.inject({
       method: 'POST',
-      url: `/api/v1/admin/applications/${data(submit).id}/approve`,
-      headers: auth(adminToken),
-      payload: { platformFeeBp: 1000 },
+      url: '/api/v1/auth/retailer/signup',
+      payload: { signupToken, storeName: 'Consent Test Store', acceptLegal: true },
     });
-    expect(approve.statusCode).toBe(200);
+    expect(signup.statusCode).toBe(200);
 
-    const token = signAccessToken({
-      sub: data(approve).retailerId as string,
-      kind: 'retailer',
-      subRole: 'owner' as const,
-    });
+    const token = data(signup).token as string;
     const me = data(await retailerGet('/me', token));
     expect(me.termsAcceptanceRequired).toBe(false);
     expect(me.privacyAcceptanceRequired).toBe(false);

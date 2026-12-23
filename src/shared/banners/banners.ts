@@ -193,11 +193,11 @@ async function fetchDerivedRetailerBanners(storeId: string): Promise<BannerRow[]
       severity: 'critical',
       title: 'KYC re-verification overdue',
       body: `Please submit your documents — your store may be paused.`,
-      deepLink: `/retailer/compliance`,
+      deepLink: `/retailer/verification`,
       dismissible: false,
-      activeFrom: overdueKyc.dueAt.toISOString(),
+      activeFrom: (overdueKyc.dueAt ?? overdueKyc.createdAt).toISOString(),
       activeUntil: null,
-      createdAt: overdueKyc.dueAt.toISOString(),
+      createdAt: (overdueKyc.dueAt ?? overdueKyc.createdAt).toISOString(),
     });
   }
 

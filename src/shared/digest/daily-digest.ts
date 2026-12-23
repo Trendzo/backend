@@ -49,7 +49,8 @@ export async function buildRetailerDigest(retailerId: string): Promise<RetailerD
   const ret = await db.query.retailerAccounts.findFirst({
     where: eq(retailerAccounts.id, retailerId),
   });
-  if (!ret?.storeId) return null;
+  // The digest is an email: a phone-only account has nowhere to send it.
+  if (!ret?.storeId || !ret.email) return null;
   const windowEnd = new Date();
   const windowStart = new Date(windowEnd.getTime() - DIGEST_WINDOW_MS);
 

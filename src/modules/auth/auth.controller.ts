@@ -1,25 +1,23 @@
-import { desc, eq, or } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
 import {
   adminAccounts,
   consumers,
   deliveryAgents,
-  retailerAccounts,
-  retailerApplications,
 } from '@/db/schema/index.js';
 import { env } from '@/config/env.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { signAccessToken } from '@/shared/auth/jwt.js';
-import { hashPassword, verifyPassword } from '@/shared/auth/password.js';
+import { verifyPassword } from '@/shared/auth/password.js';
 import type { OtpLoginBody } from '@/shared/otp/body.js';
 import { verifyOtpPhone } from '@/shared/otp/index.js';
 import { isUniqueViolation } from '@/shared/db/errors.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { grantWelcomePoints } from '@/shared/loyalty/engagement.js';
 import { insertConsumer } from '@/shared/referrals/code.js';
-import type { LoginBody, SignupBody } from './auth.validators.js';
+import type { LoginBody } from './auth.validators.js';
 
 /**
  * Auth controller. Three identity domains; each login produces a token tagged with `kind`
@@ -49,100 +47,6 @@ export async function adminLogin(input: { body: z.infer<typeof LoginBody> }) {
       id: admin.id,
       email: admin.email,
       subRole: admin.subRole,
-    },
-  });
-}
-
-export async function retailerSignup(input: { body: z.infer<typeof SignupBody> }) {
-  const { email, password, legalName, phone, gstin } = input.body;
-
-  // Email collision in retailer_accounts.
-  const emailCollision = await db.query.retailerAccounts.findFirst({
-    where: eq(retailerAccounts.email, email),
-  });
-  if (emailCollision) {
-    throw new AppError(
-      409,
-      ErrorCode.EmailAlreadyTaken,
-      'An account with this email already exists',
-    );
-  }
-  // Phone collision in retailer_accounts. Phones are 1:1 with retailer accounts.
-  const phoneCollision = await db.query.retailerAccounts.findFirst({
-    where: eq(retailerAccounts.phone, phone),
-  });
-  if (phoneCollision) {
-    throw new AppError(
-      409,
-      ErrorCode.EmailAlreadyTaken,
-      'An account with this phone number already exists',
-    );
-  }
-  // Block signup when an existing application uses this email/phone — including a
-  // rejected one. Rejected applicants must re-apply via the status page, not start over
-  // with a fresh account (which would orphan the prior submission history).
-  const appCollision = await db.query.retailerApplications.findFirst({
-    where: or(
-      eq(retailerApplications.ownerEmail, email),
-      eq(retailerApplications.ownerPhone, phone),
-    ),
-    columns: { id: true, status: true, ownerEmail: true, ownerPhone: true },
-  });
-  if (appCollision) {
-    if (appCollision.status === 'rejected') {
-      throw new AppError(
-        409,
-        ErrorCode.ApplicationRejected,
-        'A previous application with this email or phone was rejected. Sign in on the status page to re-apply on the same record.',
-        { applicationId: appCollision.id },
-      );
-    }
-    throw new AppError(
-      409,
-      ErrorCode.ApplicationPending,
-      'An application with this email or phone is already on file. Sign in on the status page to view it.',
-      { applicationId: appCollision.id },
-    );
-  }
-
-  const passwordHash = await hashPassword(password);
-  const id = newId(IdPrefix.Retailer);
-
-  try {
-    await db.insert(retailerAccounts).values({
-      id,
-      email,
-      passwordHash,
-      legalName,
-      phone,
-      gstin,
-      subRole: 'owner',
-      status: 'pending_approval',
-    });
-  } catch (err) {
-    // Catch race-condition email collisions (unique violation 23505)
-    const code = (err as { code?: string }).code;
-    if (code === '23505') {
-      throw new AppError(
-        409,
-        ErrorCode.EmailAlreadyTaken,
-        'An account with this email already exists',
-      );
-    }
-    throw err;
-  }
-
-  const token = signAccessToken({ sub: id, kind: 'retailer', subRole: 'owner' });
-  return ok({
-    token,
-    retailer: {
-      id,
-      email,
-      legalName,
-      phone,
-      gstin,
-      status: 'pending_approval' as const,
-      kycVerified: true,
     },
   });
 }
@@ -283,159 +187,4 @@ export async function driverOtpLogin(input: { body: z.infer<typeof OtpLoginBody>
     { expiresIn: env.JWT_DRIVER_ACCESS_EXPIRES_IN },
   );
   return ok({ token, driver: shapeDriver(driver), isNew });
-}
-
-export async function retailerLogin(input: { body: z.infer<typeof LoginBody> }) {
-  const { email, password } = input.body;
-  const retailer = await db.query.retailerAccounts.findFirst({
-    where: eq(retailerAccounts.email, email),
-  });
-  if (!retailer) {
-    // Check if this email belongs to a pending/under-review application.
-    const application = await db.query.retailerApplications.findFirst({
-      where: eq(retailerApplications.ownerEmail, email),
-      columns: { id: true, status: true },
-      orderBy: desc(retailerApplications.submittedAt),
-    });
-    if (application) {
-      if (application.status === 'rejected') {
-        throw new AppError(
-          403,
-          ErrorCode.ApplicationRejected,
-          'Your application was not approved. Contact support for details.',
-          { applicationId: application.id },
-        );
-      }
-      throw new AppError(
-        403,
-        ErrorCode.ApplicationPending,
-        'Your application is under review. You will be able to log in once ClosetX approves it.',
-        { applicationId: application.id },
-      );
-    }
-    throw new AppError(401, ErrorCode.InvalidCredentials, 'Email or password is incorrect');
-  }
-  assertRetailerNotDeleted(retailer.suspendReason);
-  // Terminated retailers may still sign in — they get read-only access so
-  // owners/managers can retrieve their records (orders, invoices, statements).
-  // Every mutating request is rejected centrally in `requireAuth` (see
-  // shared/auth/middleware.ts), and store-level guards block publishes anyway.
-  const passwordOk = await verifyPassword(password, retailer.passwordHash);
-  if (!passwordOk) {
-    throw new AppError(401, ErrorCode.InvalidCredentials, 'Email or password is incorrect');
-  }
-  const token = signAccessToken({
-    sub: retailer.id,
-    kind: 'retailer',
-    subRole: retailer.subRole,
-  });
-  return ok({
-    token,
-    retailer: {
-      id: retailer.id,
-      email: retailer.email,
-      legalName: retailer.legalName,
-      phone: retailer.phone,
-      gstin: retailer.gstin,
-      status: retailer.status,
-      storeId: retailer.storeId,
-      subRole: retailer.subRole,
-    },
-  });
-}
-
-/**
- * Retailer phone-OTP login (MSG91). Alternative to email+password: the client completes the
- * OTP flow against MSG91's widget and posts the access token here; we re-verify it and match
- * the verified phone (canonical E.164) to an existing retailer account. Unlike consumer login,
- * this NEVER creates an account — retailers must onboard/be approved first. Onboarding does no
- * phone verification; OTP only happens here at login.
- */
-export async function retailerOtpLogin(input: { body: z.infer<typeof OtpLoginBody> }) {
-  // MSG91's retailer widget is a different account than consumer; the provider picks the
-  // right authkey (never the consumer one) and answers 503 when it is not configured.
-  const phone = await verifyOtpPhone(input.body.accessToken, {
-    audience: 'retailer',
-    format: 'e164',
-    provider: input.body.provider,
-  });
-
-  // A verified applicant can upload review documents without gaining access to
-  // any signed-in retailer endpoint. The upload route accepts only this scope.
-  const onboardingToken = signAccessToken({ sub: phone, kind: 'onboarding' }, { expiresIn: '7d' });
-
-  const retailer = await db.query.retailerAccounts.findFirst({
-    where: eq(retailerAccounts.phone, phone),
-  });
-  if (!retailer) {
-    // No account on this phone — surface a pending/rejected application if one exists,
-    // mirroring the email-based gating in retailerLogin.
-    const application = await db.query.retailerApplications.findFirst({
-      where: eq(retailerApplications.ownerPhone, phone),
-      columns: { id: true, status: true, ownerEmail: true },
-      orderBy: desc(retailerApplications.submittedAt),
-    });
-    if (application) {
-      // The application-status/resubmit screens key off the owner email (thread
-      // identity), which OTP login never collects — so hand it back in the error
-      // details for the client to route with.
-      if (application.status === 'rejected') {
-        throw new AppError(
-          403,
-          ErrorCode.ApplicationRejected,
-          'Your application was not approved. Contact support for details.',
-          { applicationId: application.id, ownerEmail: application.ownerEmail, onboardingToken },
-        );
-      }
-      throw new AppError(
-        403,
-        ErrorCode.ApplicationPending,
-        'Your application is under review. You will be able to log in once ClosetX approves it.',
-        { applicationId: application.id, ownerEmail: application.ownerEmail, onboardingToken },
-      );
-    }
-    throw new AppError(
-      401,
-      ErrorCode.InvalidCredentials,
-      'No retailer account is linked to this phone number',
-      { onboardingToken },
-    );
-  }
-  assertRetailerNotDeleted(retailer.suspendReason);
-  // Terminated retailers may still sign in (read-only), same as password login — every
-  // mutating request is rejected centrally in requireAuth.
-  const token = signAccessToken({
-    sub: retailer.id,
-    kind: 'retailer',
-    subRole: retailer.subRole,
-  });
-  return ok({
-    token,
-    retailer: {
-      id: retailer.id,
-      email: retailer.email,
-      legalName: retailer.legalName,
-      phone: retailer.phone,
-      gstin: retailer.gstin,
-      status: retailer.status,
-      storeId: retailer.storeId,
-      subRole: retailer.subRole,
-    },
-  });
-}
-
-/** Exchange a retailer-phone OTP proof for a document-upload-only session. */
-export async function retailerOnboardingSession(input: { body: z.infer<typeof OtpLoginBody> }) {
-  const phone = await verifyOtpPhone(input.body.accessToken, {
-    audience: 'retailer',
-    format: 'e164',
-    provider: input.body.provider,
-  });
-  return ok({ token: signAccessToken({ sub: phone, kind: 'onboarding' }, { expiresIn: '7d' }) });
-}
-
-function assertRetailerNotDeleted(suspendReason: string | null): void {
-  if (suspendReason === 'account_deleted_by_user') {
-    throw AppError.unauthorized('This account has been deleted');
-  }
 }

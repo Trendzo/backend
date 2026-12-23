@@ -5,7 +5,8 @@ import * as ctrl from './ai-catalog-beta.controller.js';
 import { activeImageProvider } from '@/shared/ai-image.js';
 import { env } from '@/config/env.js';
 import { ok } from '@/shared/http/envelope.js';
-import { withGuestQuota } from '@/shared/guest/quota.js';
+import { allowanceOf } from '@/shared/allowance/principal.js';
+import { withAllowance } from '@/shared/allowance/quota.js';
 import {
   DecisionBody,
   IdParam,
@@ -52,7 +53,7 @@ const aiCatalogBetaRoutes: FastifyPluginAsyncZod = async (app) => {
       const ai = activeImageProvider();
       req.log.info({ ...ai, mode: req.body.mode, route: 'submissions' }, 'ai-catalog generate');
       try {
-        return await ctrl.createSubmission({ auth: getAuth(req), guest: req.guest, body: req.body });
+        return await ctrl.createSubmission({ auth: getAuth(req), who: allowanceOf(req), body: req.body });
       } catch (err) {
         req.log.error(
           { provider: ai.provider, error: err instanceof Error ? err.message : String(err) },
@@ -94,8 +95,8 @@ const aiCatalogBetaRoutes: FastifyPluginAsyncZod = async (app) => {
       const ai = activeImageProvider();
       req.log.info({ ...ai, mode: req.body.mode, route: 'mockups' }, 'ai-catalog generate');
       try {
-        // Guest: one free AI run, refunded when generation fails.
-        return await withGuestQuota(req.guest, 'mockup', () =>
+        // Guest / unverified: one AI run of the tier's allowance, refunded when generation fails.
+        return await withAllowance(allowanceOf(req), 'mockup', () =>
           ctrl.quickMockups({ auth: getAuth(req), body: req.body }),
         );
       } catch (err) {

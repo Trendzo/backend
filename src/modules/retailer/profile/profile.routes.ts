@@ -4,7 +4,6 @@ import { requirePermission } from '@/shared/permissions.js';
 import * as ctrl from './profile.controller.js';
 import {
   AcceptTermsBody,
-  CreateStoreBody,
   PatchProfileBody,
 } from './profile.validators.js';
 
@@ -63,15 +62,6 @@ const retailerProfileRoutes: FastifyPluginAsyncZod = async (app) => {
         userAgent: req.headers['user-agent'] ?? null,
         kind: 'privacy',
       }),
-  );
-
-  app.post(
-    '/store',
-    {
-      preHandler: requirePermission('store.edit_profile'),
-      schema: { body: CreateStoreBody },
-    },
-    async (req) => ctrl.createStore({ auth: getAuth(req), body: req.body }),
   );
 
   app.patch(

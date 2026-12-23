@@ -8,6 +8,7 @@
  * Written INSIDE the sale transaction by the shared invoice writer: numbered atomically with the sale,
  * its lines stored, and its PDF queued on the outbox.
  */
+import { invoiceParty } from '@/shared/store/seller-identity.js';
 import type { retailerStores } from '@/db/schema/index.js';
 import type { Tx } from '@/shared/db/executor.js';
 import { insertInvoice } from '@/shared/invoicing/insert-invoice.js';
@@ -50,7 +51,7 @@ export async function insertPosInvoice(
     legalEntityId: store.legalEntityId,
     storeId: store.id,
     source: { posSaleId: data.saleId },
-    seller: { name: store.legalName, address: store.address, gstin: store.gstin, stateCode: store.stateCode },
+    seller: invoiceParty(store),
     recipient: {
       name: data.customer.name?.trim() || 'Walk-in customer',
       // A registered buyer's invoice carries their address; a walk-in's carries none, which is allowed.

@@ -47,6 +47,25 @@ export function assertListingMedia(
   }
 }
 
+export const KYC_DOCUMENT_MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Verification documents: a photo or a PDF, identified by its file signature (the declared
+ * type is client-supplied). Returns the real mimetype.
+ */
+export function assertKycDocumentMedia(buffer: Buffer): string {
+  if (buffer.length > KYC_DOCUMENT_MAX_BYTES) {
+    throw AppError.validation('Documents must be smaller than 10 MB');
+  }
+  const jpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const png = buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  const webp = buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP';
+  const pdf = buffer.length >= 5 && buffer.toString('ascii', 0, 5) === '%PDF-';
+  const mimetype = jpeg ? 'image/jpeg' : png ? 'image/png' : webp ? 'image/webp' : pdf ? 'application/pdf' : null;
+  if (!mimetype) throw AppError.validation('Upload a JPEG, PNG, WebP or PDF document');
+  return mimetype;
+}
+
 /**
  * Festival-theme assets carry per-purpose caps: this art ships to every phone on every
  * launch, so a 9 MB overlay is a bug, not a choice. Lottie files are additionally sanity

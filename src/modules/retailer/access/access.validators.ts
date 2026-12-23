@@ -4,7 +4,8 @@ import { EmailSchema } from '@/shared/validation/common.js';
 export const IdParam = z.object({ id: z.string() });
 
 // 'delivery_agent' retired — drivers are a standalone identity now, not retailer staff.
-export const SubRoleEnum = z.enum(['owner', 'manager', 'staff']);
+// 'owner' is not assignable: a store has exactly one (its first account); admin can transfer it.
+export const SubRoleEnum = z.enum(['manager', 'staff']);
 
 export const PatchStaffBody = z.object({ subRole: SubRoleEnum });
 

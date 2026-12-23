@@ -77,6 +77,7 @@ const readAsset = async () =>
 beforeAll(async () => {
   const storeId = newId(IdPrefix.Store);
   await db.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId,
     legalEntityId: newId(IdPrefix.Retailer),
     legalName: 'Media Migration Store',

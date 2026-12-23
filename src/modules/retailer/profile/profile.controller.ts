@@ -15,16 +15,16 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
+import { tierOf } from '@/shared/allowance/tiers.js';
+import { allowanceSummary } from '@/shared/allowance/summary.js';
+import { verificationSummary } from '@/shared/kyc/summary.js';
 import {
   currentLegalDoc,
   hasAcceptedCurrentLegalDoc,
   LEGAL_DOC_LABELS,
   type LegalDocKind,
 } from '@/shared/terms.js';
-import type {
-  CreateStoreBody,
-  PatchProfileBody,
-} from './profile.validators.js';
+import type { PatchProfileBody } from './profile.validators.js';
 
 type Auth = AccessTokenPayload;
 
@@ -68,7 +68,17 @@ export async function getMe(input: { auth: Auth }) {
   const pendingAccountRequest =
     (pendingLifecycle?.field as 'account_deletion' | 'account_reopen' | undefined) ?? null;
 
+  // The tier (guest / unverified / verified) is derived from the data, never stored.
+  const tier = tierOf(retailer, store);
+  const [verification, allowance] = await Promise.all([
+    store ? verificationSummary(db, store) : null,
+    tier !== 'verified' && store ? allowanceSummary({ accountId: retailer.id, storeId: store.id, tier }) : null,
+  ]);
+
   return ok({
+    tier,
+    verification,
+    allowance,
     termsAcceptanceRequired,
     privacyAcceptanceRequired,
     pendingAccountRequest,
@@ -85,7 +95,7 @@ export async function getMe(input: { auth: Auth }) {
       email: retailer.email,
       legalName: retailer.legalName,
       phone: retailer.phone,
-      gstin: retailer.gstin,
+      subRole: retailer.subRole,
       status: retailer.status,
       suspendReason: retailer.suspendReason,
     },
@@ -93,13 +103,16 @@ export async function getMe(input: { auth: Auth }) {
       ? {
           id: store.id,
           legalName: store.legalName,
+          registeredName: store.registeredName,
           gstin: store.gstin,
           gstScheme: store.gstScheme,
           address: store.address,
+          pincode: store.pincode,
           stateCode: store.stateCode,
           lat: store.lat,
           lng: store.lng,
           status: store.status,
+          verifiedAt: store.verifiedAt?.toISOString() ?? null,
           platformFeeBp: store.platformFeeBp,
           payoutCadenceDays: store.payoutCadenceDays,
           posBillingEnabled: store.posBillingEnabled,
@@ -121,65 +134,6 @@ export async function getMe(input: { auth: Auth }) {
   });
 }
 
-export async function createStore(input: { auth: Auth; body: z.infer<typeof CreateStoreBody> }) {
-  const retailer = await loadRetailer(input.auth.sub);
-
-  if (retailer.storeId) {
-    throw new AppError(
-      409,
-      ErrorCode.StoreAlreadyExists,
-      'This account already owns a store — only one store per retailer in MVP',
-    );
-  }
-
-  const id = newId(IdPrefix.Store);
-  const body = input.body;
-
-  const created = await db.transaction(async (tx) => {
-    const [row] = await tx
-      .insert(retailerStores)
-      .values({
-        id,
-        legalEntityId: retailer.id,
-        legalName: body.legalName,
-        gstin: retailer.gstin,
-        address: body.address,
-        stateCode: body.stateCode,
-        lat: body.lat,
-        lng: body.lng,
-        ...(body.openingHours !== undefined && { openingHours: body.openingHours }),
-        // Independent store contact — default to the owner's phone when not supplied.
-        contactPhone: body.contactPhone ?? retailer.phone,
-        ...(body.managerName !== undefined && { managerName: body.managerName }),
-        status: 'onboarding',
-        platformFeeBp: 0,
-        payoutCadenceDays: 0,
-      })
-      .returning();
-    if (!row) throw AppError.internal('store insert returned no row');
-
-    await tx
-      .update(retailerAccounts)
-      .set({ storeId: id })
-      .where(eq(retailerAccounts.id, retailer.id));
-
-    return row;
-  });
-
-  return ok({
-    id: created.id,
-    legalName: created.legalName,
-    gstin: created.gstin,
-    address: created.address,
-    stateCode: created.stateCode,
-    lat: created.lat,
-    lng: created.lng,
-    status: created.status,
-    platformFeeBp: created.platformFeeBp,
-    payoutCadenceDays: created.payoutCadenceDays,
-  });
-}
-
 export async function patchStoreProfile(input: {
   auth: Auth;
   body: z.infer<typeof PatchProfileBody>;
@@ -189,6 +143,22 @@ export async function patchStoreProfile(input: {
     throw new AppError(404, ErrorCode.NotFound, 'No store found for this account');
   }
   const patch: Partial<typeof retailerStores.$inferInsert> = {};
+  if (input.body.location !== undefined) {
+    // A verified address is reviewed data: changing it goes through a change request.
+    const store = await db.query.retailerStores.findFirst({
+      where: eq(retailerStores.id, retailer.storeId),
+      columns: { verifiedAt: true },
+    });
+    if (store?.verifiedAt) {
+      throw new AppError(409, ErrorCode.VerificationLocked, 'Your address is verified. Submit a change request to update it.');
+    }
+    const loc = input.body.location;
+    patch.address = loc.address;
+    patch.lat = loc.lat;
+    patch.lng = loc.lng;
+    patch.pincode = loc.pincode ?? null;
+    patch.stateCode = loc.stateCode ?? null;
+  }
   if (input.body.contactPhone !== undefined) patch.contactPhone = input.body.contactPhone ?? null;
   if (input.body.managerName !== undefined) patch.managerName = input.body.managerName ?? null;
   if (input.body.galleryImageUrls !== undefined) {

@@ -85,13 +85,13 @@ beforeAll(async () => {
   retailerId = newId(IdPrefix.Retailer);
   storeId = newId(IdPrefix.Store);
   await db.insert(retailerStores).values({
+    verifiedAt: new Date(),
     id: storeId, legalEntityId: retailerId, legalName: 'Guided Store', gstin: '27AAFCK1234M1Z5',
     address: '1 Rd, Mumbai, MH', stateCode: 'MH', lat: 19.06, lng: 72.83, status: 'active', platformFeeBp: 200,
   });
   await db.insert(retailerAccounts).values({
     id: retailerId, storeId, email: `guided+${retailerId}@test.local`, passwordHash: 'x'.repeat(20),
     legalName: 'Owner', phone: `+9194${Math.floor(10000000 + Math.random() * 89999999)}`,
-    gstin: '27AAFCK1234M1Z5', subRole: 'owner', status: 'active',
   });
   token = signAccessToken({ sub: retailerId, kind: 'retailer', subRole: 'owner' });
   kurtaId = newId(IdPrefix.Category);
@@ -593,13 +593,13 @@ describe('voice notes', () => {
     const otherRetailer = newId(IdPrefix.Retailer);
     const otherStore = newId(IdPrefix.Store);
     await db.insert(retailerStores).values({
+      verifiedAt: new Date(),
       id: otherStore, legalEntityId: otherRetailer, legalName: 'Other Store', gstin: '27AAFCK1234M1Z5',
       address: '1 Rd, Mumbai, MH', stateCode: 'MH', lat: 19.06, lng: 72.83, status: 'active', platformFeeBp: 200,
     });
     await db.insert(retailerAccounts).values({
       id: otherRetailer, storeId: otherStore, email: `other+${otherRetailer}@test.local`, passwordHash: 'x'.repeat(20),
       legalName: 'Owner', phone: `+9194${Math.floor(10000000 + Math.random() * 89999999)}`,
-      gstin: '27AAFCK1234M1Z5', subRole: 'owner', status: 'active',
     });
     const otherToken = signAccessToken({ sub: otherRetailer, kind: 'retailer', subRole: 'owner' });
     const { payload, contentType } = multipart(await synth('aac', 2, ['-c:a', 'aac']), 'voice.aac', 'audio/aac');

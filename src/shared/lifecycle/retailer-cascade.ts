@@ -22,6 +22,7 @@ import { and, eq, inArray, like } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { retailerAccounts, retailerStores } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { revokeAccountSessions } from '@/shared/sessions/device-session.js';
 import { accountTransition, storeTransition } from './transitions.js';
 
 const CASCADE_MARKER = 'account_termination';
@@ -65,6 +66,7 @@ export async function terminateRetailerCascade(
         )
         .where(eq(retailerStores.id, store.id));
     }
+    await revokeAccountSessions(tx, retailer.id, 'terminated');
     return row!;
   });
   return updated;
@@ -98,7 +100,7 @@ export async function reinstateRetailerCascade(
         eq(retailerStores.status, 'terminated'),
         like(retailerStores.suspendReason, `${CASCADE_MARKER}[%`),
       ),
-      columns: { id: true, suspendReason: true },
+      columns: { id: true, suspendReason: true, verifiedAt: true },
     });
     for (const store of killed) {
       const prior = MARKER_RE.exec(store.suspendReason ?? '')?.[1];
@@ -116,7 +118,7 @@ export async function reinstateRetailerCascade(
       } else {
         await tx
           .update(retailerStores)
-          .set(storeTransition('terminated', 'reinstate'))
+          .set(storeTransition('terminated', 'reinstate', { verified: !!store.verifiedAt }))
           .where(eq(retailerStores.id, store.id));
       }
     }

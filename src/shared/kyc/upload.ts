@@ -1,30 +1,26 @@
 /**
- * The single guard + upsert for a KYC document upload.
- *
- * There are TWO retailer upload routes — `/retailer/kyc/:id/documents` (by kind) and
- * `/retailer/store/documents/:id/upload` (by document id). The second had NO cycle-status
- * guard at all, so a retailer could overwrite a document on an approved cycle and silently
- * flip a `verified` doc back to `pending_review`. Both now go through the guard here so it
- * cannot drift again.
+ * The single guard + upsert for a verification document upload (the retailer app, the web
+ * dashboard and any admin-on-behalf upload all go through here, so the rule cannot drift).
  */
 import { and, eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { kycDocuments } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
-import { isWritableCycle } from './state.js';
+import { isDocumentEditable } from './state.js';
 
-/** Uploads are only accepted while the cycle awaits the retailer (pending/rejected/overdue). */
-export function assertCycleAcceptsUploads(status: string): void {
-  if (!isWritableCycle(status)) {
-    throw new AppError(
-      409,
-      ErrorCode.InvalidState,
-      status === 'submitted'
-        ? 'This KYC cycle is under review — wait for the outcome before changing documents'
-        : 'This KYC cycle is closed and is not accepting uploads',
-    );
-  }
+/** A document may only change while the cycle is a draft, overdue, or sent back and this one was flagged. */
+export function assertDocumentEditable(cycleStatus: string, doc: { status: string } | undefined): void {
+  if (isDocumentEditable(cycleStatus, doc)) return;
+  throw new AppError(
+    409,
+    ErrorCode.VerificationLocked,
+    cycleStatus === 'submitted'
+      ? 'Your verification is under review. Wait for the outcome before changing documents.'
+      : cycleStatus === 'changes_requested'
+        ? 'Only the documents the reviewer flagged can be replaced.'
+        : 'This verification is closed and is not accepting uploads.',
+  );
 }
 
 /**

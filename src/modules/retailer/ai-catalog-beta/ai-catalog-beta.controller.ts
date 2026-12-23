@@ -11,8 +11,8 @@ import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { createListing, createVariant } from '@/modules/retailer/listings/listings.controller.js';
 import { generateMockupViews } from '@/shared/ai-catalog/generate-views.js';
 import { generateProductCopy } from '@/shared/ai-catalog/product-copy.js';
-import type { GuestPrincipal } from '@/shared/guest/principal.js';
-import { consumeGuestQuota } from '@/shared/guest/quota.js';
+import type { AllowancePrincipal } from '@/shared/allowance/principal.js';
+import { consumeAllowance } from '@/shared/allowance/quota.js';
 import type {
   DecisionBody,
   ListQuery,
@@ -48,10 +48,10 @@ async function loadStore(retailerId: string) {
  */
 export async function createSubmission(input: {
   auth: Auth;
-  guest?: GuestPrincipal | undefined;
+  who?: AllowancePrincipal | undefined;
   body: z.infer<typeof SubmissionBody>;
 }) {
-  const { auth, body, guest } = input;
+  const { auth, body, who } = input;
   const store = await loadStore(auth.sub);
   const requestedId = body.clientRequestId;
 
@@ -78,10 +78,10 @@ export async function createSubmission(input: {
     );
   }
 
-  // Guest: one free AI run per submission (refunded below if generation fails). A replayed
+  // Guest / unverified: one AI run of the tier's allowance per submission (refunded below if generation fails). A replayed
   // request returned above, so it is never charged twice. The product cap is NOT checked here:
   // a guest at the cap may still be giving an existing draft its photos; createListing enforces it.
-  const releaseGuestRun = await consumeGuestQuota(guest, 'mockup');
+  const releaseGuestRun = await consumeAllowance(who, 'mockup');
 
   const referenceImageUrls = [
     ...body.apparelImageUrls,

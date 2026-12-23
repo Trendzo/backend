@@ -2,6 +2,7 @@ import { and, desc, eq } from 'drizzle-orm';
 import type { db as Db } from '@/db/client.js';
 import { retailerTerms, retailerTermsAcceptances } from '@/db/schema/index.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
+import { newId } from '@/shared/ids.js';
 
 /** The two retailer-facing legal documents. Both are versioned + accepted the same way. */
 export type LegalDocKind = 'terms' | 'privacy';
@@ -118,6 +119,32 @@ export async function hasAcceptedCurrentTerms(
   storeId: string,
 ): Promise<boolean> {
   return hasAcceptedCurrentLegalDoc(database, storeId, 'terms');
+}
+
+/**
+ * Record that the person signing up accepted the CURRENT Terms and Privacy Policy (the signup
+ * form's consent box), so the post-login legal gate does not immediately ask again. Version-
+ * pinned: if a newer version ships later, the gate re-prompts, correctly.
+ */
+export async function recordSignupConsent(
+  database: Pick<typeof Db, 'insert' | 'query'>,
+  input: { storeId: string; accountId: string; userAgent: string },
+): Promise<void> {
+  const docs = await Promise.all((['terms', 'privacy'] as const).map(async (kind) => ({ kind, doc: await currentLegalDoc(database as typeof Db, kind) })));
+  await database
+    .insert(retailerTermsAcceptances)
+    .values(
+      docs.map(({ kind, doc }) => ({
+        id: newId('term'),
+        storeId: input.storeId,
+        acceptedByAccountId: input.accountId,
+        docKind: kind,
+        termsVersion: doc.version,
+        decision: 'accepted' as const,
+        userAgent: input.userAgent,
+      })),
+    )
+    .onConflictDoNothing();
 }
 
 /**
