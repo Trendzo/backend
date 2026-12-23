@@ -30,6 +30,9 @@ CREATE TABLE "purchase_bills" (
   "id" text PRIMARY KEY,
   "store_id" text NOT NULL REFERENCES "retailer_stores"("id"),
   "supplier_id" text,
+  -- The supplier as they were when the bill was posted: later edits must not rewrite the register.
+  "supplier_name" text,
+  "supplier_gstin" text,
   "status" text NOT NULL DEFAULT 'draft',
   "supplier_bill_no" text,
   "bill_no_norm" text,

@@ -26,24 +26,29 @@ export type DrawerMovementInput = {
  * and a cash refund) cannot both see the same money in the drawer.
  */
 export async function moveDrawerCash(tx: Tx, input: DrawerMovementInput) {
+  // A retry gets its answer even if the day has since closed, or a new one begun.
+  const replayed = async () => {
+    if (!input.clientKey) return null;
+    const [row] = await tx
+      .select()
+      .from(drawerMovements)
+      .where(and(eq(drawerMovements.storeId, input.storeId), eq(drawerMovements.clientKey, input.clientKey)));
+    if (row && (row.amountPaise !== input.amountPaise || row.direction !== input.direction)) {
+      throw new AppError(409, ErrorCode.IdempotencyConflict, 'This request key was used for a different amount');
+    }
+    return row ? { movement: row, replayed: true } : null;
+  };
+  const earlier = await replayed();
+  if (earlier) return earlier;
   const session = await takeOpenDay(tx, {
     storeId: input.storeId,
     accountId: input.actorId,
     now: new Date(),
     lock: 'update',
   });
-  if (input.clientKey) {
-    const [replay] = await tx
-      .select()
-      .from(drawerMovements)
-      .where(and(eq(drawerMovements.storeId, input.storeId), eq(drawerMovements.clientKey, input.clientKey)));
-    if (replay) {
-      if (replay.amountPaise !== input.amountPaise || replay.direction !== input.direction) {
-        throw new AppError(409, ErrorCode.IdempotencyConflict, 'This request key was used for a different amount');
-      }
-      return replay;
-    }
-  }
+  // Again under the lock: the same request twice at once.
+  const raced = await replayed();
+  if (raced) return raced;
   if (input.direction === 'out') await assertDrawerHas(tx, session, input.amountPaise);
   const [row] = await tx
     .insert(drawerMovements)
@@ -61,7 +66,7 @@ export async function moveDrawerCash(tx: Tx, input: DrawerMovementInput) {
       createdBy: input.actorId,
     })
     .returning();
-  return row!;
+  return { movement: row!, replayed: false };
 }
 
 /** Refuse to take out more cash than the drawer should hold. The caller holds the session exclusively. */

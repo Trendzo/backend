@@ -240,6 +240,17 @@ describe('purchase bills', () => {
   });
 });
 
+describe('state of the store', () => {
+  it('follows its GSTIN when the state was typed as letters', async () => {
+    const own = gstin('27');
+    await db.update(retailerStores).set({ stateCode: 'MH', gstin: own }).where(eq(retailerStores.id, world.storeId));
+    const line = { expenseCategory: 'supplies', description: 'Bags', qty: 1, unitCostPaise: 100_00, rateBp: 1800 };
+    const bill = await posted((await supplier('27')).id, [line]);
+    expect(bill).toMatchObject({ taxSplit: 'intra_state', cgstPaise: 9_00, igstPaise: 0 });
+    await db.update(retailerStores).set({ stateCode: storeState }).where(eq(retailerStores.id, world.storeId));
+  });
+});
+
 describe('purchase returns', () => {
   it('adds partial returns up to the bill exactly, then lets the number be entered again', async () => {
     const v = await freshVariant();

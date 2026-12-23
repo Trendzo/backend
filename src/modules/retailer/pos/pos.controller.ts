@@ -543,8 +543,8 @@ export async function listDrawerMovements(input: { auth: Auth; query: z.infer<ty
 export async function addDrawerMovement(input: { auth: Auth; body: z.infer<typeof DrawerMovementBody> }) {
   const storeId = await getStoreId(input.auth.sub);
   return db.transaction(async (tx) => {
-    const movement = await moveDrawerCash(tx, { ...input.body, storeId, actorId: input.auth.sub });
-    await recordAudit(
+    const { movement, replayed } = await moveDrawerCash(tx, { ...input.body, storeId, actorId: input.auth.sub });
+    if (!replayed) await recordAudit(
       { actor: retailerActor(input.auth), action: 'pos.drawer.move', resourceKind: 'drawer_movement', resourceId: movement.id, after: movement },
       { tx },
     );

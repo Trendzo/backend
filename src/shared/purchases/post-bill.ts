@@ -21,13 +21,18 @@ export async function lockBill(tx: Tx, storeId: string, billId: string) {
   return bill;
 }
 
-export async function postBill(tx: Tx, input: { storeId: string; billId: string; actorId: string }) {
+export async function postBill(
+  tx: Tx,
+  /** `unsupplied`: a petty expense, paid on the spot, may have no supplier. Goods and credit never do. */
+  input: { storeId: string; billId: string; actorId: string; unsupplied?: boolean },
+) {
   const bill = await lockBill(tx, input.storeId, input.billId);
   if (bill.status !== 'draft') {
     throw new AppError(409, ErrorCode.InvalidState, `This bill is already ${bill.status}`);
   }
   if (!bill.billDate) throw AppError.validation('Enter the bill date before posting');
   if (bill.billDate > istDate(new Date())) throw AppError.validation('The bill date is in the future');
+  if (!bill.supplierId && !input.unsupplied) throw AppError.validation('Choose the supplier before posting');
   if (bill.supplierId && !bill.billNoNorm) throw AppError.validation("Enter the supplier's bill number before posting");
 
   const lines = await tx
@@ -37,7 +42,7 @@ export async function postBill(tx: Tx, input: { storeId: string; billId: string;
     .orderBy(asc(purchaseBillLines.position));
   if (lines.length === 0) throw AppError.validation('Add at least one line before posting');
 
-  const { ctx } = await billContext(tx, input.storeId, bill);
+  const { ctx, supplier } = await billContext(tx, input.storeId, bill);
   const computed = lines.map((l) =>
     computeBillLine({ ...l, expenseCategory: l.expenseCategory as ExpenseCategory | null }, ctx),
   );
@@ -49,7 +54,7 @@ export async function postBill(tx: Tx, input: { storeId: string; billId: string;
 
   const [posted] = await tx
     .update(purchaseBills)
-    .set({ ...totals, taxSplit: ctx.split, status: 'posted', postedBy: input.actorId, postedAt: sql`now()`, updatedAt: sql`now()` })
+    .set({ ...totals, supplierName: supplier?.name ?? null, supplierGstin: supplier?.gstin ?? null, taxSplit: ctx.split, status: 'posted', postedBy: input.actorId, postedAt: sql`now()`, updatedAt: sql`now()` })
     .where(eq(purchaseBills.id, bill.id))
     .returning();
 

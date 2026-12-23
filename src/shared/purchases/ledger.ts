@@ -31,7 +31,7 @@ const entries = (storeId: string) => sql`
 export async function supplierLedger(exec: Executor, storeId: string, supplierId: string): Promise<LedgerEntry[]> {
   const res = await exec.execute(sql`
     SELECT date, kind, ref_id, number, amount::bigint AS amount FROM (${entries(storeId)}) e
-    WHERE supplier_id = ${supplierId} ORDER BY date, ord, at`);
+    WHERE supplier_id = ${supplierId} ORDER BY kind <> 'opening', date, ord, at`);
   let balance = 0;
   return (res.rows as Array<Record<string, string>>).map((r) => {
     balance += Number(r.amount);

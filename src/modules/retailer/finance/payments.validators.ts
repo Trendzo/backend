@@ -8,6 +8,13 @@ const clientKey = z.string().min(8).max(100);
 const method = z.enum(['cash', 'upi', 'bank', 'cheque']);
 const reference = z.string().trim().max(100).nullable().optional();
 
+const allocations = z
+  .array(z.object({ billId: z.string().min(1), amountPaise: paise }).strict())
+  .max(200)
+  .refine((a) => new Set(a.map((x) => x.billId)).size === a.length, 'Name each bill once');
+
+export const AllocationsBody = z.object({ allocations }).strict();
+
 export const PaymentBody = z
   .object({
     supplierId: z.string().min(1),
@@ -18,11 +25,7 @@ export const PaymentBody = z
     fromDrawer: z.boolean().default(false),
     reference,
     paidDate: date,
-    allocations: z
-      .array(z.object({ billId: z.string().min(1), amountPaise: paise }).strict())
-      .max(200)
-      .refine((a) => new Set(a.map((x) => x.billId)).size === a.length, 'Name each bill once')
-      .optional(),
+    allocations: allocations.optional(),
     clientKey,
   })
   .strict();

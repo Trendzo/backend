@@ -92,6 +92,8 @@ export const purchaseBills = pgTable(
       .notNull()
       .references(() => retailerStores.id),
     supplierId: text('supplier_id'),
+    supplierName: text('supplier_name'),
+    supplierGstin: text('supplier_gstin'),
     status: text('status', { enum: ['draft', 'posted', 'reversed', 'voided', 'cancelled'] })
       .notNull()
       .default('draft'),

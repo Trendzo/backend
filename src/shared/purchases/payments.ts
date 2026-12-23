@@ -8,6 +8,7 @@ import {
   purchaseReturns,
   supplierPaymentAllocations,
   supplierPayments,
+  suppliers,
 } from '@/db/schema/index.js';
 import type { Executor, Tx } from '@/shared/db/executor.js';
 import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
@@ -25,8 +26,10 @@ export type PaymentInput = {
   paidDate: string;
   expenseBillId?: string | undefined;
   clientKey?: string | undefined;
-  allocations?: Array<{ billId: string; amountPaise: number }> | undefined;
+  allocations?: Allocation[] | undefined;
 };
+
+export type Allocation = { billId: string; amountPaise: number };
 
 /** What is still owed on each of these bills: payable, less returns, less payments allocated. */
 export async function outstandingOf(exec: Executor, billIds: string[]): Promise<Map<string, number>> {
@@ -63,6 +66,55 @@ async function moveForPayment(
   });
 }
 
+/*
+ * Lock order for everything here: day session, supplier, bills by id, payment. The supplier lock serialises
+ * whatever can spend an advance.
+ */
+const lockSupplier = (tx: Tx, supplierId: string) =>
+  tx.select({ id: suppliers.id }).from(suppliers).where(eq(suppliers.id, supplierId)).for('update');
+
+/** Money paid ahead cannot be both handed back and set against a bill. */
+async function assertAdvanceCovered(tx: Tx, storeId: string, supplierId: string) {
+  const res = await tx.execute(sql`
+    SELECT coalesce(sum(CASE WHEN p.direction = 'out'
+             THEN p.amount_paise - coalesce((SELECT sum(amount_paise) FROM supplier_payment_allocations a WHERE a.payment_id = p.id), 0)
+             ELSE -p.amount_paise END), 0)::bigint AS advance
+    FROM supplier_payments p
+    WHERE p.store_id = ${storeId} AND p.supplier_id = ${supplierId} AND p.voided_at IS NULL`);
+  if (Number((res.rows[0] as { advance: string }).advance) < 0) {
+    throw new AppError(409, ErrorCode.InvalidState, 'That is more than the advance held with this supplier');
+  }
+}
+
+/** Lock the bills and check each can take this much. Call after any allocation being replaced is removed. */
+async function assertPayable(tx: Tx, storeId: string, supplierId: string | null, allocations: Allocation[]) {
+  if (allocations.length === 0) return;
+  const ids = allocations.map((a) => a.billId);
+  const bills = await tx
+    .select()
+    .from(purchaseBills)
+    .where(and(eq(purchaseBills.storeId, storeId), inArray(purchaseBills.id, ids)))
+    .orderBy(asc(purchaseBills.id))
+    .for('update');
+  if (bills.length !== ids.length) throw new AppError(404, ErrorCode.NotFound, 'Purchase bill not found');
+  const owed = await outstandingOf(tx, ids);
+  for (const a of allocations) {
+    const bill = bills.find((b) => b.id === a.billId)!;
+    if (bill.status !== 'posted' || bill.supplierId !== supplierId) {
+      throw new AppError(409, ErrorCode.InvalidState, 'Pay only posted bills of this supplier');
+    }
+    if (a.amountPaise > owed.get(a.billId)!) {
+      throw AppError.validation(`Only ${(owed.get(a.billId)! / 100).toFixed(2)} is still owed on bill ${bill.supplierBillNo ?? bill.id}`);
+    }
+  }
+}
+
+const assertWithin = (allocations: Allocation[], amountPaise: number) => {
+  if (allocations.reduce((n, a) => n + a.amountPaise, 0) > amountPaise) {
+    throw AppError.validation('The bills add up to more than the payment');
+  }
+};
+
 export async function recordPayment(tx: Tx, input: PaymentInput & { storeId: string; actorId: string }) {
   if (input.clientKey) {
     const [replay] = await tx
@@ -73,7 +125,7 @@ export async function recordPayment(tx: Tx, input: PaymentInput & { storeId: str
       if (replay.amountPaise !== input.amountPaise || replay.direction !== input.direction) {
         throw new AppError(409, ErrorCode.IdempotencyConflict, 'This request key was used for a different payment');
       }
-      return replay;
+      return { payment: replay, replayed: true };
     }
   }
   const today = istDate(new Date());
@@ -86,33 +138,12 @@ export async function recordPayment(tx: Tx, input: PaymentInput & { storeId: str
   if (input.direction === 'in' && allocations.length > 0) {
     throw AppError.validation('A refund from a supplier is not allocated to bills');
   }
-  if (allocations.reduce((n, a) => n + a.amountPaise, 0) > input.amountPaise) {
-    throw AppError.validation('The bills add up to more than the payment');
-  }
+  assertWithin(allocations, input.amountPaise);
 
   const id = newId(IdPrefix.SupplierPayment);
   if (input.fromDrawer) await moveForPayment(tx, { ...input, paymentId: id });
-
-  if (allocations.length > 0) {
-    const ids = allocations.map((a) => a.billId);
-    const bills = await tx
-      .select()
-      .from(purchaseBills)
-      .where(and(eq(purchaseBills.storeId, input.storeId), inArray(purchaseBills.id, ids)))
-      .orderBy(asc(purchaseBills.id))
-      .for('update');
-    if (bills.length !== ids.length) throw new AppError(404, ErrorCode.NotFound, 'Purchase bill not found');
-    const owed = await outstandingOf(tx, ids);
-    for (const a of allocations) {
-      const bill = bills.find((b) => b.id === a.billId)!;
-      if (bill.status !== 'posted' || bill.supplierId !== (input.supplierId ?? null)) {
-        throw new AppError(409, ErrorCode.InvalidState, 'Pay only posted bills of this supplier');
-      }
-      if (a.amountPaise > owed.get(a.billId)!) {
-        throw AppError.validation(`Only ${(owed.get(a.billId)! / 100).toFixed(2)} is still owed on bill ${bill.supplierBillNo ?? bill.id}`);
-      }
-    }
-  }
+  if (input.supplierId) await lockSupplier(tx, input.supplierId);
+  await assertPayable(tx, input.storeId, input.supplierId ?? null, allocations);
 
   const [payment] = await tx
     .insert(supplierPayments)
@@ -136,35 +167,99 @@ export async function recordPayment(tx: Tx, input: PaymentInput & { storeId: str
       .insert(supplierPaymentAllocations)
       .values(allocations.map((a) => ({ ...a, paymentId: id, storeId: input.storeId })));
   }
-  return payment!;
+  if (input.direction === 'in' && input.supplierId) await assertAdvanceCovered(tx, input.storeId, input.supplierId);
+  return { payment: payment!, replayed: false };
 }
 
-/** Undo a payment: its bills are owed again, and drawer cash is put back on today's open day. */
-export async function voidPayment(tx: Tx, input: { storeId: string; actorId: string; paymentId: string; reason: string }) {
-  const [payment] = await tx
+async function findPayment(exec: Executor, storeId: string, paymentId: string) {
+  const [payment] = await exec
     .select()
     .from(supplierPayments)
-    .where(and(eq(supplierPayments.id, input.paymentId), eq(supplierPayments.storeId, input.storeId)))
-    .for('update');
+    .where(and(eq(supplierPayments.id, paymentId), eq(supplierPayments.storeId, storeId)));
   if (!payment) throw new AppError(404, ErrorCode.NotFound, 'Payment not found');
-  if (payment.voidedAt) throw new AppError(409, ErrorCode.InvalidState, 'This payment is already voided');
-  if (payment.fromDrawer) {
+  if (payment.voidedAt) throw new AppError(409, ErrorCode.InvalidState, 'This payment is voided');
+  return payment;
+}
+
+const allocatedBills = (exec: Executor, paymentId: string) =>
+  exec
+    .select({ billId: supplierPaymentAllocations.billId })
+    .from(supplierPaymentAllocations)
+    .where(eq(supplierPaymentAllocations.paymentId, paymentId));
+
+const lockBills = async (tx: Tx, ids: string[]) => {
+  if (ids.length === 0) return;
+  await tx
+    .select({ id: purchaseBills.id })
+    .from(purchaseBills)
+    .where(inArray(purchaseBills.id, ids))
+    .orderBy(asc(purchaseBills.id))
+    .for('update');
+};
+
+const lockPayment = async (tx: Tx, storeId: string, paymentId: string) => {
+  await tx.select({ id: supplierPayments.id }).from(supplierPayments).where(eq(supplierPayments.id, paymentId)).for('update');
+  return findPayment(tx, storeId, paymentId);
+};
+
+/** Undo a payment: its bills are owed again, and drawer cash is put back on today's open day. */
+export async function voidPayment(
+  tx: Tx,
+  input: { storeId: string; actorId: string; paymentId: string; reason: string; withExpense?: boolean },
+) {
+  const found = await findPayment(tx, input.storeId, input.paymentId);
+  // With no supplier to owe, the expense itself is what was entered: undo that.
+  if (found.expenseBillId && !found.supplierId && !input.withExpense) {
+    throw new AppError(409, ErrorCode.InvalidState, 'This paid an expense: void the expense instead');
+  }
+  if (found.fromDrawer) {
     await moveForPayment(tx, {
       storeId: input.storeId,
       actorId: input.actorId,
-      direction: payment.direction === 'out' ? 'in' : 'out',
-      amountPaise: payment.amountPaise,
-      paymentId: payment.id,
+      direction: found.direction === 'out' ? 'in' : 'out',
+      amountPaise: found.amountPaise,
+      paymentId: found.id,
       note: `Void: ${input.reason}`,
     });
   }
+  if (found.supplierId) await lockSupplier(tx, found.supplierId);
+  await lockBills(tx, (await allocatedBills(tx, found.id)).map((a) => a.billId));
+  const payment = await lockPayment(tx, input.storeId, found.id);
   await tx.delete(supplierPaymentAllocations).where(eq(supplierPaymentAllocations.paymentId, payment.id));
   const [voided] = await tx
     .update(supplierPayments)
     .set({ voidedAt: sql`now()`, voidedBy: input.actorId, voidReason: input.reason })
     .where(eq(supplierPayments.id, payment.id))
     .returning();
+  if (payment.supplierId && payment.direction === 'out') {
+    await assertAdvanceCovered(tx, input.storeId, payment.supplierId);
+  }
   return voided!;
+}
+
+/**
+ * Set what a payment is allocated to, as a whole: how an advance settles a later bill, and how a wrong
+ * allocation is corrected. Sending the same list again changes nothing.
+ */
+export async function setAllocations(tx: Tx, input: { storeId: string; paymentId: string; allocations: Allocation[] }) {
+  const found = await findPayment(tx, input.storeId, input.paymentId);
+  if (found.direction !== 'out' || !found.supplierId || found.expenseBillId) {
+    throw new AppError(409, ErrorCode.InvalidState, 'Only a payment made to a supplier can be allocated');
+  }
+  assertWithin(input.allocations, found.amountPaise);
+  await lockSupplier(tx, found.supplierId);
+  const before = (await allocatedBills(tx, found.id)).map((a) => a.billId);
+  await lockBills(tx, [...new Set([...before, ...input.allocations.map((a) => a.billId)])]);
+  const payment = await lockPayment(tx, input.storeId, found.id);
+  await tx.delete(supplierPaymentAllocations).where(eq(supplierPaymentAllocations.paymentId, payment.id));
+  await assertPayable(tx, input.storeId, payment.supplierId, input.allocations);
+  if (input.allocations.length > 0) {
+    await tx
+      .insert(supplierPaymentAllocations)
+      .values(input.allocations.map((a) => ({ ...a, paymentId: payment.id, storeId: input.storeId })));
+  }
+  await assertAdvanceCovered(tx, input.storeId, found.supplierId);
+  return payment;
 }
 
 /**

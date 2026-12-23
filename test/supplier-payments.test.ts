@@ -26,7 +26,7 @@ afterAll(async () => {
 let seq = 0;
 const key = () => `payment-test-${++seq}`;
 
-async function call(method: 'GET' | 'POST', url: string, payload?: object, token = world.retailerToken) {
+async function call(method: 'GET' | 'POST' | 'PUT', url: string, payload?: object, token = world.retailerToken) {
   const res = await app.inject({ method, url: `/api/v1/retailer${url}`, headers: auth(token), ...(payload && { payload }) });
   return { status: res.statusCode, body: res.body, data: JSON.parse(res.body).data };
 }
@@ -119,6 +119,42 @@ describe('supplier payments', () => {
   });
 });
 
+describe('advances', () => {
+  const allocate = (paymentId: string, allocations: object[]) =>
+    call('PUT', `/finance/payments/${paymentId}/allocations`, { allocations });
+
+  it('settles a later bill from money paid ahead, repeatably, and can be taken back off', async () => {
+    const s = await supplier();
+    const paid = (await pay(s.id, 500_00)).data;
+    const a = await bill(s.id, 300_00);
+    const list = [{ billId: a.id, amountPaise: 300_00 }];
+    for (let i = 0; i < 2; i += 1) expect((await allocate(paid.id, list)).status).toBe(200);
+    expect((await ok('GET', `/finance/purchase-bills/${a.id}`)).outstandingPaise).toBe(0);
+    await expectAgreement(s.id, -200_00);
+    expect((await allocate(paid.id, [])).status).toBe(200);
+    expect((await ok('GET', `/finance/purchase-bills/${a.id}`)).outstandingPaise).toBe(300_00);
+    await expectAgreement(s.id, -200_00);
+  });
+
+  it('does not let an advance be spent after it was handed back', async () => {
+    const s = await supplier();
+    const paid = (await pay(s.id, 400_00)).data;
+    const a = await bill(s.id, 400_00);
+    expect((await pay(s.id, 500_00, { direction: 'in' })).status).toBe(409);
+    expect((await pay(s.id, 400_00, { direction: 'in' })).status).toBe(200);
+    expect((await allocate(paid.id, [{ billId: a.id, amountPaise: 400_00 }])).status).toBe(409);
+    expect((await call('POST', `/finance/payments/${paid.id}/void`, { reason: 'refunded already' })).status).toBe(409);
+    await expectAgreement(s.id, 400_00);
+  });
+
+  it('will not post goods owed to nobody', async () => {
+    const draft = await ok('POST', '/finance/purchase-bills', {
+      clientKey: key(), billDate: today, lines: [{ expenseCategory: 'supplies', description: 'Tape', qty: 1, unitCostPaise: 100 }],
+    });
+    expect((await call('POST', `/finance/purchase-bills/${draft.id}/post`)).status).toBe(422);
+  });
+});
+
 describe('expenses', () => {
   const expense = (body: object = {}, token = world.retailerToken) =>
     call('POST', '/finance/expenses', {
@@ -136,6 +172,9 @@ describe('expenses', () => {
     expect(first.status, first.body).toBe(200);
     expect((await expense(body)).data.id).toBe(first.data.id);
     expect(await spent()).toBe(before + 50_00);
+    const theirs = (await ok('GET', '/finance/payments')).find((p: { expenseBillId: string }) => p.expenseBillId === first.data.id);
+    const alone = await call('POST', `/finance/payments/${theirs.id}/void`, { reason: 'only the payment' });
+    expect(alone.status, alone.body).toBe(409);
     const voided = await ok('POST', `/finance/purchase-bills/${first.data.id}/void`, { reason: 'entered twice' });
     expect(voided.status).toBe('voided');
     expect(await spent()).toBe(before);

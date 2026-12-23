@@ -35,7 +35,7 @@ export default defineConfig({
       PLATFORM_LEGAL_NAME: 'ClosetX Test Services Pvt Ltd',
       PLATFORM_GSTIN: '27AAACC1206D1ZM',
       PLATFORM_ADDRESS: '1 Platform Road, Mumbai, MH 400001',
-      PLATFORM_STATE_CODE: 'MH',
+      PLATFORM_STATE_CODE: '27',
       // AI listing copy is best-effort network I/O to Gemini/OpenRouter — off in tests.
       AI_PRODUCT_COPY_ENABLED: 'false',
       // Login tests mint `fake:<phone>` OTP tokens instead of calling MSG91/Slide, and a

@@ -35,7 +35,7 @@ export async function returnGoods(tx: Tx, input: ReturnInput & { storeId: string
     if (replay.billId !== bill.id) {
       throw new AppError(409, ErrorCode.IdempotencyConflict, 'This request key was used for another bill');
     }
-    return replay;
+    return { created: replay, replayed: true };
   }
   if (bill.status !== 'posted') {
     throw new AppError(409, ErrorCode.InvalidState, `Only a posted bill can be returned against; this one is ${bill.status}`);
@@ -126,5 +126,5 @@ export async function returnGoods(tx: Tx, input: ReturnInput & { storeId: string
     ),
     { actorId: input.actorId, refKind: 'purchase_return', refId: created!.id },
   );
-  return created!;
+  return { created: created!, replayed: false };
 }

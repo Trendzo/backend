@@ -7,7 +7,7 @@ import * as attachments from './attachments.controller.js';
 import * as bills from './bills.controller.js';
 import { CreateBillBody, ListBillsQuery, ReturnBody, SaveBillBody } from './bills.validators.js';
 import * as payments from './payments.controller.js';
-import { ExpenseBody, ListPaymentsQuery, PaymentBody, VoidBody } from './payments.validators.js';
+import { AllocationsBody, ExpenseBody, ListPaymentsQuery, PaymentBody, VoidBody } from './payments.validators.js';
 import * as reports from './reports.controller.js';
 import { ExpenseSummaryQuery } from './reports.controller.js';
 import * as suppliers from './suppliers.controller.js';
@@ -71,6 +71,9 @@ const retailerFinanceRoutes: FastifyPluginAsyncZod = async (app) => {
   );
   app.post('/payments', { ...manage, schema: { body: PaymentBody } }, async (req) =>
     payments.createPayment({ auth: getAuth(req), body: req.body }),
+  );
+  app.put('/payments/:id/allocations', { ...manage, schema: { params: IdParam, body: AllocationsBody } }, async (req) =>
+    payments.allocatePayment({ auth: getAuth(req), id: req.params.id, body: req.body }),
   );
   app.post('/payments/:id/void', { ...manage, schema: { params: IdParam, body: VoidBody } }, async (req) =>
     payments.cancelPayment({ auth: getAuth(req), id: req.params.id, body: req.body }),

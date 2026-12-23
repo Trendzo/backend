@@ -10,9 +10,9 @@ import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { ok } from '@/shared/http/envelope.js';
 import { recordExpense, voidExpense } from '@/shared/purchases/expenses.js';
 import { activeSupplier } from '@/shared/purchases/bill-context.js';
-import { recordPayment, voidPayment } from '@/shared/purchases/payments.js';
+import { recordPayment, setAllocations, voidPayment } from '@/shared/purchases/payments.js';
 import { accountCan, storeIdOf } from '@/shared/retailer/store-scope.js';
-import type { ExpenseBody, ListPaymentsQuery, PaymentBody, VoidBody } from './payments.validators.js';
+import type { AllocationsBody, ExpenseBody, ListPaymentsQuery, PaymentBody, VoidBody } from './payments.validators.js';
 
 type Auth = AccessTokenPayload;
 
@@ -41,8 +41,8 @@ export async function createPayment(input: { auth: Auth; body: z.infer<typeof Pa
     db.transaction(async (tx) => {
       // Paying off an archived supplier stays possible: only new purchases are stopped.
       await activeSupplier(tx, storeId, input.body.supplierId, { allowArchived: true });
-      const payment = await recordPayment(tx, { ...input.body, storeId, actorId: input.auth.sub });
-      await audit(tx, input.auth, 'supplier_payment.create', 'supplier_payment', payment.id, payment);
+      const { payment, replayed } = await recordPayment(tx, { ...input.body, storeId, actorId: input.auth.sub });
+      if (!replayed) await audit(tx, input.auth, 'supplier_payment.create', 'supplier_payment', payment.id, payment);
       return ok(payment);
     });
   // The same request twice at once: the loser of the unique key reads the winner's payment.
@@ -57,6 +57,15 @@ export async function cancelPayment(input: { auth: Auth; id: string; body: z.inf
   return db.transaction(async (tx) => {
     const payment = await voidPayment(tx, { storeId, actorId: input.auth.sub, paymentId: input.id, reason: input.body.reason });
     await audit(tx, input.auth, 'supplier_payment.void', 'supplier_payment', payment.id, payment, input.body.reason);
+    return ok(payment);
+  });
+}
+
+export async function allocatePayment(input: { auth: Auth; id: string; body: z.infer<typeof AllocationsBody> }) {
+  const storeId = await storeIdOf(input.auth.sub);
+  return db.transaction(async (tx) => {
+    const payment = await setAllocations(tx, { storeId, paymentId: input.id, allocations: input.body.allocations });
+    await audit(tx, input.auth, 'supplier_payment.allocate', 'supplier_payment', payment.id, input.body);
     return ok(payment);
   });
 }

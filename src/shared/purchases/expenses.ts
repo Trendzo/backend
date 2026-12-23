@@ -45,7 +45,7 @@ export async function recordExpense(tx: Tx, input: ExpenseInput & { storeId: str
   const id = newId(IdPrefix.PurchaseBill);
   await tx.insert(purchaseBills).values({ ...header, id, storeId: input.storeId, clientKey: input.clientKey, createdBy: input.actorId });
   await writeLines(tx, input.storeId, id, lines);
-  const bill = await postBill(tx, { storeId: input.storeId, billId: id, actorId: input.actorId });
+  const bill = await postBill(tx, { storeId: input.storeId, billId: id, actorId: input.actorId, unsupplied: true });
   if (input.paid && bill.payablePaise > 0) {
     await recordPayment(tx, {
       ...input.paid,
@@ -75,7 +75,7 @@ export async function voidExpense(tx: Tx, input: { storeId: string; actorId: str
         isNull(supplierPayments.voidedAt),
       ),
     );
-  for (const p of made) await voidPayment(tx, { ...input, paymentId: p.id });
+  for (const p of made) await voidPayment(tx, { ...input, paymentId: p.id, withExpense: true });
 
   const bill = await lockBill(tx, input.storeId, input.billId);
   if (bill.status !== 'posted') throw new AppError(409, ErrorCode.InvalidState, `Only a posted bill can be voided; this one is ${bill.status}`);

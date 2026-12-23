@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, gte, lte, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '@/db/client.js';
-import { purchaseBillLines, purchaseBills, purchaseReturns } from '@/db/schema/index.js';
+import { purchaseBillLines, purchaseBills, purchaseReturnLines, purchaseReturns } from '@/db/schema/index.js';
 import { recordAudit } from '@/shared/audit.js';
 import type { AccessTokenPayload } from '@/shared/auth/jwt.js';
 import { violatesConstraint } from '@/shared/db/errors.js';
@@ -11,6 +11,7 @@ import { ok } from '@/shared/http/envelope.js';
 import { IdPrefix, newId } from '@/shared/ids.js';
 import { prepareDraft, writeLines } from '@/shared/purchases/draft.js';
 import { lockBill, postBill } from '@/shared/purchases/post-bill.js';
+import { outstandingOf } from '@/shared/purchases/payments.js';
 import { returnGoods } from '@/shared/purchases/return-goods.js';
 import { storeIdOf } from '@/shared/retailer/store-scope.js';
 import type { CreateBillBody, ListBillsQuery, ReturnBody, SaveBillBody } from './bills.validators.js';
@@ -30,8 +31,28 @@ async function view(exec: Executor, storeId: string, billId: string) {
     .where(eq(purchaseBillLines.billId, billId))
     .orderBy(asc(purchaseBillLines.position));
   const returns = await exec.select().from(purchaseReturns).where(eq(purchaseReturns.billId, billId));
-  return { ...bill, lines, returns };
+  const returnedQty = new Map(
+    (
+      await exec
+        .select({ lineId: purchaseReturnLines.billLineId, qty: sql<number>`sum(${purchaseReturnLines.qty})::int` })
+        .from(purchaseReturnLines)
+        .innerJoin(purchaseReturns, eq(purchaseReturns.id, purchaseReturnLines.returnId))
+        .where(eq(purchaseReturns.billId, billId))
+        .groupBy(purchaseReturnLines.billLineId)
+    ).map((r) => [r.lineId, r.qty]),
+  );
+  return {
+    ...bill,
+    outstandingPaise: await outstandingFor(exec, bill),
+    lines: lines.map((l) => ({ ...l, returnedQty: returnedQty.get(l.id) ?? 0 })),
+    returns,
+  };
 }
+
+/** Only a posted bill owes anything: drafts are not yet debts, and the rest were undone. */
+const owes = (bill: { status: string }) => bill.status === 'posted' || bill.status === 'reversed';
+const outstandingFor = async (exec: Executor, bill: { id: string; status: string }) =>
+  owes(bill) ? (await outstandingOf(exec, [bill.id])).get(bill.id)! : 0;
 
 const duplicate = (err: unknown) => {
   if (violatesConstraint(err, 'purchase_bills_supplier_no_uq')) {
@@ -45,7 +66,9 @@ const audit = (tx: Tx, actor: Auth, action: string, id: string, after: Record<st
 
 export async function listBills(input: { auth: Auth; query: z.infer<typeof ListBillsQuery> }) {
   const storeId = await storeIdOf(input.auth.sub);
-  const { status, supplierId, from, to, limit } = input.query;
+  const { status, supplierId, from, to, limit, type } = input.query;
+  // Goods bills name a product on some line; expense bills on none.
+  const hasGoods = sql`EXISTS (SELECT 1 FROM purchase_bill_lines l WHERE l.bill_id = ${purchaseBills.id} AND l.variant_id IS NOT NULL)`;
   const rows = await db.query.purchaseBills.findMany({
     where: and(
       eq(purchaseBills.storeId, storeId),
@@ -53,12 +76,14 @@ export async function listBills(input: { auth: Auth; query: z.infer<typeof ListB
       supplierId ? eq(purchaseBills.supplierId, supplierId) : undefined,
       from ? gte(purchaseBills.billDate, from) : undefined,
       to ? lte(purchaseBills.billDate, to) : undefined,
+      type === 'goods' ? hasGoods : type === 'expense' ? sql`NOT ${hasGoods}` : undefined,
     ),
     // Drafts without a date yet come first, then newest bill first.
     orderBy: [sql`${purchaseBills.billDate} DESC NULLS FIRST`, desc(purchaseBills.createdAt)],
     limit,
   });
-  return ok(rows);
+  const owed = await outstandingOf(db, rows.filter(owes).map((r) => r.id));
+  return ok(rows.map((r) => ({ ...r, outstandingPaise: owed.get(r.id) ?? 0 })));
 }
 
 export async function getBill(input: { auth: Auth; id: string }) {
@@ -136,8 +161,8 @@ export async function post(input: { auth: Auth; id: string }) {
 export async function createReturn(input: { auth: Auth; id: string; body: z.infer<typeof ReturnBody> }) {
   const storeId = await storeIdOf(input.auth.sub);
   return db.transaction(async (tx) => {
-    const created = await returnGoods(tx, { ...input.body, storeId, billId: input.id, actorId: input.auth.sub });
-    await audit(tx, input.auth, 'purchase_bill.return', input.id, created);
+    const { created, replayed } = await returnGoods(tx, { ...input.body, storeId, billId: input.id, actorId: input.auth.sub });
+    if (!replayed) await audit(tx, input.auth, 'purchase_bill.return', input.id, created);
     return ok(await view(tx, storeId, input.id));
   });
 }
