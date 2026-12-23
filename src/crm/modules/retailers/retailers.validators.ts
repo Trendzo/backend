@@ -29,6 +29,19 @@ const DigitsOnly = (len: number, label: string) =>
     .nullable()
     .optional();
 
+/** A phone number typed by a rep: digits with optional +, spaces, dashes. Landlines allowed. */
+const PhoneNumber = z
+  .string()
+  .trim()
+  .max(24)
+  .transform((v) => v.replace(/[^\d]/g, ''))
+  .refine((v) => v.length >= 7 && v.length <= 13, 'Enter a valid phone number');
+
+const PhoneEntry = z.object({
+  number: PhoneNumber,
+  label: OptionalText(60),
+});
+
 export const RetailerIdParam = z.object({ id: z.string().min(3).max(80) });
 
 export const ListRetailersQuery = z.object({
@@ -56,6 +69,16 @@ export const CreateRetailerBody = z.object({
   pincode: DigitsOnly(6, 'Pincode must be 6 digits'),
   category_id: OptionalText(80),
   notes: OptionalText(2000),
+  instagram: z
+    .string()
+    .trim()
+    .transform((v) => v.replace(/^@/, ''))
+    .refine((v) => v === '' || /^[A-Za-z0-9._]{1,30}$/.test(v), 'Invalid Instagram handle')
+    .transform((v) => (v === '' ? null : v))
+    .nullable()
+    .optional(),
+  lat: z.number().min(-90).max(90).nullable().optional(),
+  lng: z.number().min(-180).max(180).nullable().optional(),
   assigned_to: OptionalText(80),
   /** Set after the user acknowledges the duplicate warning. */
   force: z.boolean().optional(),
@@ -73,6 +96,17 @@ export const UpdateRetailerBody = z
     pincode: DigitsOnly(6, 'Pincode must be 6 digits'),
     category_id: OptionalText(80),
     notes: OptionalText(2000),
+    instagram: z
+      .string()
+      .trim()
+      .transform((v) => v.replace(/^@/, ''))
+      .refine((v) => v === '' || /^[A-Za-z0-9._]{1,30}$/.test(v), 'Invalid Instagram handle')
+      .transform((v) => (v === '' ? null : v))
+      .nullable()
+      .optional(),
+    /** Pin the store: setting both marks the location as surveyed (`exact`). */
+    lat: z.number().min(-90).max(90).nullable().optional(),
+    lng: z.number().min(-180).max(180).nullable().optional(),
   })
   .refine((v) => Object.keys(v).length > 0, 'Nothing to update');
 
@@ -113,6 +147,37 @@ export const ActionBody = z.discriminatedUnion('type', [
   z.object({ type: z.literal('followup_done'), followup_id: z.string().min(3).max(80) }),
   z.object({ type: z.literal('followup_cancel'), followup_id: z.string().min(3).max(80) }),
   z.object({ type: z.literal('assign'), user_id: z.string().min(3).max(80) }),
+  z.object({
+    type: z.literal('add_phone'),
+    number: PhoneNumber,
+    label: OptionalText(60),
+    source: z.enum(['visit', 'call', 'manual']).default('manual'),
+  }),
+  /**
+   * The map's one-tap visit wrap-up. Records the visit, its outcome, any numbers collected and
+   * the next meeting in one atomic call so the pipeline status is recomputed once, from facts.
+   *  - visited: neutral — we were there, nothing decided
+   *  - agree:   they are interested
+   *  - deny:    not interested (`reason` required)
+   *  - revisit: come back later (`followup` required)
+   */
+  z.object({
+    type: z.literal('visit_result'),
+    result: z.enum(['visited', 'agree', 'deny', 'revisit']),
+    reason: z.string().trim().max(160).nullable().optional(),
+    note: OptionalText(4000),
+    phones: z.array(PhoneEntry.extend({ source: z.enum(['visit', 'call']).default('visit') })).max(6).optional(),
+    followup: z
+      .object({
+        date: LocalDay,
+        time: Clock.nullable().optional(),
+        ftype: z.enum(CRM_FOLLOWUP_TYPES as unknown as [string, ...string[]]).default('Store Visit'),
+        reason: OptionalText(240),
+      })
+      .optional(),
+    lat: z.number().min(-90).max(90).nullable().optional(),
+    lng: z.number().min(-180).max(180).nullable().optional(),
+  }),
 ]);
 
 export const DocumentKindSchema = z.enum(CRM_DOC_KINDS as unknown as [string, ...string[]]);

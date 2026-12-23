@@ -56,7 +56,12 @@ let connecting: Promise<Db> | null = null;
 let cachedDb: Db | null = null;
 
 /** Indexes mirroring the query shapes in the CRM controllers. Created once per process. */
-const INDEXES: { collection: string; spec: IndexSpecification; unique?: boolean }[] = [
+const INDEXES: {
+  collection: string;
+  spec: IndexSpecification;
+  unique?: boolean;
+  partial?: Record<string, unknown>;
+}[] = [
   { collection: COLLECTIONS.users, spec: { phone: 1 }, unique: true },
   { collection: COLLECTIONS.users, spec: { role: 1, active: -1, name: 1 } },
   { collection: COLLECTIONS.users, spec: { managerId: 1 } },
@@ -69,6 +74,14 @@ const INDEXES: { collection: string; spec: IndexSpecification; unique?: boolean 
   { collection: COLLECTIONS.retailers, spec: { updatedAt: -1 } },
   { collection: COLLECTIONS.retailers, spec: { mobile: 1 } },
   { collection: COLLECTIONS.retailers, spec: { area: 1 } },
+  { collection: COLLECTIONS.retailers, spec: { pool: 1 } },
+  // One private copy of a shared lead per rep — also what makes concurrent first-taps safe.
+  {
+    collection: COLLECTIONS.retailers,
+    spec: { sharedFrom: 1, assignedTo: 1 },
+    unique: true,
+    partial: { sharedFrom: { $type: 'string' } },
+  },
   { collection: COLLECTIONS.assignments, spec: { retailerId: 1, at: -1 } },
   { collection: COLLECTIONS.visits, spec: { userId: 1, date: 1 } },
   { collection: COLLECTIONS.visits, spec: { retailerId: 1, date: 1 } },
@@ -92,7 +105,10 @@ async function ensureIndexes(db: Db): Promise<void> {
       try {
         await db
           .collection(ix.collection)
-          .createIndex(ix.spec, ix.unique === true ? { unique: true } : {});
+          .createIndex(ix.spec, {
+            ...(ix.unique === true ? { unique: true } : {}),
+            ...(ix.partial ? { partialFilterExpression: ix.partial } : {}),
+          });
       } catch (err) {
         // A pre-existing index with the same keys but different options throws
         // IndexOptionsConflict (85) / IndexKeySpecsConflict (86). Neither is fatal —
