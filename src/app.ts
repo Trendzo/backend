@@ -10,7 +10,7 @@ import {
 } from 'fastify-type-provider-zod';
 import type { LoggerOptions } from 'pino';
 import { env } from '@/config/env.js';
-import { AppError } from '@/shared/errors/app-error.js';
+import { AppError, ErrorCode } from '@/shared/errors/app-error.js';
 import { fail, ok } from '@/shared/http/envelope.js';
 import authRoutes from '@/modules/auth/auth.routes.js';
 import retailerProfileRoutes from '@/modules/retailer/profile/profile.routes.js';
@@ -52,6 +52,7 @@ import driverCashRoutes from '@/modules/driver/cash/cash.routes.js';
 import razorpayWebhookRoutes from '@/modules/webhooks/razorpay.routes.js';
 import retailerInventoryRoutes from '@/modules/retailer/inventory/inventory.routes.js';
 import retailerPosRoutes from '@/modules/retailer/pos/pos.routes.js';
+import { violatesConstraint } from '@/shared/db/errors.js';
 import retailerFinanceRoutes from '@/modules/retailer/finance/finance.routes.js';
 import retailerPosStreamRoutes from '@/modules/retailer/pos/pos-stream.routes.js';
 import adminReturnsRoutes from '@/modules/admin/returns/returns.routes.js';
@@ -186,6 +187,11 @@ export function buildApp() {
   app.setErrorHandler((err: FastifyError | Error, _req, reply) => {
     if (err instanceof AppError) {
       void reply.status(err.httpStatus).send(fail(err.code, err.message, err.details));
+      return;
+    }
+    // Deleting a listing or variant that a purchase bill names: the bill is the record, the delete loses.
+    if (violatesConstraint(err, 'purchase_bill_lines_variant_fk')) {
+      void reply.status(409).send(fail(ErrorCode.VariantBilled, 'This product is on a purchase bill: archive it instead of deleting it'));
       return;
     }
     if ('validation' in err && err.validation) {
